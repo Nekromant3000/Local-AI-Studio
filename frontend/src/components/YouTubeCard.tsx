@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Clock,
   DownloadCloud,
@@ -7,17 +7,26 @@ import {
   Loader2,
   Play,
   RotateCcw,
+  Trash2,
   Youtube,
 } from "lucide-react";
 import clsx from "clsx";
-import { youtubeWatchUrl } from "../lib/youtube";
+import { formatTimecode, parseTimeRange, youtubeWatchUrl } from "../lib/youtube";
 import { useAppStore } from "../store/useAppStore";
-import type { YoutubeTranscriptMode } from "../types";
+import type { DisplayTurn, YoutubeTranscriptMode } from "../types";
 import FrameInspectorModal from "./FrameInspectorModal";
+import TimeRangeFields from "./TimeRangeFields";
 import YouTubePlayerModal from "./YouTubePlayerModal";
+
+type StubAttachment = DisplayTurn["attachments"][number];
 
 interface YouTubeCardProps {
   videoId: string;
+  /**
+   * Легаси-заглушки вложения (`application/octet-stream`), которые MessageFrame
+   * скрыл, потому что этот ролик уже показан карточкой. Удалить их можно отсюда.
+   */
+  hiddenStubs?: StubAttachment[];
 }
 
 const MODE_LABELS: Record<YoutubeTranscriptMode, string> = {
@@ -26,13 +35,21 @@ const MODE_LABELS: Record<YoutubeTranscriptMode, string> = {
   diarize: "Спикеры",
 };
 
+function rangeLabel(startSec?: number | null, endSec?: number | null): string | null {
+  if (startSec == null && endSec == null) return null;
+  const from = formatTimecode(startSec ?? 0);
+  const to = endSec == null ? "конца" : formatTimecode(endSec);
+  return `${from}–${to}`;
+}
+
 // Крупная карточка YouTube-ролика в ленте (над текстом user-сообщения).
 // Никакой тяжелой сетевой работы при рендере: только GET-проб локального кэша;
 // парсинг (сеть) — исключительно по кнопке «Загрузить в контекст».
-export default function YouTubeCard({ videoId }: YouTubeCardProps) {
+export default function YouTubeCard({ videoId, hiddenStubs = [] }: YouTubeCardProps) {
   const entry = useAppStore((state) => state.youtube[videoId] ?? null);
   const probeYoutube = useAppStore((state) => state.probeYoutube);
   const parseYoutube = useAppStore((state) => state.parseYoutube);
+  const deleteAttachment = useAppStore((state) => state.deleteAttachment);
   const setError = useAppStore((state) => state.setError);
 
   const [mode, setMode] = useState<YoutubeTranscriptMode>("auto");
@@ -40,6 +57,9 @@ export default function YouTubeCard({ videoId }: YouTubeCardProps) {
   const [coverBroken, setCoverBroken] = useState(false);
   const [playerOpen, setPlayerOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const rangeTouched = useRef(false);
 
   useEffect(() => {
     probeYoutube(videoId);
@@ -51,20 +71,51 @@ export default function YouTubeCard({ videoId }: YouTubeCardProps) {
   const framesCount = video?.frames.length ?? 0;
   const framesTokens = video?.framesTokenCount ?? 0;
   const watch = youtubeWatchUrl(videoId);
+  const cachedRange = rangeLabel(transcript?.rangeStart, transcript?.rangeEnd);
+  const framesFrom = video?.framesRangeStart != null ? formatTimecode(video.framesRangeStart) : "";
+  const framesTo = video?.framesRangeEnd != null ? formatTimecode(video.framesRangeEnd) : "";
 
   useEffect(() => {
     if (transcript?.mode) setMode(transcript.mode);
   }, [transcript?.mode]);
 
+  // Диапазон уже загруженного транскрипта подставляется как подсказка, пока
+  // пользователь не начал вводить своё.
+  useEffect(() => {
+    rangeTouched.current = false;
+    setFrom("");
+    setTo("");
+  }, [videoId]);
+
+  useEffect(() => {
+    if (rangeTouched.current) return;
+    setFrom(transcript?.rangeStart != null ? formatTimecode(transcript.rangeStart) : "");
+    setTo(transcript?.rangeEnd != null ? formatTimecode(transcript.rangeEnd) : "");
+  }, [transcript?.rangeStart, transcript?.rangeEnd]);
+
   const runParse = async (forceRefresh: boolean) => {
     if (busy) return;
+    const range = parseTimeRange(from, to);
+    if (range.error) {
+      setError(range.error);
+      return;
+    }
     setBusy(forceRefresh ? "recount" : "parse");
     try {
-      await parseYoutube(videoId, mode, forceRefresh);
+      await parseYoutube(videoId, mode, forceRefresh, range.startSec, range.endSec);
     } finally {
       setBusy(null);
     }
   };
+
+  // Индексы чанков сдвигаются после удаления — идём по убыванию.
+  const removeStubs = () => {
+    const targets = [...hiddenStubs].sort((a, b) => b.index - a.index);
+    for (const stub of targets) deleteAttachment(stub.index, stub.slot);
+  };
+
+  const pendingRange = parseTimeRange(from, to);
+  const pendingRangeLabel = rangeLabel(pendingRange.startSec, pendingRange.endSec);
 
   // Превью: локальный thumb.jpg из кэша, иначе стандартная картинка ytimg,
   // иначе (нет сети/VPN) — тёмная подложка с иконкой.
@@ -131,6 +182,27 @@ export default function YouTubeCard({ videoId }: YouTubeCardProps) {
         </div>
       </div>
 
+      <div className="mt-2 flex flex-wrap items-center gap-1.5 px-1">
+        <span className="text-[10.5px] text-ink-400">Отрезок для контекста:</span>
+        <TimeRangeFields
+          from={from}
+          to={to}
+          onChange={(nextFrom, nextTo) => {
+            rangeTouched.current = true;
+            setFrom(nextFrom);
+            setTo(nextTo);
+          }}
+          disabled={Boolean(busy)}
+        />
+        {cachedRange ? (
+          <span className="badge border-sky-300/20 bg-sky-300/[0.06] text-sky-200">
+            <Clock size={10} />в кэше: {cachedRange}
+          </span>
+        ) : (
+          <span className="text-[9.5px] text-ink-600">пусто — весь ролик</span>
+        )}
+      </div>
+
       <div className="mt-2 flex flex-wrap items-center gap-1.5 px-1 pb-0.5">
         {entry?.status === "loading" ? (
           <span className="inline-flex items-center gap-1.5 text-[10.5px] text-ink-400">
@@ -163,6 +235,7 @@ export default function YouTubeCard({ videoId }: YouTubeCardProps) {
             <span className="badge border-emerald-300/20 bg-emerald-300/[0.06] text-emerald-200">
               <Clock size={10} />
               В контексте: транскрипт {(transcript?.tokenCount ?? 0).toLocaleString("ru-RU")} ток.
+              {cachedRange ? ` · отрезок ${cachedRange}` : ""}
             </span>
             {framesCount > 0 ? (
               <span className="badge border-emerald-300/20 bg-emerald-300/[0.06] text-emerald-200">
@@ -188,7 +261,9 @@ export default function YouTubeCard({ videoId }: YouTubeCardProps) {
               className="icon-btn"
               onClick={() => void runParse(true)}
               disabled={Boolean(busy)}
-              title={`Пересчитать транскрипт в режиме «${MODE_LABELS[mode]}»`}
+              title={`Пересчитать транскрипт в режиме «${MODE_LABELS[mode]}» на отрезке ${
+                pendingRangeLabel ?? "весь ролик"
+              }`}
             >
               {busy === "recount" ? <Loader2 size={13} className="spin" /> : <RotateCcw size={13} />}
             </button>
@@ -218,6 +293,16 @@ export default function YouTubeCard({ videoId }: YouTubeCardProps) {
           <Eye size={12} />
           Кадры{framesCount ? ` (${framesCount})` : ""}
         </button>
+        {hiddenStubs.length ? (
+          <button
+            type="button"
+            className="icon-btn text-ink-400 hover:!text-rose-300"
+            onClick={removeStubs}
+            title={`Удалить из чата заглушки вложения (${hiddenStubs.length}) — сам ролик уже показан этой карточкой`}
+          >
+            <Trash2 size={13} />
+          </button>
+        ) : null}
       </div>
 
       <YouTubePlayerModal
@@ -230,6 +315,8 @@ export default function YouTubeCard({ videoId }: YouTubeCardProps) {
         videoId={videoId}
         open={inspectorOpen}
         onClose={() => setInspectorOpen(false)}
+        initialFrom={framesFrom}
+        initialTo={framesTo}
       />
     </div>
   );

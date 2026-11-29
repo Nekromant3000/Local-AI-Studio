@@ -9,7 +9,7 @@ import {
 } from "../lib/frames";
 import { estimateTokens } from "../lib/frames";
 import { formatBytes } from "../lib/format";
-import { youtubeWatchUrl } from "../lib/youtube";
+import { formatTimecode, youtubeWatchUrl } from "../lib/youtube";
 import type {
   AppSettings,
   AttachmentSlot,
@@ -90,8 +90,14 @@ interface AppState {
     videoId: string,
     mode?: YoutubeTranscriptMode,
     forceRefresh?: boolean,
+    startSec?: number | null,
+    endSec?: number | null,
   ) => Promise<boolean>;
-  extractYoutubeFrames: (videoId: string) => Promise<boolean>;
+  extractYoutubeFrames: (
+    videoId: string,
+    startSec?: number | null,
+    endSec?: number | null,
+  ) => Promise<boolean>;
   captureYoutubeFrame: (videoId: string, timestampSec: number) => Promise<boolean>;
   uploadYoutubeFrame: (videoId: string, file: File, timestampSec: number) => Promise<boolean>;
   deleteYoutubeFrame: (videoId: string, frameId: string) => Promise<boolean>;
@@ -630,7 +636,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
   },
 
-  parseYoutube: async (videoId, mode = "auto", forceRefresh = false) => {
+  parseYoutube: async (videoId, mode = "auto", forceRefresh = false, startSec = null, endSec = null) => {
     set((state) => ({
       youtube: {
         ...state.youtube,
@@ -638,11 +644,21 @@ export const useAppStore = create<AppState>()((set, get) => ({
       },
     }));
     try {
-      const result = await api.parseYoutube(youtubeWatchUrl(videoId), mode, forceRefresh);
+      const result = await api.parseYoutube(
+        youtubeWatchUrl(videoId),
+        mode,
+        forceRefresh,
+        startSec,
+        endSec,
+      );
       await get().refreshYoutube(videoId);
       const title = result.meta.title || videoId;
       const tokens = (result.transcript?.tokenCount ?? 0).toLocaleString("ru-RU");
-      set({ notice: `Видео «${title}» загружено в контекст · транскрипт ≈${tokens} ток.` });
+      const range =
+        startSec === null && endSec === null
+          ? ""
+          : ` · отрезок ${formatTimecode(startSec ?? 0)}–${endSec === null ? "конца" : formatTimecode(endSec)}`;
+      set({ notice: `Видео «${title}» загружено в контекст · транскрипт ≈${tokens} ток.${range}` });
       void get().refreshTokens();
       return true;
     } catch (error) {
@@ -654,12 +670,17 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
   },
 
-  extractYoutubeFrames: async (videoId) => {
+  extractYoutubeFrames: async (videoId, startSec = null, endSec = null) => {
     try {
-      const result = await api.extractYoutubeFrames(videoId);
+      // max_frames/min_interval_sec — значения по умолчанию API (undefined = default)
+      const result = await api.extractYoutubeFrames(videoId, undefined, undefined, startSec, endSec);
       await get().refreshYoutube(videoId);
       const tokens = (result.tokenCount ?? 0).toLocaleString("ru-RU");
-      set({ notice: `Нарезано кадров: ${result.frames.length} · кадры ≈${tokens} ток.` });
+      const range =
+        startSec === null && endSec === null
+          ? ""
+          : ` · отрезок ${formatTimecode(startSec ?? 0)}–${endSec === null ? "конца" : formatTimecode(endSec)}`;
+      set({ notice: `Нарезано кадров: ${result.frames.length} · кадры ≈${tokens} ток.${range}` });
       void get().refreshTokens();
       return true;
     } catch (error) {

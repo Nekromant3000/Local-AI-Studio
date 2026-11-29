@@ -9,20 +9,30 @@ import {
 } from "lucide-react";
 import clsx from "clsx";
 import { youtubeFrameUrl } from "../lib/api";
-import { parseTimecode } from "../lib/youtube";
+import { formatTimecode, parseTimeRange, parseTimecode } from "../lib/youtube";
 import { useAppStore } from "../store/useAppStore";
 import Modal from "./Modal";
+import TimeRangeFields from "./TimeRangeFields";
 
 interface FrameInspectorModalProps {
   videoId: string;
   open: boolean;
   onClose: () => void;
+  /** Диапазон предыдущей нарезки (ММ:СС) — подсказывается при повторном открытии. */
+  initialFrom?: string;
+  initialTo?: string;
 }
 
 // Инспектор кадров видео: все кадры в хронологическом порядке с таймкодами,
 // умная нарезка, удаление и вставка своих скриншотов (файл или Ctrl+V)
 // с обязательным таймкодом ММ:СС — ровно те подписи, что увидит модель.
-export default function FrameInspectorModal({ videoId, open, onClose }: FrameInspectorModalProps) {
+export default function FrameInspectorModal({
+  videoId,
+  open,
+  onClose,
+  initialFrom = "",
+  initialTo = "",
+}: FrameInspectorModalProps) {
   const entry = useAppStore((state) => state.youtube[videoId] ?? null);
   const refreshYoutube = useAppStore((state) => state.refreshYoutube);
   const extractYoutubeFrames = useAppStore((state) => state.extractYoutubeFrames);
@@ -32,11 +42,27 @@ export default function FrameInspectorModal({ videoId, open, onClose }: FrameIns
 
   const [timecode, setTimecode] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const [from, setFrom] = useState(initialFrom);
+  const [to, setTo] = useState(initialTo);
   const fileRef = useRef<HTMLInputElement>(null);
   const timecodeRef = useRef<HTMLInputElement>(null);
 
-  const frames = entry?.video?.frames ?? [];
-  const framesTokens = entry?.video?.framesTokenCount ?? 0;
+  const video = entry?.video ?? null;
+  const frames = video?.frames ?? [];
+  const framesTokens = video?.framesTokenCount ?? 0;
+  const framesRange =
+    video && (video.framesRangeStart != null || video.framesRangeEnd != null)
+      ? `${formatTimecode(video.framesRangeStart ?? 0)}–${video.framesRangeEnd == null ? "конца" : formatTimecode(video.framesRangeEnd)}`
+      : null;
+  const effectiveInterval = video?.framesEffectiveInterval ?? null;
+
+  // Открываем модалку — подставляем диапазон последней нарезки (он же в кэше).
+  useEffect(() => {
+    if (!open) return;
+    setFrom(initialFrom);
+    setTo(initialTo);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, videoId]);
 
   useEffect(() => {
     if (!open) return;
@@ -78,9 +104,14 @@ export default function FrameInspectorModal({ videoId, open, onClose }: FrameIns
 
   const cutFrames = async () => {
     if (busy) return;
+    const range = parseTimeRange(from, to);
+    if (range.error) {
+      setError(range.error);
+      return;
+    }
     setBusy("cut");
     try {
-      await extractYoutubeFrames(videoId);
+      await extractYoutubeFrames(videoId, range.startSec, range.endSec);
     } finally {
       setBusy(null);
     }
@@ -147,6 +178,29 @@ export default function FrameInspectorModal({ videoId, open, onClose }: FrameIns
           event.target.value = "";
         }}
       />
+
+      <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] bg-white/[0.02] px-3 py-2">
+        <span className="text-[11px] text-ink-300">Нарезать на отрезке:</span>
+        <TimeRangeFields
+          from={from}
+          to={to}
+          onChange={(nextFrom, nextTo) => {
+            setFrom(nextFrom);
+            setTo(nextTo);
+          }}
+          disabled={Boolean(busy)}
+        />
+        <span className="text-[10px] text-ink-500">
+          пусто — весь ролик; в коротком фрагменте шаг нарезки ужимается сам, чтобы взять
+          сразу несколько разных кадров
+        </span>
+        {framesRange ? (
+          <span className="badge ml-auto border-sky-300/20 bg-sky-300/[0.06] text-sky-200">
+            в кэше: {framesRange}
+            {effectiveInterval ? ` · интервал ${effectiveInterval} с` : ""}
+          </span>
+        ) : null}
+      </div>
 
       <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] bg-white/[0.02] px-3 py-2">
         <span className="text-[11px] text-ink-300">Таймкод нового кадра:</span>

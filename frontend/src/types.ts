@@ -210,6 +210,9 @@ export interface YoutubeTranscript {
   model?: string | null;
   language?: string | null;
   duration?: number | null;
+  /** Фрагмент ролика, для которого построен транскрипт (null — весь ролик). */
+  rangeStart?: number | null;
+  rangeEnd?: number | null;
   tokenCount: number;
   createdAt?: string;
   segmentsCount?: number;
@@ -238,6 +241,10 @@ export interface YoutubeVideo {
   thumbUrl: string | null;
   frames: YoutubeFrame[];
   framesTokenCount: number | null;
+  /** Параметры последней нарезки: интервал и фактический шаг (null — весь ролик). */
+  framesRangeStart?: number | null;
+  framesRangeEnd?: number | null;
+  framesEffectiveInterval?: number | null;
 }
 
 export interface UploadedAsset {

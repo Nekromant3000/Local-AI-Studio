@@ -42,6 +42,9 @@ class ParseRequest(BaseModel):
     url: str
     mode: str = "auto"
     forceRefresh: bool = False
+    # фрагмент ролика (секунды): транскрипт берётся только из этого интервала
+    start_sec: float | None = None
+    end_sec: float | None = None
 
 
 class ExtractFramesRequest(BaseModel):
@@ -49,6 +52,9 @@ class ExtractFramesRequest(BaseModel):
 
     max_frames: int = DEFAULT_MAX_FRAMES
     min_interval_sec: float = DEFAULT_MIN_INTERVAL_SEC
+    # фрагмент ролика (секунды): кадры режутся только из этого интервала
+    start_sec: float | None = None
+    end_sec: float | None = None
 
 
 class CaptureFrameRequest(BaseModel):
@@ -68,6 +74,8 @@ async def parse_youtube(payload: ParseRequest) -> dict[str, Any]:
 
     Режимы: ``auto`` (ручные субтитры → автосубтитры → Whisper), ``whisper``
     (локальный large-v3-turbo, CPU int8), ``diarize`` (+разметка спикеров).
+    ``start_sec``/``end_sec`` — расшифровать только фрагмент ролика (экономия
+    токенов в чате); границы за пределами видео подтягиваются к его длительности.
     """
     if not extract_video_id(payload.url):
         raise HTTPException(
@@ -79,7 +87,14 @@ async def parse_youtube(payload: ParseRequest) -> dict[str, Any]:
     if mode not in TRANSCRIPT_MODES:
         raise HTTPException(400, f"mode должен быть одним из: {', '.join(TRANSCRIPT_MODES)}")
     try:
-        return await run_in_threadpool(parse_video, payload.url, mode, payload.forceRefresh)
+        return await run_in_threadpool(
+            parse_video,
+            payload.url,
+            mode,
+            payload.forceRefresh,
+            payload.start_sec,
+            payload.end_sec,
+        )
     except YoutubeError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
 
@@ -106,6 +121,9 @@ def get_cached_video(video_id: str) -> dict[str, Any]:
         "thumbUrl": f"/api/youtube/{video_id}/thumb" if thumb.is_file() else None,
         "frames": frames_record["frames"],
         "framesTokenCount": frames_record["tokenCount"],
+        "framesRangeStart": frames_record.get("rangeStart"),
+        "framesRangeEnd": frames_record.get("rangeEnd"),
+        "framesEffectiveInterval": frames_record.get("effectiveMinIntervalSec"),
     }
 
 
@@ -137,11 +155,21 @@ async def extract_frames(video_id: str, payload: ExtractFramesRequest) -> dict[s
     более ``max_frames`` (4..20, по умолчанию 10) лучших кадра с дистанцией не
     меньше ``min_interval_sec`` (по умолчанию 4 с — защита от «СДВГ-монтажа»).
     Ручные (``manual``) кадры сохраняются, старые ``auto`` заменяются.
+
+    ``start_sec``/``end_sec`` — резать кадры только из этого фрагмента: из
+    YouTube скачивается именно он, а шаг нарезки автоматически сжимается
+    (минимум ``0.5`` с), чтобы на коротком интервале всё равно набралось
+    ``max_frames`` кадров.
     """
     _validate_video_id(video_id)
     try:
         return await run_in_threadpool(
-            extract_smart_frames, video_id, payload.max_frames, payload.min_interval_sec
+            extract_smart_frames,
+            video_id,
+            payload.max_frames,
+            payload.min_interval_sec,
+            payload.start_sec,
+            payload.end_sec,
         )
     except YoutubeError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc

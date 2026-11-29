@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Bot,
@@ -22,7 +22,7 @@ import CopyButton from "./CopyButton";
 import MarkdownView from "./MarkdownView";
 import ThinkingBlock from "./ThinkingBlock";
 import UrlContextChips from "./UrlContextChips";
-import YouTubeCards from "./YouTubeCards";
+import YouTubeCards, { collectVideoIds, isHiddenYoutubeAttachment } from "./YouTubeCards";
 
 interface MessageFrameProps {
   turn: DisplayTurn;
@@ -48,6 +48,13 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
   );
 
   const mainChunk = turn.chunks.find((entry) => entry.index === turn.mainIndex)?.chunk;
+  // YouTube-видео сообщения считаем один раз: по ним рисуются карточки, а
+  // серые заглушки вложений тех же роликов скрываются в блоке вложений.
+  const youtubeIds = useMemo(() => (isUser ? collectVideoIds(turn) : []), [isUser, turn]);
+  const visibleAttachments = useMemo(
+    () => turn.attachments.filter((item) => !isHiddenYoutubeAttachment(item, youtubeIds)),
+    [turn.attachments, youtubeIds],
+  );
   const serviceData: Array<{ label: string; value: unknown }> = [];
   if (mainChunk?.grounding) serviceData.push({ label: "Grounding", value: mainChunk.grounding });
   if (mainChunk?.citations?.length)
@@ -369,8 +376,10 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
     </>
   );
 
-  const attachmentsBlock: ReactNode = turn.attachments.length ? (
-    <AttachmentGrid chatId={chatId} attachments={turn.attachments} />
+  // Легаси-заглушки YouTube (серые `application/octet-stream`) скрыты: их уже
+  // показывает карточка ролика, и удалить их можно корзиной на самой карточке.
+  const attachmentsBlock: ReactNode = visibleAttachments.length ? (
+    <AttachmentGrid chatId={chatId} attachments={visibleAttachments} />
   ) : null;
 
   // Сообщения пользователя: вложения — самостоятельные блоки-фреймы сверху,
@@ -379,7 +388,7 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
     return (
       <section className="group/frame animate-fade-up flex justify-end">
         <div className="ml-auto flex w-full max-w-[min(820px,94%)] flex-col items-end gap-3">
-          {!editing ? <YouTubeCards turn={turn} /> : null}
+          {!editing ? <YouTubeCards turn={turn} videoIds={youtubeIds} /> : null}
           {!editing ? attachmentsBlock : null}
 
           <div className="w-full rounded-2xl border border-[#293b63]/80 bg-[#101a31]/75 px-4 py-3 shadow-[0_1px_0_rgba(255,255,255,.03)_inset]">

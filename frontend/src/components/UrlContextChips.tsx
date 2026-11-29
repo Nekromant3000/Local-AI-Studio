@@ -3,6 +3,7 @@ import { DownloadCloud, Link2, Loader2, RotateCcw, X } from "lucide-react";
 import clsx from "clsx";
 import { api } from "../lib/api";
 import { domainOf, extractUrls } from "../lib/links";
+import { extractYoutubeLink } from "../lib/youtube";
 import { useAppStore } from "../store/useAppStore";
 
 interface UrlContextChipsProps {
@@ -12,6 +13,7 @@ interface UrlContextChipsProps {
 
 // Компактные чипы ссылок под сообщением пользователя: заголовок/домен,
 // число токенов извлечённого текста и кнопка исключения из контекста.
+// Ссылки на YouTube/Shorts здесь не показываются: для них есть YouTubeCard.
 export default function UrlContextChips({ text }: UrlContextChipsProps) {
   const items = useAppStore((state) => state.urlContextItems);
   const urlContext = useAppStore(
@@ -23,7 +25,10 @@ export default function UrlContextChips({ text }: UrlContextChipsProps) {
   const refreshTokens = useAppStore((state) => state.refreshTokens);
   const [loadingUrl, setLoadingUrl] = useState<string | null>(null);
 
-  const links = useMemo(() => extractUrls(text), [text]);
+  const links = useMemo(
+    () => extractUrls(text).filter((url) => extractYoutubeLink(url) === null),
+    [text],
+  );
   if (!links.length) return null;
 
   const byUrl = new Map(items.map((item) => [item.url, item]));

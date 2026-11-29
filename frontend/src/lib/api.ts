@@ -257,10 +257,18 @@ export const api = {
     url: string,
     mode: YoutubeTranscriptMode = "auto",
     forceRefresh = false,
+    startSec: number | null = null,
+    endSec: number | null = null,
   ): Promise<{ ok: boolean; videoId: string; meta: YoutubeMeta; transcript: YoutubeTranscript }> {
     return request(`/youtube/parse`, {
       method: "POST",
-      body: JSON.stringify({ url, mode, forceRefresh }),
+      body: JSON.stringify({
+        url,
+        mode,
+        forceRefresh,
+        start_sec: startSec,
+        end_sec: endSec,
+      }),
     });
   },
 
@@ -272,10 +280,17 @@ export const api = {
     videoId: string,
     maxFrames = 10,
     minIntervalSec = 4,
+    startSec: number | null = null,
+    endSec: number | null = null,
   ): Promise<{ ok: boolean; videoId: string; frames: YoutubeFrame[]; tokenCount: number | null }> {
     return request(`/youtube/${encodeURIComponent(videoId)}/extract-frames`, {
       method: "POST",
-      body: JSON.stringify({ max_frames: maxFrames, min_interval_sec: minIntervalSec }),
+      body: JSON.stringify({
+        max_frames: maxFrames,
+        min_interval_sec: minIntervalSec,
+        start_sec: startSec,
+        end_sec: endSec,
+      }),
     });
   },
 

@@ -69,3 +69,31 @@ export function parseTimecode(value: string): number | null {
   if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
   return parts.reduce((acc, n) => acc * 60 + n, 0);
 }
+
+export interface TimeRange {
+  startSec: number | null;
+  endSec: number | null;
+  /** Текст подсказки, если поле заполнено, но не разбирается (null — всё в порядке). */
+  error: string | null;
+}
+
+/**
+ * Поля «От»/«До» (Ч:ММ:СС / ММ:СС / секунды) → границы интервала.
+ * Пустое поле означает «без границы»: «От» пуст → с начала, «До» пуст → до конца ролика.
+ */
+export function parseTimeRange(from: string, to: string): TimeRange {
+  const hasFrom = from.trim().length > 0;
+  const hasTo = to.trim().length > 0;
+  const startSec = hasFrom ? parseTimecode(from) : null;
+  const endSec = hasTo ? parseTimecode(to) : null;
+  if (hasFrom && startSec === null) {
+    return { startSec: null, endSec: null, error: "«От»: ожидаем время — 90, 12:34 или 1:02:03" };
+  }
+  if (hasTo && endSec === null) {
+    return { startSec: null, endSec: null, error: "«До»: ожидаем время — 90, 12:34 или 1:02:03" };
+  }
+  if (startSec !== null && endSec !== null && endSec <= startSec) {
+    return { startSec: null, endSec: null, error: "«До» должно быть позже, чем «От»" };
+  }
+  return { startSec, endSec, error: null };
+}

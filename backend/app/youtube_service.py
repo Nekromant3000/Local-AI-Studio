@@ -16,6 +16,14 @@
                    ``[MM:SS] [Спикер N]: текст`` по паузам и смене акустических
                    признаков сегментов (эвристика, без pyannote-моделей).
 
+Опциональный отрезок времени (``start_sec``/``end_sec``, секунды): субтитры
+фильтруются по интервалу, Whisper расшифровывает только отрезок
+(``clip_timestamps``), а ``extract_smart_frames`` скачивает через yt-dlp и
+анализирует только секцию ``[start_sec, end_sec]`` (отбор кадров строго внутри
+отрезка, ``min_interval_sec`` адаптивно уменьшается для коротких фрагментов).
+В ``transcript.json`` диапазон сохраняется как ``rangeStart``/``rangeEnd`` —
+кэш различает «весь ролик» и конкретный отрезок.
+
 Кадры (``frames.json`` + ``frames/*.jpg`` внутри того же кэша):
   * ``extract_smart_frames`` — скачивает видео в среднем качестве (mp4 ≤720p во
     временный файл), анализирует OpenCV: разница гистограмм (смена сцены) и
@@ -80,6 +88,9 @@ MAX_MAX_FRAMES = 20
 DEFAULT_MIN_INTERVAL_SEC = 4.0  # защита от «СДВГ-монтажа» (частые перебивки)
 MIN_MIN_INTERVAL_SEC = 1.0
 MAX_MIN_INTERVAL_SEC = 60.0
+ADAPTIVE_INTERVAL_FLOOR_SEC = 0.5  # пол адаптивного min_interval_sec в отрезке
+PRECISE_CUT_MAX_SPAN_SEC = 300.0  # короткие отрезки yt-dlp режет точно (перекодирование)
+MIN_RANGE_SPAN_SEC = 1.0  # минимальная длина выбранного интервала, секунд
 FRAME_SAMPLE_STEP_SEC = 1.0  # шаг анализа видео (~1 кадр в секунду)
 FRAME_ANALYSIS_WIDTH = 320  # предварительное уменьшение кадра для OpenCV
 FRAME_SCENE_WEIGHT = 0.5  # вес смены сцены относительно «информативности»
@@ -454,6 +465,63 @@ def _fetch_subtitles(video_id: str) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
+# Интервал времени и длительность медиафайла
+# ---------------------------------------------------------------------------
+
+
+def _resolve_time_range(
+    start_sec: float | None,
+    end_sec: float | None,
+    duration_sec: float | None = None,
+) -> tuple[float | None, float | None]:
+    """Проверяет и ограничивает интервал ``[start_sec, end_sec]`` рамками видео.
+
+    ``(None, None)`` — интервал не задан, берём ролик целиком. Граница «до»
+    подтягивается к длительности, если вышла за неё.
+    """
+    if start_sec is None and end_sec is None:
+        return None, None
+    start = max(0.0, float(start_sec or 0.0))
+    end = float(end_sec) if end_sec is not None else None
+    if duration_sec and duration_sec > 0:
+        if start >= duration_sec:
+            raise YoutubeError(
+                f"Отметка «от» {format_timestamp(start)} вне длительности видео "
+                f"({format_timestamp(duration_sec)})",
+                422,
+            )
+        if end is None or end > duration_sec:
+            end = duration_sec
+        start = min(start, max(0.0, duration_sec - 0.01))
+    if end is not None and end <= start:
+        raise YoutubeError(
+            f"Некорректный интервал: «до» ({end:.1f} с) не позже «от» ({start:.1f} с)", 422
+        )
+    if end is not None and end - start < MIN_RANGE_SPAN_SEC:
+        raise YoutubeError(
+            f"Слишком короткий интервал {start:.1f}–{end:.1f} с "
+            f"(минимум {MIN_RANGE_SPAN_SEC:g} с)",
+            422,
+        )
+    return start, end
+
+
+def _media_duration_sec(path: Path) -> float | None:
+    """Длительность локального медиафайла в секундах (PyAV), None если не удалось."""
+    try:
+        import av
+
+        _ensure_av_compat()
+        with av.open(str(path)) as container:
+            duration = container.duration
+            if duration:
+                return float(duration) / float(av.time_base)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Не удалось определить длительность {path.name}: {exc}")
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Локальный Whisper (faster-whisper, CPU int8 — без VRAM)
 # ---------------------------------------------------------------------------
 
@@ -531,6 +599,22 @@ def _download_audio(video_id: str, temp_dir: Path) -> Path:
     return max(files, key=lambda path: path.stat().st_size)
 
 
+def _load_audio(video_id: str, temp_dir: Path) -> Path:
+    """Аудиодорожка ролика: берёт из кэша ``audio-src.*``, иначе скачивает и кэширует."""
+    folder = cache_dir(video_id)
+    cached = [path for path in folder.glob("audio-src.*") if path.is_file()]
+    if cached:
+        return max(cached, key=lambda path: path.stat().st_size)
+    source = _download_audio(video_id, temp_dir)
+    try:
+        target = folder / f"audio-src{source.suffix}"
+        shutil.copyfile(source, target)
+        return target
+    except OSError as exc:  # noqa: BLE001 — кэш аудио удобен, но не обязателен
+        logger.warning(f"YouTube {video_id}: аудио не закешировано: {exc}")
+        return source
+
+
 def assign_speakers(segments: list[dict[str, Any]]) -> None:
     """Эвристическая диаризация: смена спикера по длинным паузам и сдвигам
     акустических признаков сегментов (avg_logprob). Индекс в ``seg["speaker"]``."""
@@ -560,19 +644,45 @@ def assign_speakers(segments: list[dict[str, Any]]) -> None:
         previous_logprob = segment.get("avgLogProb")
 
 
-def _transcribe_with_whisper(video_id: str, diarize: bool) -> dict[str, Any]:
+def _whisper_kwargs(
+    start_sec: float | None, end_sec: float | None, duration_sec: float | None
+) -> dict[str, Any]:
+    """Параметры ``model.transcribe``; ``clip_timestamps`` режет только интервал."""
+    kwargs: dict[str, Any] = {"vad_filter": True, "beam_size": 5}
+    if start_sec is None:
+        return kwargs
+    stop = end_sec if end_sec is not None else duration_sec
+    if not stop or stop <= start_sec:
+        logger.warning(
+            "Whisper: неизвестна длительность аудио — расшифровываю ролик целиком"
+        )
+        return kwargs
+    kwargs["clip_timestamps"] = f"{start_sec:.3f},{stop:.3f}"
+    return kwargs
+
+
+def _transcribe_with_whisper(
+    video_id: str,
+    diarize: bool,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    audio_path: Path | None = None,
+) -> dict[str, Any]:
     """Whisper large-v3-turbo (CPU int8): аудио во временный файл → текст.
 
-    Режим ``diarize`` дополнительно размечает реплики ``[Спикер N]``."""
+    Режим ``diarize`` дополнительно размечает реплики ``[Спикер N]``.
+    ``start_sec``/``end_sec`` — расшифровывается только этот отрезок
+    (``clip_timestamps``: декодер сразу перематывает к нужной позиции).
+    """
     with tempfile.TemporaryDirectory(prefix="lai-yt-audio-") as raw_dir:
         temp_dir = Path(raw_dir)
-        audio_path = _download_audio(video_id, temp_dir)
+        source = audio_path or _load_audio(video_id, temp_dir)
+        duration_sec = _media_duration_sec(source)
+        start, end = _resolve_time_range(start_sec, end_sec, duration_sec)
         model = _get_whisper_model()
         _ensure_av_compat()
         try:
-            segment_iter, info = model.transcribe(
-                str(audio_path), vad_filter=True, beam_size=5
-            )
+            segment_iter, info = model.transcribe(str(source), **_whisper_kwargs(start, end, duration_sec))
             raw_segments: list[dict[str, Any]] = []
             for seg in segment_iter:
                 text = str(getattr(seg, "text", "") or "").strip()
@@ -616,6 +726,8 @@ def _transcribe_with_whisper(video_id: str, diarize: bool) -> dict[str, Any]:
         "language": str(getattr(info, "language", "") or ""),
         "languageProbability": round(float(getattr(info, "language_probability", 0.0)), 3),
         "duration": duration,
+        "rangeStart": round(start, 3) if start is not None else None,
+        "rangeEnd": round(end, 3) if end is not None else None,
         "createdAt": utc_now_iso(),
         "text": text,
         "tokenCount": count_tokens(text),
@@ -628,8 +740,31 @@ def _transcribe_with_whisper(video_id: str, diarize: bool) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _subtitle_record(video_id: str, subs: dict[str, Any], mode: str) -> dict[str, Any]:
-    segments = subs["segments"]
+def _filter_segments(
+    segments: list[dict[str, Any]],
+    start_sec: float | None,
+    end_sec: float | None,
+) -> list[dict[str, Any]]:
+    """Оставляет сегменты, пересекающиеся с интервалом (экономия токенов)."""
+    if start_sec is None and end_sec is None:
+        return segments
+    start = start_sec or 0.0
+    end = end_sec if end_sec is not None else float("inf")
+    return [
+        segment
+        for segment in segments
+        if float(segment.get("end") or 0.0) > start and float(segment.get("start") or 0.0) < end
+    ]
+
+
+def _subtitle_record(
+    video_id: str,
+    subs: dict[str, Any],
+    mode: str,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+) -> dict[str, Any]:
+    segments = _filter_segments(list(subs["segments"]), start_sec, end_sec)
     lines = [
         f"[{format_timestamp(seg['start'])}] {seg['text']}" for seg in segments
     ]
@@ -640,6 +775,8 @@ def _subtitle_record(video_id: str, subs: dict[str, Any], mode: str) -> dict[str
         "source": subs["kind"],
         "language": subs["language"],
         "duration": int(segments[-1]["end"]) if segments else 0,
+        "rangeStart": round(start_sec, 3) if start_sec is not None else None,
+        "rangeEnd": round(end_sec, 3) if end_sec is not None else None,
         "createdAt": utc_now_iso(),
         "text": text,
         "tokenCount": count_tokens(text),
@@ -647,12 +784,33 @@ def _subtitle_record(video_id: str, subs: dict[str, Any], mode: str) -> dict[str
     }
 
 
-def get_transcript(video_id: str, mode: str = "auto", force_refresh: bool = False) -> dict[str, Any]:
-    """Готовый транскрипт из кэша или новый (с сохранением в ``transcript.json``)."""
+def get_transcript(
+    video_id: str,
+    mode: str = "auto",
+    force_refresh: bool = False,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+) -> dict[str, Any]:
+    """Готовый транскрипт из кэша или новый (с сохранением в ``transcript.json``).
+
+    ``start_sec``/``end_sec`` — фрагмент ролика: субтитры фильтруются по
+    интервалу, Whisper расшифровывает только его. Кэш учитывает интервал,
+    поэтому повторный запрос других границ пересчитывается.
+    """
     if mode not in TRANSCRIPT_MODES:
         raise YoutubeError("mode: auto | whisper | diarize", 400)
+    meta = load_meta(video_id)
+    total = float((meta or {}).get("duration") or 0) or None
+    start, end = _resolve_time_range(start_sec, end_sec, total)
+
     cached = load_transcript(video_id)
-    if cached and cached.get("mode") == mode and not force_refresh:
+    if (
+        cached
+        and cached.get("mode") == mode
+        and not force_refresh
+        and cached.get("rangeStart") == (round(start, 3) if start is not None else None)
+        and cached.get("rangeEnd") == (round(end, 3) if end is not None else None)
+    ):
         return cached
 
     record: dict[str, Any] | None = None
@@ -665,14 +823,23 @@ def get_transcript(video_id: str, mode: str = "auto", force_refresh: bool = Fals
             if isinstance(exc, YoutubeNetworkError) or exc.status_code != 422:
                 raise
             subs = None
-        if subs:
-            record = _subtitle_record(video_id, subs, mode="auto")
+        had_subs = bool(subs)
+        if subs and _filter_segments(list(subs["segments"]), start, end):
+            record = _subtitle_record(video_id, subs, mode="auto", start_sec=start, end_sec=end)
         else:
-            record = _transcribe_with_whisper(video_id, diarize=False)
+            # субтитров нет (или весь интервал вне них) — только выбранный отрезок аудио
+            record = _transcribe_with_whisper(video_id, diarize=False, start_sec=start, end_sec=end)
             record["mode"] = "auto"
-            record["sourceNote"] = "Субтитры не найдены — использован локальный Whisper"
+            if had_subs:
+                record["sourceNote"] = (
+                    "В выбранном интервале субтитров нет — использован локальный Whisper"
+                )
+            else:
+                record["sourceNote"] = "Субтитры не найдены — использован локальный Whisper"
     else:
-        record = _transcribe_with_whisper(video_id, diarize=(mode == "diarize"))
+        record = _transcribe_with_whisper(
+            video_id, diarize=(mode == "diarize"), start_sec=start, end_sec=end
+        )
 
     folder = cache_dir(video_id)
     atomic_write_json(folder / "transcript.json", record)
@@ -691,6 +858,8 @@ def _transcript_summary(record: dict[str, Any]) -> dict[str, Any]:
             "model",
             "language",
             "duration",
+            "rangeStart",
+            "rangeEnd",
             "tokenCount",
             "createdAt",
         )
@@ -701,7 +870,13 @@ def _transcript_summary(record: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-def parse_video(url: str, mode: str = "auto", force_refresh: bool = False) -> dict[str, Any]:
+def parse_video(
+    url: str,
+    mode: str = "auto",
+    force_refresh: bool = False,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+) -> dict[str, Any]:
     """Полный цикл: метаданные + превью + транскрипт, всё в кэш."""
     video_id = extract_video_id(url)
     if not video_id:
@@ -710,7 +885,7 @@ def parse_video(url: str, mode: str = "auto", force_refresh: bool = False) -> di
             400,
         )
     meta = get_meta(video_id, force_refresh)
-    transcript = get_transcript(video_id, mode, force_refresh)
+    transcript = get_transcript(video_id, mode, force_refresh, start_sec, end_sec)
     return {
         "ok": True,
         "videoId": video_id,
@@ -740,12 +915,22 @@ def load_frames(video_id: str) -> dict[str, Any]:
         "videoId": video_id,
         "updatedAt": data.get("updatedAt"),
         "tokenCount": data.get("tokenCount"),
+        "rangeStart": data.get("rangeStart"),
+        "rangeEnd": data.get("rangeEnd"),
+        "effectiveMinIntervalSec": data.get("effectiveMinIntervalSec"),
         "frames": [frame for frame in frames if isinstance(frame, dict)],
     }
 
 
-def _save_frames(video_id: str, frames: list[dict[str, Any]]) -> dict[str, Any]:
-    """Сохраняет список кадров, всегда отсортированный по ``timestamp_sec``."""
+def _save_frames(
+    video_id: str,
+    frames: list[dict[str, Any]],
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Сохраняет список кадров, всегда отсортированный по ``timestamp_sec``.
+
+    ``meta`` — параметры последней нарезки (интервал, фактический шаг).
+    """
     cleaned = [frame for frame in frames if isinstance(frame, dict) and frame.get("filename")]
     cleaned.sort(key=lambda frame: float(frame.get("timestamp_sec") or 0.0))
     record = {
@@ -756,6 +941,8 @@ def _save_frames(video_id: str, frames: list[dict[str, Any]]) -> dict[str, Any]:
         ),
         "frames": cleaned,
     }
+    if meta:
+        record.update({key: value for key, value in meta.items() if value is not None})
     atomic_write_json(cache_dir(video_id) / "frames.json", record)
     return record
 
@@ -830,10 +1017,79 @@ def ffmpeg_exe() -> str:
         ) from exc
 
 
-def _download_video(video_id: str, temp_dir: Path) -> Path:
-    """Скачивает видео в среднем качестве (прогрессивный mp4 ≤720p) во временный
-    файл. Вызывающий отвечает за удаление (yt-dlp: таймаут 15 с, 0 ретраев)."""
+def _video_download_options(temp_dir: Path, start_sec: float, end_sec: float | None) -> dict[str, Any]:
+    """Настройки yt-dlp для скачивания только фрагмента ``[start_sec, end_sec]``.
+
+    ``FFmpegFD`` с ``download_ranges`` вырезает интервал на лету;
+    ``force_keyframes_at_cuts`` перекодирует границы, чтобы фрагмент начинался
+    ровно с нужной минуты (для длинных отрезков точность не важна — экономим CPU).
+    """
+    span = (end_sec if end_sec is not None else start_sec + PRECISE_CUT_MAX_SPAN_SEC) - start_sec
+    precise = span <= PRECISE_CUT_MAX_SPAN_SEC
+    exe = ffmpeg_exe()
+    return {
+        "skip_download": False,
+        "format": (
+            "mp4[height<=480]/mp4[height<=720]"
+            "/best[ext=mp4][height<=720]/best[height<=720]/best"
+        ),
+        "outtmpl": str(temp_dir / "clip.%(ext)s"),
+        "ffmpeg_location": os.path.dirname(exe) or exe,
+        "preferredhandler": "ffmpeg",
+        "prefer_ffmpeg": True,
+        "force_keyframes_at_cuts": precise,
+        "download_ranges": lambda info, ydl: [
+            {"start_time": start_sec, "end_time": end_sec}
+        ],
+    }
+
+
+def _download_video_section(video_id: str, temp_dir: Path, start_sec: float, end_sec: float | None) -> Path:
+    """Скачивает из YouTube только фрагмент ролика (экономия трафика и времени)."""
     import yt_dlp
+
+    try:
+        with yt_dlp.YoutubeDL(_ytdlp_base_options() | _video_download_options(temp_dir, start_sec, end_sec)) as ydl:
+            ydl.extract_info(watch_url(video_id), download=True)
+    except YoutubeError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise _wrap_network_error(exc, "YouTube (скачивание фрагмента)") from exc
+
+    files = [path for path in temp_dir.glob("clip.*") if path.is_file()]
+    if not files:
+        raise YoutubeError("Не удалось скачать фрагмент видеопотока ролика", 502)
+    return max(files, key=lambda path: path.stat().st_size)
+
+
+def _download_video(
+    video_id: str,
+    temp_dir: Path,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+) -> tuple[Path, float]:
+    """Скачивает видео в среднем качестве (прогрессивный mp4 ≤720p) во временный файл.
+
+    Если задан интервал, скачивается только он; вызывающий получает путь и смещение
+    ``offset`` — сколько секунд локального файла соответствуют нулю ролика.
+    Вызывающий отвечает за удаление (yt-dlp: таймаут 15 с, 0 ретраев).
+    """
+    import yt_dlp
+
+    if start_sec is not None:
+        try:
+            return _download_video_section(video_id, temp_dir, start_sec, end_sec), start_sec
+        except YoutubeNetworkError:
+            raise  # сети нет — скачивание целиком тоже не выйдет
+        except YoutubeError as exc:
+            # YouTube/yt-dlp не дали вырезать фрагмент (например, лив-трансляция
+            # или нестандартные протоколы) — берём ролик целиком и режем при анализе
+            logger.warning(
+                "YouTube %s: фрагмент %s не скачан (%s), скачиваю ролик целиком",
+                video_id,
+                f"{start_sec}-{end_sec}",
+                exc,
+            )
 
     options = _ytdlp_base_options() | {
         "skip_download": False,
@@ -854,7 +1110,7 @@ def _download_video(video_id: str, temp_dir: Path) -> Path:
     files = [path for path in temp_dir.glob("video.*") if path.is_file()]
     if not files:
         raise YoutubeError("Не удалось скачать видеопоток ролика", 502)
-    return max(files, key=lambda path: path.stat().st_size)
+    return max(files, key=lambda path: path.stat().st_size), 0.0
 
 
 def _direct_stream_url(video_id: str) -> str:
@@ -957,13 +1213,17 @@ def _read_frame_bgr(path: Path, frame_index: int) -> Any:
     return frame if ok and frame is not None else None
 
 
-def _analyze_video(path: Path) -> tuple[list[dict[str, Any]], float]:
+def _analyze_video(path: Path, offset_sec: float = 0.0) -> tuple[list[dict[str, Any]], float]:
     """OpenCV-скан локального файла (~1 кадр/с).
 
     Для каждого сэмпла: ``sceneChange`` — расстояние Бхаттачарьи между
     гистограммами яркости соседних сэмпов (смена сцены) и ``edgeDensity`` —
     доля пикселей Canny («информативность»: текст, код, таблицы, интерфейс).
     ``score = edgeDensity + FRAME_SCENE_WEIGHT * sceneChange``.
+
+    ``offset_sec`` — смещение локального файла относительно начала ролика
+    (когда скачан только фрагмент): метки времени возвращаются в координатах
+    всего видео, чтобы кадры и транскрипт совпадали.
     """
     import cv2
 
@@ -1005,9 +1265,9 @@ def _analyze_video(path: Path) -> tuple[list[dict[str, Any]], float]:
                     )
                     edges = cv2.Canny(gray, 80, 160)
                     density = float(edges.mean()) / 255.0
-                    timestamp = index / fps
+                    timestamp = offset_sec + index / fps
                     if duration:
-                        timestamp = min(timestamp, duration)
+                        timestamp = min(timestamp, offset_sec + duration)
                     samples.append(
                         {
                             "frameIndex": index,
@@ -1048,15 +1308,43 @@ def _select_samples(
     return selected
 
 
+def _effective_interval(
+    samples: list[dict[str, Any]],
+    max_frames: int,
+    min_interval_sec: float,
+    reserved_times: list[float],
+) -> tuple[list[dict[str, Any]], float]:
+    """Подбирает шаг нарезки: на коротком интервале обычный ``min_interval_sec``
+    не даёт набрать ``max_frames``, поэтому шаг уменьшается (но не ниже
+    ``ADAPTIVE_INTERVAL_FLOOR_SEC``). Возвращает (кадры, фактический шаг)."""
+    interval = min_interval_sec
+    floor = max(ADAPTIVE_INTERVAL_FLOOR_SEC, min_interval_sec / 8)
+    target = min(max_frames, len(samples))
+    times = [float(sample["timestamp_sec"]) for sample in samples]
+    if times:
+        span = max(times) - min(times) + FRAME_SAMPLE_STEP_SEC
+        interval = min(interval, max(floor, span / max(1, max_frames)))
+    selected = _select_samples(samples, max_frames, interval, reserved_times)
+    while len(selected) < target and interval > floor:
+        interval = max(floor, interval / 2)
+        selected = _select_samples(samples, max_frames, interval, reserved_times)
+    return selected, round(interval, 3)
+
+
 def extract_smart_frames(
     video_id: str,
     max_frames: int = DEFAULT_MAX_FRAMES,
     min_interval_sec: float = DEFAULT_MIN_INTERVAL_SEC,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
 ) -> dict[str, Any]:
     """Умная нарезка: mp4 ≤720p во временный файл → OpenCV-анализ → лучшие кадры.
 
     Старые ``auto``-кадры заменяются, ``manual`` сохраняются (и участвуют в
     дистанции min_interval_sec). Каждый кадр — JPEG шириной 768 px в ``frames/``.
+    ``start_sec``/``end_sec`` — режутся кадры только из этого интервала: из
+    YouTube скачивается фрагмент, а шаг нарезки сжимается так, чтобы даже на
+    коротком отрезке набралось ``max_frames`` кадров.
     """
     try:
         max_frames = int(max_frames)
@@ -1083,10 +1371,25 @@ def extract_smart_frames(
 
     with tempfile.TemporaryDirectory(prefix="lai-yt-frames-") as raw_dir:
         temp_dir = Path(raw_dir)
-        video_path = _download_video(video_id, temp_dir)
-        samples, duration = _analyze_video(video_path)
+        video_path, offset = _download_video(video_id, temp_dir, start_sec, end_sec)
+        samples, duration = _analyze_video(video_path, offset)
         if not samples:
             raise YoutubeError("Не удалось разобрать видеопоток на кадры", 502)
+
+        start, end = _resolve_time_range(start_sec, end_sec, offset + duration)
+        if start is not None:
+            lower, upper = start, end if end is not None else float("inf")
+            samples = [
+                sample
+                for sample in samples
+                if lower <= float(sample["timestamp_sec"]) < upper
+            ]
+        if not samples:
+            raise YoutubeError(
+                f"В интервале {format_timestamp(start or 0)}–"
+                f"{format_timestamp(end or 0)} нет доступных кадров",
+                422,
+            )
 
         existing = load_frames(video_id)
         manual = [frame for frame in existing["frames"] if frame.get("source") == "manual"]
@@ -1099,7 +1402,7 @@ def extract_smart_frames(
                 except OSError:
                     pass
 
-        selected = _select_samples(
+        selected, effective_interval = _effective_interval(
             samples,
             max_frames,
             min_interval_sec,
@@ -1115,12 +1418,23 @@ def extract_smart_frames(
                 _store_frame(video_id, sample["timestamp_sec"], image, "auto")
             )
 
-    record = _save_frames(video_id, manual + new_frames)
+    record = _save_frames(
+        video_id,
+        manual + new_frames,
+        {
+            "rangeStart": round(start, 3) if start is not None else None,
+            "rangeEnd": round(end, 3) if end is not None else None,
+            "effectiveMinIntervalSec": effective_interval,
+        },
+    )
     return {
         "ok": True,
         "videoId": video_id,
         "duration": round(duration, 2),
         "analyzedSamples": len(samples),
+        "startSec": round(start, 3) if start is not None else None,
+        "endSec": round(end, 3) if end is not None else None,
+        "effectiveMinIntervalSec": effective_interval,
         "maxFrames": max_frames,
         "minIntervalSec": min_interval_sec,
         "replacedAuto": len(outdated),
@@ -1172,7 +1486,7 @@ def capture_frame_at(video_id: str, timestamp_sec: float) -> dict[str, Any]:
             )
         if image is None:
             # Фолбэк: тот же mp4 ≤720p и кадр по позиции кадра (fps*секунда).
-            video_path = _download_video(video_id, temp_dir)
+            video_path, _ = _download_video(video_id, temp_dir)
             fps, total = _video_fps_and_count(video_path)
             target = int(round(timestamp * fps))
             if total:
