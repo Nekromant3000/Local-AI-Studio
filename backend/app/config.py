@@ -96,8 +96,18 @@ def normalize_thinking_level(value: Any, fallback: str = DEFAULT_THINKING_LEVEL)
 # Провайдеры веб-поиска (Шаг 5.1). ddgs — бесплатный, работает без ключей.
 SEARCH_PROVIDERS = ("ddgs", "searxng", "brave", "tavily")
 DEFAULT_SEARCH_PROVIDER = "ddgs"
-SEARCH_MODES = ("auto", "always")
+SEARCH_MODES = ("auto", "always", "deep")
 DEFAULT_SEARCH_MODE = "auto"
+
+# Deep Research: адаптивная многораундовая проверка фактов (аналог Perplexity).
+# Раунд 1 — широкие запросы (до SEARCH_DEEP_ROUND1_QUERIES); раунд 2 — уточнения
+# по найденному (всегда); раунд 3 — только при противоречиях/пробелах в фактах.
+SEARCH_DEEP_ROUNDS = 3
+SEARCH_DEEP_ROUND1_QUERIES = 3
+# Раунды 2+ собирают короткие выдержки (1-2 предложения), вписываясь в бюджет.
+SEARCH_DEEP_SHORT_SNIPPET_TOKENS = 150
+# Суммарный бюджет выдержек в финальном промпте: ~6-7k токенов для русского текста.
+SEARCH_DEEP_BUDGET_TOKENS = 6500
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "baseUrl": "http://localhost:1234/v1",

@@ -176,7 +176,13 @@ export const api = {
     return request<SettingsResponse>(`/settings`);
   },
 
-  updateSettings(payload: Partial<AppSettings> & { clearApiKey?: boolean }): Promise<SettingsResponse> {
+  updateSettings(
+    payload: Partial<AppSettings> & {
+      clearApiKey?: boolean;
+      clearBraveApiKey?: boolean;
+      clearTavilyApiKey?: boolean;
+    },
+  ): Promise<SettingsResponse> {
     return request<SettingsResponse>(`/settings`, {
       method: "PUT",
       body: JSON.stringify(payload),

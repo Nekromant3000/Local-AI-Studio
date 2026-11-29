@@ -1,8 +1,35 @@
 import { useEffect, useState } from "react";
-import { Bot, Brain, ChevronDown, ChevronRight, Square, Timer } from "lucide-react";
+import {
+  AlertTriangle,
+  Bot,
+  Brain,
+  ChevronDown,
+  ChevronRight,
+  Globe,
+  Square,
+  Timer,
+} from "lucide-react";
 import { formatElapsed } from "../lib/format";
 import { useAppStore } from "../store/useAppStore";
+import type { SearchProgress } from "../types";
 import MarkdownView from "./MarkdownView";
+
+function searchStatusLabel(search: SearchProgress): string {
+  const deep = search.mode === "deep";
+  if (search.phase === "error") return search.message || "Ошибка веб-поиска";
+  if (search.phase === "done") {
+    return search.sources.length
+      ? `Найдено источников: ${search.sources.length}`
+      : "Поиск: ничего не найдено";
+  }
+  if (deep) {
+    const found = search.totalSources ? ` · источников: ${search.totalSources}` : "";
+    return `Deep Research: раунд ${search.round} из ${search.maxRounds}…${found}`;
+  }
+  return search.phase === "round" && search.totalSources
+    ? `Найдено источников: ${search.totalSources}`
+    : "Ищу в сети…";
+}
 
 export default function StreamingMessage() {
   const streaming = useAppStore((state) => state.streaming);
@@ -18,6 +45,8 @@ export default function StreamingMessage() {
   if (!streaming) return null;
   const hasReasoning = Boolean(streaming.reasoning);
   const hasContent = Boolean(streaming.content);
+  const search = streaming.search;
+  const searchActive = search && search.phase !== "done" && search.phase !== "error";
 
   return (
     <section className="w-full animate-fade-up">
@@ -45,6 +74,32 @@ export default function StreamingMessage() {
             Остановить
           </button>
         </div>
+
+        {search ? (
+          <div
+            className={
+              search.phase === "error"
+                ? "mb-2 flex items-start gap-2 rounded-lg border border-rose-400/25 bg-rose-400/[0.07] px-2.5 py-1.5 text-[11px] text-rose-200"
+                : "mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-sky-300/15 bg-sky-400/[0.05] px-2.5 py-1.5 text-[11px] text-sky-100"
+            }
+          >
+            {search.phase === "error" ? (
+              <AlertTriangle size={12} className="mt-0.5 flex-none text-rose-300" />
+            ) : (
+              <Globe size={12} className={searchActive ? "flex-none animate-pulse text-sky-300" : "flex-none text-sky-300"} />
+            )}
+            <span>{searchStatusLabel(search)}</span>
+            {search.queries.length ? (
+              <span className="flex flex-wrap gap-1">
+                {search.queries.slice(-3).map((query, index) => (
+                  <span key={`${query}-${index}`} className="chip py-0.5 text-[9px]">
+                    {query}
+                  </span>
+                ))}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
 
         {hasReasoning ? (
           <div className="mb-2 overflow-hidden rounded-xl border border-violet-300/15 bg-violet-400/[0.04]">
@@ -76,7 +131,12 @@ export default function StreamingMessage() {
 
         {hasContent ? (
           <>
-            <MarkdownView>{streaming.content}</MarkdownView>
+            <MarkdownView
+              citations={search?.sources.map((source) => ({ url: source.url, title: source.title }))}
+              citationIdPrefix="cite-stream"
+            >
+              {streaming.content}
+            </MarkdownView>
             <span className="stream-caret" />
           </>
         ) : !hasReasoning ? (

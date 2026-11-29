@@ -3,23 +3,26 @@ import {
   AlertTriangle,
   Bot,
   Check,
+  Globe,
+  Link2,
   Loader2,
   Pencil,
   Play,
   Save,
+  Search,
   Trash2,
   User,
   X,
 } from "lucide-react";
 import clsx from "clsx";
-import type { DisplayTurn } from "../types";
+import type { DisplayTurn, GroundingMetadata } from "../types";
 import { formatDateTime } from "../lib/format";
 import { useAppStore } from "../store/useAppStore";
 import AttachmentGrid from "./AttachmentGrid";
 import CodeBlock from "./CodeBlock";
 import ConfirmDialog from "./ConfirmDialog";
 import CopyButton from "./CopyButton";
-import MarkdownView from "./MarkdownView";
+import MarkdownView, { type CitationSource } from "./MarkdownView";
 import ThinkingBlock from "./ThinkingBlock";
 import UrlContextChips from "./UrlContextChips";
 import YouTubeCards, { collectVideoIds, isHiddenYoutubeAttachment } from "./YouTubeCards";
@@ -27,6 +30,33 @@ import YouTubeCards, { collectVideoIds, isHiddenYoutubeAttachment } from "./YouT
 interface MessageFrameProps {
   turn: DisplayTurn;
   chatId: string;
+}
+
+function domainOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
+}
+
+/** Источники/запросы из GAS-совместимого groundingMetadata (работает и для архивных GAS-чатов). */
+function readGrounding(metadata: GroundingMetadata | null | undefined): {
+  sources: CitationSource[];
+  queries: string[];
+} | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const sources = (metadata.groundingChunks ?? [])
+    .map((chunk) => ({
+      url: String(chunk?.web?.uri || ""),
+      title: String(chunk?.web?.title || ""),
+    }))
+    .filter((source) => source.url);
+  const queries = (metadata.webSearchQueries ?? [])
+    .map((query) => String(query).trim())
+    .filter(Boolean);
+  if (!sources.length && !queries.length) return null;
+  return { sources, queries };
 }
 
 export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
@@ -55,6 +85,12 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
     () => turn.attachments.filter((item) => !isHiddenYoutubeAttachment(item, youtubeIds)),
     [turn.attachments, youtubeIds],
   );
+  // Grounding поиска (groundingMetadata): и для наших генераций, и для архивных GAS-чатов.
+  const grounding = useMemo(
+    () => (isUser ? null : readGrounding(mainChunk?.groundingMetadata)),
+    [isUser, mainChunk],
+  );
+  const citePrefix = `cite-${turn.mainIndex}`;
   const serviceData: Array<{ label: string; value: unknown }> = [];
   if (mainChunk?.grounding) serviceData.push({ label: "Grounding", value: mainChunk.grounding });
   if (mainChunk?.citations?.length)
@@ -219,7 +255,9 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
       ) : null}
 
       {turn.text.trim() ? (
-        <MarkdownView>{turn.text}</MarkdownView>
+        <MarkdownView citations={grounding?.sources} citationIdPrefix={citePrefix}>
+          {turn.text}
+        </MarkdownView>
       ) : !turn.attachments.length &&
         !mainChunk?.executableCode?.code &&
         !mainChunk?.codeExecutionResult?.output ? (
@@ -247,6 +285,64 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
       ) : null}
 
       {isUser ? <UrlContextChips chatId={chatId} text={turn.text} /> : null}
+
+      {grounding ? (
+        <div className="mt-3 space-y-1.5">
+          {grounding.sources.length ? (
+            <details
+              open={grounding.sources.length <= 8}
+              className="rounded-lg border border-white/[0.07] bg-white/[0.015]"
+            >
+              <summary className="flex cursor-pointer items-center gap-1.5 px-3 py-1.5 text-[10.5px] text-ink-400 hover:text-ink-200">
+                <Globe size={12} className="flex-none text-sky-300" />
+                Источники ({grounding.sources.length})
+                <span className="ml-auto text-[9px] text-ink-600">клик по [N] в ответе ведёт сюда</span>
+              </summary>
+              <div className="grid gap-1.5 border-t border-white/[0.06] p-2">
+                {grounding.sources.map((source, index) => (
+                  <a
+                    key={`${source.url}-${index}`}
+                    id={`${citePrefix}-${index + 1}`}
+                    href={source.url}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    title={source.url}
+                    className="flex items-start gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 transition-colors hover:border-sky-300/30 hover:bg-sky-400/[0.06]"
+                  >
+                    <span className="mt-0.5 flex h-4 w-4 flex-none items-center justify-center rounded border border-white/10 bg-white/[0.04] font-mono text-[8.5px] font-semibold text-ink-400">
+                      {index + 1}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[11px] text-ink-200">
+                        {source.title || domainOf(source.url)}
+                      </span>
+                      <span className="block truncate text-[9.5px] text-ink-500">
+                        {domainOf(source.url)}
+                      </span>
+                    </span>
+                    <Link2 size={11} className="mt-0.5 flex-none text-ink-600" />
+                  </a>
+                ))}
+              </div>
+            </details>
+          ) : null}
+          {grounding.queries.length ? (
+            <details className="rounded-lg border border-white/[0.07] bg-white/[0.015]">
+              <summary className="flex cursor-pointer items-center gap-1.5 px-3 py-1.5 text-[10.5px] text-ink-400 hover:text-ink-200">
+                <Search size={12} className="flex-none text-ink-400" />
+                Поисковые запросы ({grounding.queries.length})
+              </summary>
+              <div className="flex flex-wrap gap-1 border-t border-white/[0.06] p-2">
+                {grounding.queries.map((query, index) => (
+                  <span key={`${query}-${index}`} className="chip py-0.5 text-[9.5px]">
+                    {query}
+                  </span>
+                ))}
+              </div>
+            </details>
+          ) : null}
+        </div>
+      ) : null}
 
       {serviceData.length ? (
         <details className="mt-3 rounded-lg border border-white/[0.07] bg-white/[0.015]">

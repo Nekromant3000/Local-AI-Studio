@@ -280,6 +280,7 @@ def has_cached_transcript(video_id: str) -> bool:
 
 def _ytdlp_base_options() -> dict[str, Any]:
     """Общие опции yt-dlp: таймаут 15 с, ноль ретраев (см. правило сети)."""
+    _register_ffmpeg_location()
     return {
         "quiet": True,
         "no_warnings": True,

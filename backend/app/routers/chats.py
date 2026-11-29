@@ -19,6 +19,7 @@ from ..config import (
     DEFAULT_SEARCH_MODE,
     DEFAULT_THINKING_LEVEL,
     GAS_THINKING_BY_LEVEL,
+    SEARCH_DEEP_ROUNDS,
     SEARCH_MODES,
     load_settings,
     normalize_thinking_level,
@@ -29,12 +30,12 @@ from ..llm import (
     append_to_last_user,
     build_grounding_metadata,
     build_messages,
+    iter_search_events,
     make_generated_chunks,
     prepare_truncation,
-    run_web_search,
     stream_completion,
 )
-from ..search_service import SearchError
+from ..search_service import SearchError, build_search_block
 from ..tokens import count_tokens
 from ..url_context import (
     MAX_URLS_PER_CHAT,
@@ -324,31 +325,58 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             }
         )
 
-        # --- Веб-поиск перед генерацией (Шаг 5.1: ddgs/searxng/brave/tavily) ---
+        # --- Веб-поиск перед генерацией (5.1) / Deep Research 2–3 раунда (5.2) ---
         search_info: dict[str, Any] | None = None
         if settings.searchEnabled:
             question = _last_user_text(kept)
             if question:
-                yield _sse({"type": "search_start", "mode": settings.searchMode})
+                yield _sse(
+                    {
+                        "type": "search_start",
+                        "mode": settings.searchMode,
+                        "round": 1,
+                        "maxRounds": (
+                            SEARCH_DEEP_ROUNDS if settings.searchMode == "deep" else 1
+                        ),
+                    }
+                )
+                last_round = 0
                 try:
-                    search_info = await run_web_search(
+                    async for search_event in iter_search_events(
                         question,
                         search_mode=settings.searchMode,
                         base_url=settings.baseUrl,
                         api_key=api_key,
                         model=settings.model,
-                    )
+                    ):
+                        if search_event["type"] == "round":
+                            last_round = int(search_event["round"])
+                            yield _sse(
+                                {
+                                    "type": "search_round",
+                                    "round": last_round,
+                                    "queries": search_event["queries"],
+                                    "found": search_event["found"],
+                                    "totalSources": search_event["totalSources"],
+                                }
+                            )
+                        else:
+                            search_info = {
+                                "queries": search_event["queries"],
+                                "sources": search_event["sources"],
+                            }
                 except SearchError as exc:
                     yield _sse({"type": "search_error", "message": exc.message})
                 except Exception as exc:
                     yield _sse(
                         {"type": "search_error", "message": f"Ошибка веб-поиска: {exc}"}
                     )
-                if search_info:
-                    append_to_last_user(messages, search_info["block"])
+                if search_info and search_info["sources"]:
+                    append_to_last_user(messages, build_search_block(search_info["sources"]))
                     yield _sse(
                         {
                             "type": "search_done",
+                            "round": last_round,
                             "queries": search_info["queries"],
                             "sources": [
                                 {
@@ -362,7 +390,9 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                         }
                     )
                 else:
-                    yield _sse({"type": "search_done", "queries": [], "sources": []})
+                    yield _sse(
+                        {"type": "search_done", "round": last_round, "queries": [], "sources": []}
+                    )
 
         final: dict[str, Any] | None = None
         try:

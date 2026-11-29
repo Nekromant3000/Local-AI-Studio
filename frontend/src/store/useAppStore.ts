@@ -22,6 +22,7 @@ import type {
   LocalApiSettings,
   ModelInfo,
   PendingAttachment,
+  SearchProgress,
   StreamingState,
   ThinkingLevel,
   TokenStats,
@@ -115,7 +116,13 @@ interface AppState {
   ) => void;
   setSystemInstruction: (text: string) => void;
   updateLocalApi: (partial: Partial<LocalApiSettings>) => void;
-  updateGlobalSettings: (partial: Partial<AppSettings>) => Promise<void>;
+  updateGlobalSettings: (
+    partial: Partial<AppSettings> & {
+      clearApiKey?: boolean;
+      clearBraveApiKey?: boolean;
+      clearTavilyApiKey?: boolean;
+    },
+  ) => Promise<void>;
   saveApiKey: (key: string) => Promise<boolean>;
   clearApiKey: () => Promise<void>;
   loadModels: (force?: boolean, autoSelectFirst?: boolean) => Promise<void>;
@@ -149,6 +156,10 @@ const defaultSettings: AppSettings = {
   sendAttachments: true,
   contextWindow: 131072,
   urlContext: true,
+  searchEnabled: false,
+  searchMode: "auto",
+  searchProvider: "ddgs",
+  searxngUrl: "",
   hasApiKey: false,
 };
 
@@ -238,6 +249,11 @@ function localSettingsFor(doc: ChatDocument | null, settings: AppSettings): Loca
     sendAttachments: local?.sendAttachments ?? settings.sendAttachments,
     contextWindow: local?.contextWindow ?? settings.contextWindow,
     urlContext: local?.urlContext ?? settings.urlContext ?? true,
+    searchEnabled:
+      typeof local?.searchEnabled === "boolean"
+        ? local.searchEnabled
+        : settings.searchEnabled ?? false,
+    searchMode: local?.searchMode ?? settings.searchMode ?? "auto",
   };
 }
 
@@ -1043,6 +1059,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
         model: settings.model,
         cutoffIndex: cutoff,
         removedCount: 0,
+        search: null,
       },
     });
 
@@ -1063,6 +1080,56 @@ export const useAppStore = create<AppState>()((set, get) => ({
                     }
                   : null,
               }));
+              return;
+            }
+            if (
+              event.type === "search_start" ||
+              event.type === "search_round" ||
+              event.type === "search_done" ||
+              event.type === "search_error"
+            ) {
+              set((state) => {
+                if (!state.streaming) return {};
+                const prev: SearchProgress = state.streaming.search ?? {
+                  mode: "auto",
+                  phase: "start",
+                  round: 0,
+                  maxRounds: 1,
+                  queries: [],
+                  sources: [],
+                  totalSources: 0,
+                };
+                let search: SearchProgress;
+                if (event.type === "search_start") {
+                  search = {
+                    ...prev,
+                    mode: event.mode,
+                    phase: "start",
+                    round: event.round,
+                    maxRounds: event.maxRounds,
+                  };
+                } else if (event.type === "search_round") {
+                  search = {
+                    ...prev,
+                    phase: "round",
+                    round: event.round,
+                    queries: [...prev.queries, ...event.queries],
+                    totalSources: event.totalSources,
+                  };
+                } else if (event.type === "search_done") {
+                  search = {
+                    ...prev,
+                    phase: "done",
+                    round: event.round,
+                    queries: event.queries,
+                    sources: event.sources,
+                    totalSources: event.sources.length,
+                  };
+                } else {
+                  search = { ...prev, phase: "error", message: event.message };
+                }
+                return { streaming: { ...state.streaming, search } };
+              });
               return;
             }
             if (event.type === "reasoning_delta") {

@@ -117,7 +117,7 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
         raise HTTPException(400, "Поисковый провайдер: ddgs | searxng | brave | tavily")
     mode = str(changed.get("searchMode") or "").strip().lower()
     if changed.get("searchMode") is not None and mode and mode not in SEARCH_MODES:
-        raise HTTPException(400, "Режим поиска: auto | always")
+        raise HTTPException(400, "Режим поиска: auto | always | deep")
     searxng = str(changed.get("searxngUrl") or "").strip()
     if changed.get("searxngUrl") is not None and searxng:
         if "://" not in searxng and not searxng.startswith("localhost"):

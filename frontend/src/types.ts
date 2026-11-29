@@ -63,6 +63,25 @@ export interface CodeExecutionResult {
   output?: string;
 }
 
+export interface GroundingChunk {
+  web?: { uri?: string; title?: string };
+  [key: string]: unknown;
+}
+
+export interface GroundingSupport {
+  segment?: { text?: string };
+  groundingChunkIndices?: number[];
+  [key: string]: unknown;
+}
+
+/** Нативный GAS groundingMetadata ответа модели (Шаг 5: web search / grounding). */
+export interface GroundingMetadata {
+  webSearchQueries?: string[];
+  groundingChunks?: GroundingChunk[];
+  groundingSupports?: GroundingSupport[];
+  [key: string]: unknown;
+}
+
 export interface Chunk {
   text?: string;
   role: Role;
@@ -82,6 +101,7 @@ export interface Chunk {
   codeExecutionResult?: CodeExecutionResult;
   errorMessage?: string;
   grounding?: unknown;
+  groundingMetadata?: GroundingMetadata | null;
   citations?: unknown[];
   [key: string]: unknown;
 }
@@ -133,6 +153,10 @@ export interface ChatDocument {
 
 export type ThinkingLevel = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "EXTRA_HIGH";
 
+export type SearchMode = "auto" | "always" | "deep";
+
+export type SearchProvider = "ddgs" | "searxng" | "brave" | "tavily";
+
 export interface LocalApiSettings {
   baseUrl: string;
   model: string;
@@ -144,11 +168,19 @@ export interface LocalApiSettings {
   sendAttachments: boolean;
   contextWindow: number;
   urlContext: boolean;
+  searchEnabled: boolean;
+  searchMode: SearchMode;
 }
 
 export interface AppSettings extends LocalApiSettings {
   apiKey?: string;
   hasApiKey?: boolean;
+  searchProvider?: SearchProvider;
+  searxngUrl?: string;
+  braveApiKey?: string;
+  tavilyApiKey?: string;
+  hasBraveApiKey?: boolean;
+  hasTavilyApiKey?: boolean;
 }
 
 export interface ModelInfo {
@@ -282,6 +314,42 @@ export interface GenerateStartEvent {
   model: string;
   reasoningMode: boolean;
   thinkingLevel?: string;
+  searchEnabled?: boolean;
+  searchMode?: SearchMode;
+}
+
+export interface SearchSourceEvent {
+  title: string;
+  url: string;
+  domain: string;
+  tokens?: number;
+}
+
+export interface SearchStartEvent {
+  type: "search_start";
+  mode: SearchMode;
+  round: number;
+  maxRounds: number;
+}
+
+export interface SearchRoundEvent {
+  type: "search_round";
+  round: number;
+  queries: string[];
+  found: number;
+  totalSources: number;
+}
+
+export interface SearchDoneEvent {
+  type: "search_done";
+  round: number;
+  queries: string[];
+  sources: SearchSourceEvent[];
+}
+
+export interface SearchErrorEvent {
+  type: "search_error";
+  message: string;
 }
 
 export interface GenerateDeltaEvent {
@@ -315,7 +383,11 @@ export type GenerateEvent =
   | GenerateStartEvent
   | GenerateDeltaEvent
   | GenerateDoneEvent
-  | GenerateErrorEvent;
+  | GenerateErrorEvent
+  | SearchStartEvent
+  | SearchRoundEvent
+  | SearchDoneEvent
+  | SearchErrorEvent;
 
 export interface DisplayTurn {
   id: string;
@@ -342,6 +414,17 @@ export interface PendingAttachment {
   slot: "inlineImage" | "inlineFile";
 }
 
+export interface SearchProgress {
+  mode: SearchMode;
+  phase: "start" | "round" | "done" | "error";
+  round: number;
+  maxRounds: number;
+  queries: string[];
+  sources: SearchSourceEvent[];
+  totalSources: number;
+  message?: string;
+}
+
 export interface StreamingState {
   reasoning: string;
   content: string;
@@ -349,4 +432,5 @@ export interface StreamingState {
   model: string;
   cutoffIndex: number;
   removedCount: number;
+  search: SearchProgress | null;
 }

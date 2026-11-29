@@ -564,6 +564,45 @@ button {
   animation: spin 1s linear infinite;
 }
 
+/* Ссылки-цитаты [1], [2] из Grounding (Шаг 5.2) */
+.cite-badge {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 1px;
+  padding: 0 4px;
+  border-radius: 5px;
+  border: 1px solid rgba(135, 148, 255, 0.35);
+  background: rgba(135, 148, 255, 0.12);
+  color: #b6c1ff;
+  font-size: 0.78em;
+  font-weight: 600;
+  line-height: 1.5;
+  text-decoration: none;
+  cursor: pointer;
+  vertical-align: 1px;
+}
+
+.cite-badge:hover {
+  background: rgba(135, 148, 255, 0.28);
+  color: #dbe2ff;
+}
+
+.cite-flash {
+  animation: citeFlash 1.6s ease-in-out;
+}
+
+@keyframes citeFlash {
+  0%,
+  60% {
+    background: rgba(135, 148, 255, 0.22);
+    box-shadow: 0 0 0 2px rgba(135, 148, 255, 0.35);
+  }
+  100% {
+    background: transparent;
+    box-shadow: none;
+  }
+}
+
 /* Range input */
 input[type="range"] {
   width: 100%;

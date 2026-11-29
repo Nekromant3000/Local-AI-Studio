@@ -7,8 +7,9 @@ URL-парсером (``url_context``: httpx + trafilatura + кэш ``data/url_c
 (~``MAX_SNIPPET_TOKENS`` токенов на источник) — чтобы поиск не раздувал окно.
 
 Режимы (``searchMode``): ``auto`` — быстрый классификатор + LLM-проверка
-необходимости поиска; ``always`` — 2–3 поисковых запроса перед каждым ответом
-(режим ``deep`` добавляется следующим шагом).
+необходимости поиска; ``always`` — 2–3 поисковых запроса перед каждым ответом;
+``deep`` — адаптивный Deep Research: раунд широких запросов, затем уточнения по
+найденному и, при противоречиях, третий раунд (бюджет контекста ~6-7k токенов).
 """
 
 from __future__ import annotations
@@ -26,6 +27,10 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import (
     DEFAULT_SEARCH_PROVIDER,
+    SEARCH_DEEP_BUDGET_TOKENS,
+    SEARCH_DEEP_ROUND1_QUERIES,
+    SEARCH_DEEP_ROUNDS,
+    SEARCH_DEEP_SHORT_SNIPPET_TOKENS,
     SEARCH_PROVIDERS,
     load_settings,
 )
@@ -294,9 +299,15 @@ async def gather_search_context(
     *,
     settings: dict[str, Any] | None = None,
     max_sources: int = MAX_SOURCES,
+    snippet_tokens: int = MAX_SNIPPET_TOKENS,
+    exclude_urls: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Поиск по всем запросам → топ-4 уникальных URL → страницы через trafilatura
-    → релевантные выдержки. Пустой список — если найти ничего не удалось."""
+    """Поиск по всем запросам → топ уникальных URL → страницы через trafilatura
+    → релевантные выдержки. Пустой список — если найти ничего не удалось.
+
+    ``snippet_tokens`` — размер выдержки на источник (в Deep Research раунды 2+
+    короче), ``exclude_urls`` — URL уже найденных источников (переходим на новые).
+    """
     settings = settings or load_settings()
     queries = [q.strip() for q in queries if q and q.strip()][:MAX_SEARCH_QUERIES]
     if not queries:
@@ -314,7 +325,7 @@ async def gather_search_context(
         return []
 
     merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen: set[str] = set(exclude_urls or ())
     for rank in range(MAX_RESULTS_PER_QUERY):  # round-robin: представитель от каждого запроса
         for batch in ok_batches:
             if rank < len(batch):
@@ -333,9 +344,9 @@ async def gather_search_context(
     for item, page in zip(top, pages):
         page_text = str(page.get("text") or "") if isinstance(page, dict) else ""
         if page_text:
-            snippet = _best_snippet(page_text, terms)
+            snippet = _best_snippet(page_text, terms, snippet_tokens)
         else:
-            snippet = _trim_to_tokens(item["snippet"], 250)
+            snippet = _trim_to_tokens(item["snippet"], min(250, snippet_tokens))
         if not snippet:
             continue
         page_title = str(page.get("title") or "") if isinstance(page, dict) else ""
@@ -375,6 +386,162 @@ def build_search_block(sources: list[dict[str, Any]]) -> str:
         "- Если в выдержках ответа нет — честно скажи об этом, не выдумывай факты."
     )
     return "\n".join(parts).strip()
+
+
+# ---------------------------------------------------------------------------
+# Deep Research (searchMode=deep): адаптивные 2–3 раунда проверки фактов
+# ---------------------------------------------------------------------------
+
+_FOLLOWUP_PROMPT = """Ты планируешь проверку фактов перед финальным ответом.
+
+Вопрос пользователя:
+\"\"\"{question}\"\"\"
+
+Уже выполнены поисковые запросы:
+{asked}
+
+Найденные фрагменты:
+{snippets}
+
+Оцени найденное: каких ключевых фактов не хватает (точные цифры, даты, названия)
+и есть ли ПРЯМЫЕ противоречия между источниками. Составь до 2 коротких УТОЧНЯЮЩИХ
+поисковых запроса (3–8 слов) только по пробелам и нерешённым расхождениям; не
+повторяй уже заданные запросы.
+
+Ответь СТРОГО одним JSON-объектом без пояснений и без markdown:
+{{"queries": ["уточняющий запрос 1"], "need_more": true или false, "contradictions": true или false}}
+need_more=true — только если без новых фактов ответ будет неполным или спорным.
+contradictions=true — только если источники прямо противоречат друг другу."""
+
+
+def _dedupe_fresh(queries: list[str], asked: list[str]) -> list[str]:
+    """Запросы, которых ещё не было (без повторов между собой и относительно asked)."""
+    banned = {q.strip().lower() for q in asked}
+    fresh: list[str] = []
+    for query in queries:
+        key = query.strip().lower()
+        if not key or key in banned or key in {f.lower() for f in fresh}:
+            continue
+        fresh.append(query.strip()[:200])
+    return fresh[:2]
+
+
+def fit_sources_to_budget(
+    sources: list[dict[str, Any]], budget_tokens: int
+) -> list[dict[str, Any]]:
+    """Держит суммарный объём выдержек в бюджете (~6-7k токенов).
+
+    Из хвоста срезаются источники последних раундов; нумерация [N] затем идёт по
+    итоговому списку, поэтому опоры в ответе модели не «разъезжаются».
+    """
+    trimmed = list(sources)
+    while trimmed and sum(int(s.get("tokens") or 0) for s in trimmed) > budget_tokens:
+        trimmed.pop()
+    return trimmed
+
+
+async def plan_followup_queries(
+    question: str,
+    sources: list[dict[str, Any]],
+    asked: list[str],
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+) -> tuple[list[str], bool, bool]:
+    """Анализ найденного: возвращает (уточняющие запросы, нужны ли ещё раунды, есть ли противоречия)."""
+    snippets = "\n\n".join(
+        f"[{index}] {source['domain']} — {source['title']}:\n{source['snippet'][:400]}"
+        for index, source in enumerate(sources, start=1)
+    )
+    decision = await _ask_llm_for_json(
+        base_url,
+        api_key,
+        model,
+        _FOLLOWUP_PROMPT.format(
+            question=question[:1500],
+            asked="\n".join(f"- {q}" for q in asked),
+            snippets=snippets[:9000],
+        ),
+    )
+    if not decision:
+        return [], False, False
+    raw = decision.get("queries")
+    queries = _clean_queries(raw if isinstance(raw, list) else [])
+    return (
+        _dedupe_fresh(queries, asked),
+        bool(decision.get("need_more")),
+        bool(decision.get("contradictions")),
+    )
+
+
+async def deep_research_events(
+    question: str,
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    settings: dict[str, Any] | None = None,
+):
+    """Async-генератор Deep Research: по событию ``round`` на раунд + финальное ``done``.
+
+    Раунд 1 — 2–3 широких запроса (выдержки ~500 токенов на источник).
+    Раунд 2 — всегда: модель анализирует выдачу и формулирует уточнения.
+    Раунд 3 — только если модель сообщила о прямых противоречиях или отсутствии
+    ключевых фактов. Суммарный бюджет выдержек — SEARCH_DEEP_BUDGET_TOKENS.
+    """
+    settings = settings or load_settings()
+    round1 = await plan_web_search(
+        question, mode="always", base_url=base_url, api_key=api_key, model=model
+    )
+    round1 = (round1 or [])[:SEARCH_DEEP_ROUND1_QUERIES] or [question[:200]]
+    queries = list(round1)
+    sources = await gather_search_context(
+        question, round1, settings=settings, max_sources=MAX_SOURCES + 1
+    )
+    yield {
+        "type": "round",
+        "round": 1,
+        "queries": round1,
+        "found": len(sources),
+        "totalSources": len(sources),
+    }
+    if not sources:
+        yield {"type": "done", "queries": queries, "sources": []}
+        return
+
+    need_more = True  # раунд 2 выполняется всегда
+    contradictions = False
+    for round_no in range(2, SEARCH_DEEP_ROUNDS + 1):
+        if round_no > 2 and not (need_more or contradictions):
+            break
+        followups, need_more, contradictions = await plan_followup_queries(
+            question, sources, queries, base_url=base_url, api_key=api_key, model=model
+        )
+        if not followups and round_no == 2:
+            followups = _dedupe_fresh(_fallback_queries(question), queries)
+        if not followups:
+            break
+        new_sources = await gather_search_context(
+            question,
+            followups,
+            settings=settings,
+            max_sources=3,
+            snippet_tokens=SEARCH_DEEP_SHORT_SNIPPET_TOKENS,
+            exclude_urls={source["url"] for source in sources},
+        )
+        queries += followups
+        sources = fit_sources_to_budget(
+            sources + new_sources, SEARCH_DEEP_BUDGET_TOKENS
+        )
+        yield {
+            "type": "round",
+            "round": round_no,
+            "queries": followups,
+            "found": len(new_sources),
+            "totalSources": len(sources),
+        }
+    yield {"type": "done", "queries": queries, "sources": sources}
 
 
 # ---------------------------------------------------------------------------

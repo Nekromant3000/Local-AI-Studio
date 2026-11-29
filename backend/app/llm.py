@@ -695,7 +695,7 @@ def build_grounding_metadata(
     }
 
 
-async def run_web_search(
+async def iter_search_events(
     question: str,
     *,
     search_mode: str,
@@ -703,27 +703,38 @@ async def run_web_search(
     api_key: str,
     model: str,
     settings: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """Шаг 5.1: поиск перед генерацией.
+):
+    """События поиска для SSE: ``round`` (пояс раунда) и финальное ``done``.
 
     ``auto`` — быстрый классификатор + LLM-проверка необходимости (поиск по свежим
     фактам, ценам, версиям ПО, законам, спорным утверждениям обязателен);
-    ``always`` — 2–3 запроса перед каждым ответом.
-    Возвращает {block, queries, sources} или None, если поиск не нужен/не удался.
+    ``always`` — 2–3 запроса перед каждым ответом; ``deep`` — адаптивный
+    Deep Research из 2–3 раундов (см. search_service.deep_research_events).
+    ``done`` всегда отдаёт итоговые queries+sources (пустые — если поиск не нужен).
     """
+    if search_mode == "deep":
+        async for event in search_service.deep_research_events(
+            question, base_url=base_url, api_key=api_key, model=model, settings=settings
+        ):
+            yield event
+        return
+
     queries = await search_service.plan_web_search(
         question, mode=search_mode, base_url=base_url, api_key=api_key, model=model
     )
-    if not queries:
-        return None
-    sources = await search_service.gather_search_context(question, queries, settings=settings)
-    if not sources:
-        return None
-    return {
-        "block": search_service.build_search_block(sources),
-        "queries": queries,
-        "sources": sources,
-    }
+    sources: list[dict[str, Any]] = []
+    if queries:
+        sources = await search_service.gather_search_context(
+            question, queries, settings=settings
+        )
+        yield {
+            "type": "round",
+            "round": 1,
+            "queries": queries,
+            "found": len(sources),
+            "totalSources": len(sources),
+        }
+    yield {"type": "done", "queries": queries, "sources": sources}
 
 
 def make_generated_chunks(

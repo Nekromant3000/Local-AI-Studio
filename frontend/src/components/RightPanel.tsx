@@ -4,6 +4,7 @@ import {
   Coins,
   Cpu,
   Gauge,
+  Globe,
   Info,
   KeyRound,
   Link2,
@@ -13,6 +14,7 @@ import {
   PenLine,
   RefreshCw,
   Save,
+  Search,
   Send,
   Sparkles,
   X,
@@ -20,7 +22,7 @@ import {
 import clsx from "clsx";
 import { useAppStore, useLocalSettings } from "../store/useAppStore";
 import { formatNumber } from "../lib/format";
-import type { ThinkingLevel } from "../types";
+import type { SearchMode, SearchProvider, ThinkingLevel } from "../types";
 import Modal from "./Modal";
 
 interface RightPanelProps {
@@ -53,6 +55,25 @@ const THINKING_OPTIONS: Array<{ value: ThinkingLevel; label: string; hint: strin
   { value: "HIGH", label: "High", hint: "reasoning_effort=high + глубокной разбор сценариев (depth prompting)" },
   { value: "EXTRA_HIGH", label: "Extra High", hint: "Максимально глубокий пошаговый разбор, reasoning_effort=high" },
 ];
+
+const SEARCH_MODE_OPTIONS: Array<{ value: SearchMode; label: string; hint: string }> = [
+  { value: "auto", label: "Авто", hint: "Поиск, когда вопрос требует свежих фактов: цены, новости, версии, законы" },
+  { value: "always", label: "Всегда", hint: "2–3 поисковых запроса перед каждым ответом" },
+  {
+    value: "deep",
+    label: "Deep Research",
+    hint: "Адаптивная проверка фактов: раунд широких запросов, уточнения по найденному и третий раунд при противоречиях",
+  },
+];
+
+const SEARCH_PROVIDER_OPTIONS: Array<{ value: SearchProvider; label: string }> = [
+  { value: "ddgs", label: "DuckDuckGo (без ключа)" },
+  { value: "searxng", label: "SearXNG" },
+  { value: "brave", label: "Brave Search" },
+  { value: "tavily", label: "Tavily" },
+];
+
+const DEFAULT_SEARXNG_URL = "http://localhost:8888";
 
 function Section({
   title,
@@ -106,6 +127,11 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const saveApiKey = useAppStore((state) => state.saveApiKey);
   const clearApiKey = useAppStore((state) => state.clearApiKey);
   const setNotice = useAppStore((state) => state.setNotice);
+  const searchProvider = useAppStore((state) => state.settings.searchProvider ?? "ddgs");
+  const searxngUrl = useAppStore((state) => state.settings.searxngUrl ?? "");
+  const hasBraveApiKey = useAppStore((state) => state.settings.hasBraveApiKey);
+  const hasTavilyApiKey = useAppStore((state) => state.settings.hasTavilyApiKey);
+  const updateGlobalSettings = useAppStore((state) => state.updateGlobalSettings);
 
   const [baseUrl, setBaseUrl] = useState(settings.baseUrl);
   const [modelDraft, setModelDraft] = useState(settings.model);
@@ -119,6 +145,9 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   );
   const [keyDraft, setKeyDraft] = useState("");
   const [keySaving, setKeySaving] = useState(false);
+  const [searxngDraft, setSearxngDraft] = useState(searxngUrl);
+  const [searchKeyDraft, setSearchKeyDraft] = useState("");
+  const [searchKeySaving, setSearchKeySaving] = useState(false);
   const [instructionModalOpen, setInstructionModalOpen] = useState(false);
 
   useEffect(() => {
@@ -236,6 +265,34 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     } finally {
       setKeySaving(false);
     }
+  };
+
+  const commitSearxngUrl = () => {
+    const value = searxngDraft.trim();
+    if (value === searxngUrl) return;
+    void updateGlobalSettings({ searxngUrl: value });
+    setNotice("Адрес SearXNG сохранён");
+  };
+
+  const saveSearchKey = async () => {
+    const key = searchKeyDraft.trim();
+    if (!key || searchKeySaving) return;
+    setSearchKeySaving(true);
+    try {
+      const payload = searchProvider === "brave" ? { braveApiKey: key } : { tavilyApiKey: key };
+      await updateGlobalSettings(payload);
+      setSearchKeyDraft("");
+      setNotice("Ключ поискового провайдера сохранён");
+    } finally {
+      setSearchKeySaving(false);
+    }
+  };
+
+  const clearSearchKey = async () => {
+    const payload =
+      searchProvider === "brave" ? { clearBraveApiKey: true } : { clearTavilyApiKey: true };
+    await updateGlobalSettings(payload);
+    setNotice("Ключ поискового провайдера удалён");
   };
 
   return (
@@ -729,6 +786,165 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 aria-checked={settings.urlContext}
               />
             </div>
+          </div>
+        </Section>
+
+        <Section title="Web Search" icon={<Globe size={12} />}>
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-3 rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[10.5px] text-ink-200">
+                  <Search size={11} className="text-ink-400" />
+                  Веб-поиск перед ответом
+                </div>
+                <div className="mt-0.5 text-[9px] text-ink-500">
+                  Ответы с актуальными фактами и кликабельными ссылками [N] на источники.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="toggle"
+                data-on={settings.searchEnabled}
+                onClick={() =>
+                  updateLocalApi({ searchEnabled: !settings.searchEnabled })
+                }
+                role="switch"
+                aria-checked={settings.searchEnabled}
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Режим
+              </label>
+              <div className="flex flex-wrap gap-1">
+                {SEARCH_MODE_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    title={option.hint}
+                    className={clsx("chip py-0.5 text-[9.5px]", {
+                      "border-accent-400/40 bg-accent-500/10 text-accent-200":
+                        settings.searchMode === option.value,
+                    })}
+                    onClick={() => updateLocalApi({ searchMode: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Провайдер
+              </label>
+              <select
+                className="field text-[11px]"
+                value={searchProvider}
+                onChange={(event) =>
+                  void updateGlobalSettings({
+                    searchProvider: event.target.value as SearchProvider,
+                  })
+                }
+              >
+                {SEARCH_PROVIDER_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {searchProvider === "searxng" ? (
+              <div>
+                <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                  SearXNG URL
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    className="field font-mono text-[11px]"
+                    value={searxngDraft}
+                    onChange={(event) => setSearxngDraft(event.target.value)}
+                    onBlur={commitSearxngUrl}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        commitSearxngUrl();
+                      }
+                    }}
+                    placeholder={DEFAULT_SEARXNG_URL}
+                    spellCheck={false}
+                  />
+                  <button
+                    type="button"
+                    className="btn h-[34px] px-2"
+                    onClick={commitSearxngUrl}
+                    title="Сохранить адрес SearXNG"
+                  >
+                    <Save size={12} />
+                  </button>
+                </div>
+                <div className="mt-1 text-[9px] text-ink-600">
+                  Нужен включённый JSON-формат: search.formats: [html, json].
+                </div>
+              </div>
+            ) : null}
+
+            {searchProvider === "brave" || searchProvider === "tavily" ? (
+              <div>
+                <label className="mb-1 flex items-center gap-1 text-[9.5px] uppercase tracking-wider text-ink-500">
+                  <KeyRound size={10} />
+                  {searchProvider === "brave" ? "Brave" : "Tavily"} API Key
+                  {(searchProvider === "brave" ? hasBraveApiKey : hasTavilyApiKey) ? (
+                    <span className="text-emerald-300/80">· задан</span>
+                  ) : null}
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="password"
+                    className="field font-mono text-[11px]"
+                    value={searchKeyDraft}
+                    onChange={(event) => setSearchKeyDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void saveSearchKey();
+                      }
+                    }}
+                    placeholder={
+                      (searchProvider === "brave" ? hasBraveApiKey : hasTavilyApiKey)
+                        ? "•••••••• (заменить)"
+                        : "ключ api"
+                    }
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <button
+                    type="button"
+                    className="btn h-[34px] px-2"
+                    onClick={() => void saveSearchKey()}
+                    disabled={!searchKeyDraft.trim() || searchKeySaving}
+                    title="Сохранить ключ"
+                  >
+                    {searchKeySaving ? <Loader2 size={12} className="spin" /> : <Save size={12} />}
+                  </button>
+                  {(searchProvider === "brave" ? hasBraveApiKey : hasTavilyApiKey) ? (
+                    <button
+                      type="button"
+                      className="btn h-[34px] px-2 text-rose-300/90"
+                      onClick={() => void clearSearchKey()}
+                      title="Удалить ключ"
+                    >
+                      <X size={12} />
+                    </button>
+                  ) : null}
+                </div>
+                <div className="mt-1 text-[9px] text-ink-600">
+                  Ключ хранится глобально в data/settings.json и не отдаётся в API.
+                </div>
+              </div>
+            ) : null}
           </div>
         </Section>
 
