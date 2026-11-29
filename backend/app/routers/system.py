@@ -17,6 +17,8 @@ from ..attachments import get_attachment_bytes, is_docx_attachment, is_text_atta
 from ..config import (
     CHAT_DIR,
     ChatDirError,
+    SEARCH_MODES,
+    SEARCH_PROVIDERS,
     normalize_thinking_level,
     public_settings,
     load_settings,
@@ -39,6 +41,10 @@ class SettingsUpdate(BaseModel):
     baseUrl: str | None = None
     apiKey: str | None = None
     clearApiKey: bool = False
+    braveApiKey: str | None = None
+    clearBraveApiKey: bool = False
+    tavilyApiKey: str | None = None
+    clearTavilyApiKey: bool = False
     model: str | None = None
     reasoningMode: bool | None = None
     thinkingLevel: str | None = None
@@ -48,6 +54,12 @@ class SettingsUpdate(BaseModel):
     sendAttachments: bool | None = None
     contextWindow: int | None = None
     urlContext: bool | None = None
+    searchEnabled: bool | None = None
+    searchMode: str | None = None
+    searchProvider: str | None = None
+    searxngUrl: str | None = None
+    braveApiKey: str | None = None
+    tavilyApiKey: str | None = None
 
 
 class TokenCountRequest(BaseModel):
@@ -99,7 +111,33 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
     if payload.clearApiKey:
         current["apiKey"] = ""
 
-    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext"):
+    # Проверяем provider/mode заранее — load_settings тихо вернёт дефолт при мусоре.
+    provider = str(changed.get("searchProvider") or "").strip().lower()
+    if changed.get("searchProvider") is not None and provider and provider not in SEARCH_PROVIDERS:
+        raise HTTPException(400, "Поисковый провайдер: ddgs | searxng | brave | tavily")
+    mode = str(changed.get("searchMode") or "").strip().lower()
+    if changed.get("searchMode") is not None and mode and mode not in SEARCH_MODES:
+        raise HTTPException(400, "Режим поиска: auto | always")
+    searxng = str(changed.get("searxngUrl") or "").strip()
+    if changed.get("searxngUrl") is not None and searxng:
+        if "://" not in searxng and not searxng.startswith("localhost"):
+            searxng = "http://" + searxng
+        parsed_searx = urlparse(searxng)
+        if parsed_searx.scheme not in ("http", "https") or not parsed_searx.netloc:
+            raise HTTPException(400, "searxngUrl должен быть вида http://localhost:8888")
+        changed["searxngUrl"] = searxng.rstrip("/")
+
+    # Ключи веб-поиска: непустая строка — сохранить, clear*-флаг — стереть.
+    for key, clear_flag in (
+        ("braveApiKey", payload.clearBraveApiKey),
+        ("tavilyApiKey", payload.clearTavilyApiKey),
+    ):
+        if changed.get(key) is not None and str(changed[key]).strip():
+            current[key] = str(changed[key]).strip()
+        if clear_flag:
+            current[key] = ""
+
+    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext", "searchEnabled", "searchMode", "searchProvider", "searxngUrl"):
         if key in changed and changed[key] is not None:
             current[key] = changed[key]
 

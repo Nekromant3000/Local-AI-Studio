@@ -16,19 +16,25 @@ from urllib.parse import urlsplit
 from .. import gas_store
 from ..attachments import ATTACHMENT_SLOTS, get_attachment_bytes
 from ..config import (
+    DEFAULT_SEARCH_MODE,
     DEFAULT_THINKING_LEVEL,
     GAS_THINKING_BY_LEVEL,
+    SEARCH_MODES,
     load_settings,
     normalize_thinking_level,
     THINKING_MAX_OUTPUT_TOKENS,
 )
 from ..llm import (
     LLMError,
+    append_to_last_user,
+    build_grounding_metadata,
     build_messages,
     make_generated_chunks,
     prepare_truncation,
+    run_web_search,
     stream_completion,
 )
+from ..search_service import SearchError
 from ..tokens import count_tokens
 from ..url_context import (
     MAX_URLS_PER_CHAT,
@@ -71,6 +77,8 @@ class LocalApiSettings(BaseModel):
     sendAttachments: bool = True
     contextWindow: int = 131072
     urlContext: bool = True
+    searchEnabled: bool = False
+    searchMode: str = DEFAULT_SEARCH_MODE
 
 
 class GenerateBody(BaseModel):
@@ -97,6 +105,8 @@ def _merged_settings(raw: dict[str, Any], body: GenerateBody | None = None) -> L
         "sendAttachments": bool(global_settings.get("sendAttachments", True)),
         "contextWindow": int(global_settings.get("contextWindow", 131072)),
         "urlContext": bool(global_settings.get("urlContext", True)),
+        "searchEnabled": bool(global_settings.get("searchEnabled", False)),
+        "searchMode": str(global_settings.get("searchMode") or DEFAULT_SEARCH_MODE),
     }
     run_settings = raw.get("runSettings") if isinstance(raw.get("runSettings"), dict) else {}
     local = run_settings.get("localApi") if isinstance(run_settings.get("localApi"), dict) else {}
@@ -120,6 +130,8 @@ def _merged_settings(raw: dict[str, Any], body: GenerateBody | None = None) -> L
     values["thinkingLevel"] = normalize_thinking_level(values["thinkingLevel"])
     # reasoningMode остаётся производным флагом «мышление включено» для старых клиентов.
     values["reasoningMode"] = values["thinkingLevel"] != "NONE"
+    mode = str(values.get("searchMode") or "").strip().lower()
+    values["searchMode"] = mode if mode in SEARCH_MODES else DEFAULT_SEARCH_MODE
     values["temperature"] = min(2.0, max(0.0, float(values["temperature"])))
     values["topP"] = min(1.0, max(0.0, float(values["topP"])))
     values["maxOutputTokens"] = min(262144, max(1, int(values["maxOutputTokens"])))
@@ -249,6 +261,19 @@ def put_url_context(chat_id: str, payload: UrlContextBody) -> dict[str, Any]:
     return {"ok": True, "excludedUrlIds": sorted(excluded_ids)}
 
 
+def _last_user_text(chunks: list[dict[str, Any]]) -> str:
+    """Текст последнего пользовательского сообщения (без мыслей модели) — вопрос для поиска."""
+    for chunk in reversed(chunks):
+        if not isinstance(chunk, dict) or chunk.get("role") != "user":
+            continue
+        if chunk.get("isThought"):
+            continue
+        text = str(chunk.get("text") or "").strip()
+        if text:
+            return text
+    return ""
+
+
 @router.post("/{chat_id}/generate")
 async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
     raw = await run_in_threadpool(gas_store.load_raw, chat_id)
@@ -281,6 +306,8 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
     except Exception as exc:
         raise HTTPException(500, f"Не удалось собрать контекст: {exc}") from exc
 
+    api_key = str(load_settings().get("apiKey") or "")
+
     async def event_stream():
         started_at = utc_now_iso()
         yield _sse(
@@ -292,13 +319,56 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 "model": settings.model,
                 "reasoningMode": settings.reasoningMode,
                 "thinkingLevel": settings.thinkingLevel,
+                "searchEnabled": settings.searchEnabled,
+                "searchMode": settings.searchMode,
             }
         )
+
+        # --- Веб-поиск перед генерацией (Шаг 5.1: ddgs/searxng/brave/tavily) ---
+        search_info: dict[str, Any] | None = None
+        if settings.searchEnabled:
+            question = _last_user_text(kept)
+            if question:
+                yield _sse({"type": "search_start", "mode": settings.searchMode})
+                try:
+                    search_info = await run_web_search(
+                        question,
+                        search_mode=settings.searchMode,
+                        base_url=settings.baseUrl,
+                        api_key=api_key,
+                        model=settings.model,
+                    )
+                except SearchError as exc:
+                    yield _sse({"type": "search_error", "message": exc.message})
+                except Exception as exc:
+                    yield _sse(
+                        {"type": "search_error", "message": f"Ошибка веб-поиска: {exc}"}
+                    )
+                if search_info:
+                    append_to_last_user(messages, search_info["block"])
+                    yield _sse(
+                        {
+                            "type": "search_done",
+                            "queries": search_info["queries"],
+                            "sources": [
+                                {
+                                    "title": source["title"],
+                                    "url": source["url"],
+                                    "domain": source["domain"],
+                                    "tokens": source["tokens"],
+                                }
+                                for source in search_info["sources"]
+                            ],
+                        }
+                    )
+                else:
+                    yield _sse({"type": "search_done", "queries": [], "sources": []})
+
         final: dict[str, Any] | None = None
         try:
             async for event in stream_completion(
                 base_url=settings.baseUrl,
-                api_key=str(load_settings().get("apiKey") or ""),
+                api_key=api_key,
                 model=settings.model,
                 messages=messages,
                 thinking_level=settings.thinkingLevel,
@@ -336,12 +406,18 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
         if not content.strip() and reasoning.strip():
             warning = "Модель вернула только reasoning, без финального текста."
         try:
+            grounding_metadata = None
+            if search_info:
+                grounding_metadata = build_grounding_metadata(
+                    search_info["queries"], search_info["sources"], content
+                )
             new_chunks = make_generated_chunks(
                 reasoning,
                 content,
                 started_at=final.get("startedAt") or started_at,
                 finished_at=final.get("finishedAt") or utc_now_iso(),
                 finish_reason=str(final.get("finishReason") or "STOP"),
+                grounding_metadata=grounding_metadata,
             )
             raw["chunkedPrompt"]["chunks"] = kept + new_chunks
             run_settings = raw.get("runSettings") if isinstance(raw.get("runSettings"), dict) else {}

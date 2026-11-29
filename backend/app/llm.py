@@ -25,6 +25,7 @@ from .config import (
     THINKING_MAX_OUTPUT_TOKENS,
     normalize_thinking_level,
 )
+from . import search_service
 from .docx import docx_bytes_to_markdown
 from .tokens import count_tokens
 from .url_context import build_context_blocks, gather_url_context
@@ -648,6 +649,83 @@ def prepare_truncation(
     return kept, total - cut
 
 
+GROUNDING_CITATION_RE = re.compile(r"\[(\d{1,2})\]")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n{2,}")
+
+
+def build_grounding_supports(content: str, source_count: int) -> list[dict[str, Any]]:
+    """GAS-нативные groundingSupports: предложения ответа со ссылками [N] → индексы чанков."""
+    supports: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for sentence in _SENTENCE_SPLIT_RE.split(content or ""):
+        indices = {int(m.group(1)) - 1 for m in GROUNDING_CITATION_RE.finditer(sentence)}
+        indices = {i for i in indices if 0 <= i < source_count}
+        if not indices:
+            continue
+        text = sentence.strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        supports.append(
+            {
+                "segment": {"text": text[:500]},
+                "groundingChunkIndices": sorted(indices),
+            }
+        )
+    return supports
+
+
+def build_grounding_metadata(
+    queries: list[str], sources: list[dict[str, Any]], content: str
+) -> dict[str, Any]:
+    """Метаданиз поиска в нативном GAS-формате: webSearchQueries / groundingChunks /
+    groundingSupports — ответ модели остаётся совместимым с Google AI Studio."""
+    return {
+        "webSearchQueries": [str(q) for q in queries],
+        "groundingChunks": [
+            {
+                "web": {
+                    "uri": str(source.get("url") or ""),
+                    "title": str(source.get("title") or source.get("domain") or ""),
+                }
+            }
+            for source in sources
+        ],
+        "groundingSupports": build_grounding_supports(content, len(sources)),
+    }
+
+
+async def run_web_search(
+    question: str,
+    *,
+    search_mode: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Шаг 5.1: поиск перед генерацией.
+
+    ``auto`` — быстрый классификатор + LLM-проверка необходимости (поиск по свежим
+    фактам, ценам, версиям ПО, законам, спорным утверждениям обязателен);
+    ``always`` — 2–3 запроса перед каждым ответом.
+    Возвращает {block, queries, sources} или None, если поиск не нужен/не удался.
+    """
+    queries = await search_service.plan_web_search(
+        question, mode=search_mode, base_url=base_url, api_key=api_key, model=model
+    )
+    if not queries:
+        return None
+    sources = await search_service.gather_search_context(question, queries, settings=settings)
+    if not sources:
+        return None
+    return {
+        "block": search_service.build_search_block(sources),
+        "queries": queries,
+        "sources": sources,
+    }
+
+
 def make_generated_chunks(
     reasoning: str,
     content: str,
@@ -655,6 +733,7 @@ def make_generated_chunks(
     started_at: str,
     finished_at: str,
     finish_reason: str = "STOP",
+    grounding_metadata: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     if reasoning.strip():
@@ -672,16 +751,17 @@ def make_generated_chunks(
         )
     if content.strip():
         text = content.strip()
-        result.append(
-            {
-                "text": text,
-                "role": "model",
-                "finishReason": finish_reason or "STOP",
-                "tokenCount": count_tokens(text),
-                "parts": [{"text": text}],
-                "createTime": finished_at,
-            }
-        )
+        chunk: dict[str, Any] = {
+            "text": text,
+            "role": "model",
+            "finishReason": finish_reason or "STOP",
+            "tokenCount": count_tokens(text),
+            "parts": [{"text": text}],
+            "createTime": finished_at,
+        }
+        if grounding_metadata:
+            chunk["groundingMetadata"] = grounding_metadata
+        result.append(chunk)
     return result
 
 

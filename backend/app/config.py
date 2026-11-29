@@ -93,6 +93,12 @@ def normalize_thinking_level(value: Any, fallback: str = DEFAULT_THINKING_LEVEL)
     return fallback
 
 
+# Провайдеры веб-поиска (Шаг 5.1). ddgs — бесплатный, работает без ключей.
+SEARCH_PROVIDERS = ("ddgs", "searxng", "brave", "tavily")
+DEFAULT_SEARCH_PROVIDER = "ddgs"
+SEARCH_MODES = ("auto", "always")
+DEFAULT_SEARCH_MODE = "auto"
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "baseUrl": "http://localhost:1234/v1",
     "apiKey": "",
@@ -105,6 +111,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "sendAttachments": True,
     "contextWindow": 131072,
     "urlContext": True,
+    "searchProvider": DEFAULT_SEARCH_PROVIDER,
+    "searxngUrl": "",
+    "braveApiKey": "",
+    "tavilyApiKey": "",
+    "searchEnabled": False,
+    "searchMode": DEFAULT_SEARCH_MODE,
     "chatDir": str(DEFAULT_CHAT_DIR),
 }
 
@@ -155,6 +167,12 @@ def load_settings() -> dict[str, Any]:
     if "thinkingLevel" not in stored and "reasoningMode" in stored:
         settings["thinkingLevel"] = "HIGH" if stored.get("reasoningMode") else "NONE"
     settings["thinkingLevel"] = normalize_thinking_level(settings.get("thinkingLevel"))
+    provider = str(settings.get("searchProvider") or "").strip().lower()
+    settings["searchProvider"] = (
+        provider if provider in SEARCH_PROVIDERS else DEFAULT_SEARCH_PROVIDER
+    )
+    mode = str(settings.get("searchMode") or "").strip().lower()
+    settings["searchMode"] = mode if mode in SEARCH_MODES else DEFAULT_SEARCH_MODE
     return settings
 
 
@@ -172,6 +190,10 @@ def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
     result = {key: settings.get(key, DEFAULT_SETTINGS[key]) for key in DEFAULT_SETTINGS}
     result["apiKey"] = ""
     result["hasApiKey"] = bool(settings.get("apiKey"))
+    # Ключи веб-поиска наружу не отдаём — только признак «ключ сохранён».
+    for key, flag in (("braveApiKey", "hasBraveApiKey"), ("tavilyApiKey", "hasTavilyApiKey")):
+        result[key] = ""
+        result[flag] = bool(settings.get(key))
     return result
 
 
@@ -188,6 +210,12 @@ def chat_local_defaults(settings: dict[str, Any]) -> dict[str, Any]:
         "sendAttachments": bool(settings.get("sendAttachments", True)),
         "contextWindow": settings.get("contextWindow", 131072),
         "urlContext": bool(settings.get("urlContext", True)),
+        "searchEnabled": bool(settings.get("searchEnabled", False)),
+        "searchMode": (
+            settings.get("searchMode")
+            if settings.get("searchMode") in SEARCH_MODES
+            else DEFAULT_SEARCH_MODE
+        ),
     }
 
 
