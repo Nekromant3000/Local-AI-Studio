@@ -711,11 +711,36 @@ async def iter_search_events(
     ``always`` — 2–3 запроса перед каждым ответом; ``deep`` — адаптивный
     Deep Research из 2–3 раундов (см. search_service.deep_research_events).
     ``done`` всегда отдаёт итоговые queries+sources (пустые — если поиск не нужен).
+
+    В ``deep`` если Раунд 1 вернул 0 результатов, раунды 2–3 не запускаются вовсе:
+    искать дальше бессмысленно, сразу отдаём управление модели. Каждое событие
+    несёт ``diagnostics`` — точную картину попыток и ошибок поиска.
     """
     if search_mode == "deep":
-        async for event in search_service.deep_research_events(
+        queries: list[str] = []
+        diagnostics: dict[str, Any] = {}
+        stream = search_service.deep_research_events(
             question, base_url=base_url, api_key=api_key, model=model, settings=settings
-        ):
+        )
+        async for event in stream:
+            if event.get("type") == "round" and event.get("round") == 1:
+                queries = list(event.get("queries") or [])
+                diagnostics = event.get("diagnostics") or {}
+                if not event.get("found"):
+                    # 0 источников в первом раунде: Раунд 2 и Раунд 3 не запускаем.
+                    yield event
+                    await stream.aclose()
+                    yield {
+                        "type": "done",
+                        "queries": queries,
+                        "sources": [],
+                        "stoppedAfterRound1": True,
+                        "diagnostics": diagnostics,
+                    }
+                    return
+            elif event.get("type") == "done":
+                queries = list(event.get("queries") or queries)
+                diagnostics = event.get("diagnostics") or diagnostics
             yield event
         return
 
@@ -723,9 +748,10 @@ async def iter_search_events(
         question, mode=search_mode, base_url=base_url, api_key=api_key, model=model
     )
     sources: list[dict[str, Any]] = []
+    diagnostics: dict[str, Any] = {}
     if queries:
         sources = await search_service.gather_search_context(
-            question, queries, settings=settings
+            question, queries, settings=settings, diagnostics=diagnostics
         )
         yield {
             "type": "round",
@@ -733,8 +759,9 @@ async def iter_search_events(
             "queries": queries,
             "found": len(sources),
             "totalSources": len(sources),
+            "diagnostics": diagnostics,
         }
-    yield {"type": "done", "queries": queries, "sources": sources}
+    yield {"type": "done", "queries": queries, "sources": sources, "diagnostics": diagnostics}
 
 
 def make_generated_chunks(

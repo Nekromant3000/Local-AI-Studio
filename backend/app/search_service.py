@@ -10,6 +10,12 @@ URL-парсером (``url_context``: httpx + trafilatura + кэш ``data/url_c
 необходимости поиска; ``always`` — 2–3 поисковых запроса перед каждым ответом;
 ``deep`` — адаптивный Deep Research: раунд широких запросов, затем уточнения по
 найденному и, при противоречиях, третий раунд (бюджет контекста ~6-7k токенов).
+
+Зависания исключены жёсткими таймаутами (поиск — 8 с, скачивание страницы — 6 с),
+а при отказе или пустой выдаче поисковика включается цепочка резервного поиска без
+зависимости от ``ddgs``: HTML-версия DuckDuckGo (``html.duckduckgo.com/html/`` +
+BeautifulSoup4) → Wikipedia API (``ru``/``en``). Все попытки пишутся в диагностику
+(``attempts``/``error``), которая уходит вместе с результатами поиска.
 """
 
 from __future__ import annotations
@@ -19,8 +25,9 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import httpx
 from starlette.concurrency import run_in_threadpool
@@ -43,8 +50,31 @@ MAX_SEARCH_QUERIES = 3
 MAX_RESULTS_PER_QUERY = 5
 MAX_SOURCES = 4  # страниц скачивается и очищается
 MAX_SNIPPET_TOKENS = 500  # релевантный фрагмент на источник
-SEARCH_TIMEOUT = httpx.Timeout(15.0, connect=8.0)
+
+# Жёсткие таймауты: поиск не должен вешать генерацию. 8 секунд на весь поиск
+# целиком (основной провайдер + резервные ступени), 6 секунд на скачивание страницы.
+SEARCH_TIMEOUT_SECONDS = 8.0
+PAGE_TIMEOUT_SECONDS = 6.0
+SEARCH_TIMEOUT = httpx.Timeout(SEARCH_TIMEOUT_SECONDS, connect=6.0)
+# ddgs отвязывает себе только часть бюджета — остальное время резервные ступени.
+DDGS_TIMEOUT_SECONDS = 4.0
+# Ниже какого остатка бюджета этап уже не имеет смысла.
+STAGE_MIN_BUDGET = 0.5
 CLASSIFY_TIMEOUT = httpx.Timeout(45.0, connect=8.0)
+
+DDG_HTML_URL = "https://html.duckduckgo.com/html/"
+WIKI_LANGS = ("ru", "en")
+# Wikimedia отдаёт 403 без User-Agent и 429 фейковым «браузерным» UA — для API
+# нужен честный описательный агент (https://w.wiki/4wJS).
+WIKI_USER_AGENT = "Local-AI-Studio/1.0 (local LLM assistant, web search fallback)"
+WIKI_RETRY_SECONDS = 1.2
+# Признаки антибот-страницы DuckDuckGo (тогда сразу уходим в Wikipedia API).
+_BLOCK_HINTS = ("anomaly-modal", "challenge-form", "unusual traffic", "if this error persists")
+
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class SearchError(RuntimeError):
@@ -57,36 +87,81 @@ class SearchError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
+# Диагностика: чем именно закончилась цепочка поиска (кто ответил, кто упал)
+# ---------------------------------------------------------------------------
+
+def _new_diagnostics(provider: str = "") -> dict[str, Any]:
+    return {"provider": provider, "used": "", "attempts": [], "error": ""}
+
+
+def _record_attempt(
+    diagnostics: dict[str, Any], provider: str, started: float, results: int = 0, error: str = ""
+) -> None:
+    diagnostics["attempts"].append(
+        {
+            "provider": provider,
+            "results": int(results),
+            "ms": int((time.perf_counter() - started) * 1000),
+            "error": str(error or ""),
+        }
+    )
+
+
+def _diagnostics_summary(diagnostics: dict[str, Any]) -> str:
+    """Одна строка с точной картиной по всем попыткам: провайдер, результат, ошибка."""
+    parts: list[str] = []
+    for attempt in diagnostics.get("attempts") or []:
+        text = f"{attempt.get('provider')}: {attempt.get('results')} рез. / {attempt.get('ms')} мс"
+        if attempt.get("error"):
+            text += f" — {attempt['error']}"
+        parts.append(text)
+    return " → ".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # Провайдеры: все возвращают «сырые» словари, которые нормализует web_search
 # ---------------------------------------------------------------------------
 
+def _browser_headers() -> dict[str, str]:
+    return {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ru,en-US;q=0.8,en;q=0.6",
+    }
+
+
+def _region(query: str) -> str:
+    return "ru-ru" if re.search(r"[а-яё]", query, re.IGNORECASE) else "wt-wt"
+
+
 def _ddgs_search(query: str, max_results: int) -> list[dict[str, Any]]:
-    """Бесплатный поиск DuckDuckGo (наследник duckduckgo_search), без ключей."""
+    """Бесплатный поиск DuckDuckGo (наследник duckduckgo_search), без ключей.
+
+    Синхронная функция — запускается в пуле потоков, сверху ограничена
+    ``SEARCH_TIMEOUT_SECONDS`` (см. ``_provider_results``).
+    """
     try:
         from ddgs import DDGS
     except ImportError as exc:  # pragma: no cover
         raise SearchError(
             "Библиотека ddgs не установлена: backend\\.venv\\Scripts\\python.exe -m pip install ddgs"
         ) from exc
-    region = "ru-ru" if re.search(r"[а-яё]", query, re.IGNORECASE) else "wt-wt"
-    last_error: Exception | None = None
-    for attempt in range(2):  # движки ddgs нестабильны: одна мягкая ретрая
-        try:
-            with DDGS(timeout=20) as ddgs:
-                return list(
-                    ddgs.text(
-                        query, region=region, safesearch="moderate", max_results=max_results
-                    )
+    try:
+        with DDGS(timeout=DDGS_TIMEOUT_SECONDS) as ddgs:
+            return list(
+                ddgs.text(
+                    query, region=_region(query), safesearch="moderate", max_results=max_results
                 )
-        except Exception as exc:
-            last_error = exc
-            if attempt == 0:
-                continue
-        break
-    raise SearchError(
-        f"DuckDuckGo не ответил ({last_error.__class__.__name__}). "
-        "Попробуйте позже или смените провайдера поиска."
-    ) from last_error
+            )
+    except Exception as exc:
+        raise SearchError(
+            f"DuckDuckGo (ddgs) не ответил ({exc.__class__.__name__})"
+        ) from exc
+
+
+async def _ddgs_search_async(query: str, max_results: int) -> list[dict[str, Any]]:
+    """ddgs в пуле потоков; висящий поток поиск не держит (бюджет — в ``_run_stage``)."""
+    return await run_in_threadpool(_ddgs_search, query, max_results)
 
 
 async def _searxng_search(query: str, max_results: int, base_url: str) -> list[dict[str, Any]]:
@@ -184,32 +259,229 @@ async def _tavily_search(query: str, max_results: int, api_key: str) -> list[dic
     return results[:max_results]
 
 
-async def web_search(
-    query: str,
-    max_results: int = 5,
-    settings: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Единый вход поиска: провайдер берётся из настроек (searchProvider).
+# ---------------------------------------------------------------------------
+# Резервный поиск без ddgs: HTML-выдача DuckDuckGo → Wikipedia API
+# ---------------------------------------------------------------------------
 
-    Возвращает нормализованные ``{title, url, snippet}`` (url — canonical https).
-    """
-    settings = settings or load_settings()
-    query = (query or "").strip()
-    if not query:
+def _parse_html(html: str):
+    """BeautifulSoup4 (lxml, при отсутствии — html.parser)."""
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError as exc:  # pragma: no cover
+        raise SearchError(
+            "BeautifulSoup4 не установлена: "
+            "backend\\.venv\\Scripts\\python.exe -m pip install beautifulsoup4 lxml"
+        ) from exc
+    try:
+        return BeautifulSoup(html, "lxml")
+    except Exception:
+        return BeautifulSoup(html, "html.parser")
+
+
+def _unwrap_ddg_href(href: str) -> str:
+    """Разворачивает редирект DuckDuckGo (//duckduckgo.com/l/?uddg=…) в прямой URL."""
+    href = (href or "").strip()
+    if not href:
+        return ""
+    if href.startswith("//"):
+        href = "https:" + href
+    if "duckduckgo.com/l/" in href:
+        target = (parse_qs(urlparse(href).query).get("uddg") or [""])[0]
+        return unquote(target)
+    return href
+
+
+async def _ddg_html_fetch(query: str, method: str = "POST") -> str:
+    """POST (метод по умолчанию) или GET на html.duckduckgo.com с браузерным UA."""
+    headers = _browser_headers()
+    headers["Referer"] = "https://duckduckgo.com/"
+    params = {"q": query, "kl": _region(query)}
+    try:
+        async with httpx.AsyncClient(
+            timeout=SEARCH_TIMEOUT, follow_redirects=True, headers=headers
+        ) as client:
+            if method.upper() == "POST":
+                response = await client.post(DDG_HTML_URL, data=params)
+            else:
+                response = await client.get(DDG_HTML_URL, params=params)
+    except httpx.HTTPError as exc:
+        raise SearchError(f"DuckDuckGo HTML {method}: {exc.__class__.__name__}") from exc
+    if response.status_code >= 400:
+        raise SearchError(f"DuckDuckGo HTML {method}: HTTP {response.status_code}")
+    return response.text
+
+
+def _ddg_html_parse(html: str, max_results: int) -> list[dict[str, Any]]:
+    """Разбор выдачи: <a class="result__a"> (заголовок+ссылка) и <a class="result__snippet">."""
+    if not html:
         return []
-    provider = str(settings.get("searchProvider") or DEFAULT_SEARCH_PROVIDER).strip().lower()
-    if provider not in SEARCH_PROVIDERS:
-        provider = DEFAULT_SEARCH_PROVIDER
+    soup = _parse_html(html)
+    results: list[dict[str, Any]] = []
+    for anchor in soup.select("a.result__a"):
+        url = normalize_url(_unwrap_ddg_href(str(anchor.get("href") or "")))
+        if not url:
+            continue
+        title = anchor.get_text(" ", strip=True)
+        snippet = ""
+        container = anchor.find_parent(class_="result") or anchor.parent
+        if container is not None:
+            tag = container.select_one("a.result__snippet") or container.select_one(
+                ".result__snippet"
+            )
+            if tag:
+                snippet = tag.get_text(" ", strip=True)
+        results.append({"title": title, "url": url, "snippet": snippet})
+        if len(results) >= max_results:
+            break
+    return results
 
+
+async def _ddg_html_search(query: str, max_results: int) -> list[dict[str, Any]]:
+    """Резервный DuckDuckGo без библиотеки ddgs: POST, при пустоте — GET."""
+    errors: list[str] = []
+    html = ""
+    for method in ("POST", "GET"):
+        try:
+            html = await _ddg_html_fetch(query, method)
+        except SearchError as exc:
+            errors.append(exc.message)
+            continue
+        results = _ddg_html_parse(html, max_results)
+        if results:
+            return results
+    lowered = html[:20000].lower()
+    hint = next((hint for hint in _BLOCK_HINTS if hint in lowered), "")
+    detail = (
+        "; ".join(errors)
+        if errors
+        else "0 результатов"
+        + (f" (антибот-фильтр: {hint})" if hint else f" ({len(html)} байт выдачи)")
+    )
+    raise SearchError(f"DuckDuckGo HTML: {detail}")
+
+
+def _strip_tags(value: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", value or "")).strip()
+
+
+def _retry_wait(deadline: float | None) -> float:
+    """Сколько можно спать, не выходя за бюджет поиска (0 — спать уже нельзя)."""
+    if deadline is None:
+        return WIKI_RETRY_SECONDS
+    remaining = deadline - asyncio.get_running_loop().time()
+    return remaining - STAGE_MIN_BUDGET if remaining > STAGE_MIN_BUDGET + 0.3 else 0.0
+
+
+async def _wikipedia_request(
+    lang: str, query: str, limit: int, deadline: float | None
+) -> list[dict[str, Any]]:
+    """Один язык Википедии: action=query&list=search (одна мягкая ретрай на 429)."""
+    api = f"https://{lang}.wikipedia.org/w/api.php"
+    params = {
+        "action": "query",
+        "list": "search",
+        "format": "json",
+        "formatversion": 1,
+        "srsearch": query,
+        "srlimit": limit,
+        "srprop": "snippet",
+    }
+    headers = {
+        "User-Agent": WIKI_USER_AGENT,
+        "Api-User-Agent": WIKI_USER_AGENT,
+        "Accept": "application/json",
+        "Accept-Language": "ru,en;q=0.8",
+    }
+    failure = f"{lang}.wikipedia.org: поиск не удался"
+    retries_left = 1
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=SEARCH_TIMEOUT, headers=headers) as client:
+                response = await client.get(api, params=params)
+        except httpx.HTTPError as exc:
+            failure = f"{lang}.wikipedia.org: {exc.__class__.__name__}"
+            break
+        if response.status_code == 429 and retries_left:
+            wait = min(WIKI_RETRY_SECONDS, _retry_wait(deadline))
+            retries_left -= 1
+            if wait <= 0:
+                failure = f"{lang}.wikipedia.org: HTTP 429 (бюджет поиска исчерпан)"
+                break
+            failure = f"{lang}.wikipedia.org: HTTP 429 (ретрай через {wait:.1f} с)"
+            await asyncio.sleep(wait)
+            continue
+        if response.status_code >= 400:
+            failure = f"{lang}.wikipedia.org: HTTP {response.status_code}"
+            break
+        try:
+            payload = response.json()
+        except ValueError:
+            failure = f"{lang}.wikipedia.org: ответ не JSON"
+            break
+        block = payload.get("query") if isinstance(payload, dict) else None
+        entries = block.get("search") if isinstance(block, dict) else None
+        if not isinstance(entries, list):
+            failure = f"{lang}.wikipedia.org: нет query.search"
+            break
+        results: list[dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            if not title:
+                continue
+            results.append(
+                {
+                    "title": f"{title} — Википедия",
+                    "url": normalize_url(
+                        f"https://{lang}.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
+                    ),
+                    "snippet": _strip_tags(str(entry.get("snippet") or "")),
+                }
+            )
+        return results
+    raise SearchError(failure)
+
+
+async def _wikipedia_search(
+    query: str, max_results: int, deadline: float | None = None
+) -> list[dict[str, Any]]:
+    """Wikipedia API (ru, затем en): проверенные факты, когда поисковик заблокирован."""
+    limit = max(1, min(10, int(max_results)))
+    results: list[dict[str, Any]] = []
+    failures: list[str] = []
+    for lang in WIKI_LANGS:
+        try:
+            results += await _wikipedia_request(lang, query, limit, deadline)
+        except SearchError as exc:
+            failures.append(exc.message)
+        if len(results) >= limit:
+            break
+    if not results:
+        raise SearchError(
+            "Wikipedia API не дал результатов"
+            + (f": {'; '.join(failures)}" if failures else f" по запросу «{query}»")
+        )
+    return results[:max_results]
+
+
+async def _provider_results(
+    provider: str, query: str, max_results: int, settings: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Один вызов выбранного провайдера из настроек (без резервных цепочек)."""
     if provider == "ddgs":
-        raw = await run_in_threadpool(_ddgs_search, query, max_results)
-    elif provider == "searxng":
-        raw = await _searxng_search(query, max_results, str(settings.get("searxngUrl") or ""))
-    elif provider == "brave":
-        raw = await _brave_search(query, max_results, str(settings.get("braveApiKey") or ""))
-    else:
-        raw = await _tavily_search(query, max_results, str(settings.get("tavilyApiKey") or ""))
+        return await _ddgs_search_async(query, max_results)
+    if provider == "searxng":
+        return await _searxng_search(query, max_results, str(settings.get("searxngUrl") or ""))
+    if provider == "brave":
+        return await _brave_search(query, max_results, str(settings.get("braveApiKey") or ""))
+    return await _tavily_search(query, max_results, str(settings.get("tavilyApiKey") or ""))
 
+
+def _normalize_results(
+    raw: list[dict[str, Any]], provider: str
+) -> list[dict[str, Any]]:
+    """Любая выдача провайдеров → {title, url, snippet, provider} (url — canonical https)."""
     results: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
@@ -228,9 +500,112 @@ async def web_search(
                     or item.get("description")
                     or ""
                 ).strip()[:600],
+                "provider": provider,
             }
         )
     return results
+
+
+async def _run_stage(
+    make_coro: Callable[[], Awaitable[list[dict[str, Any]]]],
+    stage: str,
+    deadline: float,
+    diagnostics: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Один этап поиска в остатке бюджета: вся цепочка — не дольше 8 секунд."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= STAGE_MIN_BUDGET:
+        raise SearchError(
+            f"Этап «{stage}» пропущен: бюджет поиска {SEARCH_TIMEOUT_SECONDS:g} с исчерпан "
+            f"({_diagnostics_summary(diagnostics)})"
+        )
+    try:
+        return await asyncio.wait_for(make_coro(), timeout=remaining)
+    except asyncio.TimeoutError as exc:
+        raise SearchError(
+            f"«{stage}» не ответил за {remaining:.1f} с (жёсткий таймаут поиска)"
+        ) from exc
+
+
+async def _search_with_fallback(
+    query: str, max_results: int, settings: dict[str, Any], diagnostics: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Основной провайдер → HTML DuckDuckGo → Wikipedia API.
+
+    ddgs стабилен лишь частично (антибот-фильтры), поэтому ошибка или пустая выдача
+    основного провайдера не считаются концом поиска: запускаются резервные источники.
+    Ошибки конфигурации (не задан ключ/адрес у brave, tavily, searxng) не маскируются.
+    Вся цепочка укладывается в ``SEARCH_TIMEOUT_SECONDS`` (жёсткие 8 секунд).
+    """
+    provider = str(settings.get("searchProvider") or DEFAULT_SEARCH_PROVIDER).strip().lower()
+    if provider not in SEARCH_PROVIDERS:
+        provider = DEFAULT_SEARCH_PROVIDER
+    diagnostics["provider"] = provider
+    deadline = asyncio.get_running_loop().time() + SEARCH_TIMEOUT_SECONDS
+
+    started = time.perf_counter()
+    try:
+        raw = await _run_stage(
+            lambda: _provider_results(provider, query, max_results, settings),
+            provider,
+            deadline,
+            diagnostics,
+        )
+    except SearchError as exc:
+        _record_attempt(diagnostics, provider, started, 0, exc.message)
+        diagnostics["error"] = exc.message
+        if provider != "ddgs":
+            raise  # ключ или адрес — чинится в настройках, а не резервным поиском
+    else:
+        results = _normalize_results(raw, provider)
+        _record_attempt(diagnostics, provider, started, len(results))
+        if results:
+            diagnostics["used"] = provider
+            diagnostics["error"] = ""
+            return results
+
+    for name, make_coro in (
+        ("duckduckgo-html", lambda: _ddg_html_search(query, max_results)),
+        ("wikipedia", lambda: _wikipedia_search(query, max_results, deadline)),
+    ):
+        started = time.perf_counter()
+        try:
+            raw = await _run_stage(make_coro, name, deadline, diagnostics)
+        except SearchError as exc:
+            _record_attempt(diagnostics, name, started, 0, exc.message)
+            continue
+        results = _normalize_results(raw, name)
+        _record_attempt(diagnostics, name, started, len(results))
+        if results:
+            diagnostics["used"] = name
+            diagnostics["error"] = ""  # резервный источник отработал — итоговой ошибки нет
+            return results
+
+    diagnostics["error"] = (
+        f"Поиск не дал результатов по запросу «{query}»: {_diagnostics_summary(diagnostics)}"
+    )
+    logger.warning("%s", diagnostics["error"])
+    return []
+
+
+async def web_search(
+    query: str,
+    max_results: int = 5,
+    settings: dict[str, Any] | None = None,
+    diagnostics: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Единый вход поиска: провайдер из настроек + автоматические резервные источники.
+
+    Возвращает нормализованные ``{title, url, snippet, provider}`` (url — canonical
+    https). В ``diagnostics`` (если передан dict) попадает точная картина attempts:
+    кто отвечал, сколько результатов и какая ошибка на каждой ступени цепочки.
+    """
+    settings = settings or load_settings()
+    query = (query or "").strip()
+    if not query:
+        return []
+    diag = diagnostics if isinstance(diagnostics, dict) else _new_diagnostics()
+    return await _search_with_fallback(query, max_results, settings, diag)
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +668,23 @@ def _best_snippet(text: str, terms: set[str], max_tokens: int = MAX_SNIPPET_TOKE
     return " ".join(sentence for _, sentence in chosen)
 
 
+async def _fetch_page_capped(url: str) -> dict[str, Any]:
+    """Скачивание страницы с жёстким таймаутом ``PAGE_TIMEOUT_SECONDS`` (6 с).
+
+    Страница в пуле потоков может висеть сколько угодно — ждём только 6 секунд и
+    отдаём пустой текст: поиск продолжится по snippet из выдачи.
+    """
+    try:
+        page = await asyncio.wait_for(
+            run_in_threadpool(fetch_url_page, url), timeout=PAGE_TIMEOUT_SECONDS
+        )
+        return page if isinstance(page, dict) else {}
+    except asyncio.TimeoutError:
+        return {"url": url, "text": "", "error": f"Страница не ответила за {PAGE_TIMEOUT_SECONDS:g} с"}
+    except Exception as exc:
+        return {"url": url, "text": "", "error": f"Ошибка загрузки страницы: {exc.__class__.__name__}"}
+
+
 async def gather_search_context(
     question: str,
     queries: list[str],
@@ -301,27 +693,46 @@ async def gather_search_context(
     max_sources: int = MAX_SOURCES,
     snippet_tokens: int = MAX_SNIPPET_TOKENS,
     exclude_urls: set[str] | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Поиск по всем запросам → топ уникальных URL → страницы через trafilatura
     → релевантные выдержки. Пустой список — если найти ничего не удалось.
 
     ``snippet_tokens`` — размер выдержки на источник (в Deep Research раунды 2+
-    короче), ``exclude_urls`` — URL уже найденных источников (переходим на новые).
+    короче), ``exclude_urls`` — URL уже найденных источников (переходим на новые),
+    ``diagnostics`` — куда складывается диагностика по каждому запросу.
     """
     settings = settings or load_settings()
     queries = [q.strip() for q in queries if q and q.strip()][:MAX_SEARCH_QUERIES]
     if not queries:
         return []
 
+    query_diagnostics = [_new_diagnostics() for _ in queries]
     batches = await asyncio.gather(
-        *(web_search(q, MAX_RESULTS_PER_QUERY, settings) for q in queries),
+        *(
+            web_search(q, MAX_RESULTS_PER_QUERY, settings, diag)
+            for q, diag in zip(queries, query_diagnostics)
+        ),
         return_exceptions=True,
     )
+    if isinstance(diagnostics, dict):
+        diagnostics["queries"] = {q: d for q, d in zip(queries, query_diagnostics)}
+        diagnostics.setdefault("attempts", [])
+        for diag in query_diagnostics:
+            diagnostics["attempts"].extend(diag.get("attempts") or [])
+            if diag.get("used"):
+                diagnostics["used"] = diag["used"]
     ok_batches = [b for b in batches if isinstance(b, list)]
     if not ok_batches:
         for batch in batches:
             if isinstance(batch, SearchError):
+                if isinstance(diagnostics, dict) and not diagnostics.get("error"):
+                    diagnostics["error"] = batch.message
                 raise batch
+        if isinstance(diagnostics, dict):
+            diagnostics["error"] = "; ".join(
+                d["error"] for d in query_diagnostics if d.get("error")
+            )
         return []
 
     merged: list[dict[str, Any]] = []
@@ -335,10 +746,7 @@ async def gather_search_context(
                     merged.append(item)
     top = merged[:max_sources]
 
-    pages = await asyncio.gather(
-        *(run_in_threadpool(fetch_url_page, item["url"]) for item in top),
-        return_exceptions=True,
-    )
+    pages = await asyncio.gather(*(_fetch_page_capped(item["url"]) for item in top))
     terms = _query_terms(question + " " + " ".join(queries))
     sources: list[dict[str, Any]] = []
     for item, page in zip(top, pages):
@@ -358,6 +766,7 @@ async def gather_search_context(
                 "domain": domain,
                 "snippet": snippet,
                 "tokens": count_tokens(snippet),
+                "provider": str(item.get("provider") or ""),
             }
         )
     return sources
@@ -489,6 +898,7 @@ async def deep_research_events(
     Раунд 2 — всегда: модель анализирует выдачу и формулирует уточнения.
     Раунд 3 — только если модель сообщила о прямых противоречиях или отсутствии
     ключевых фактов. Суммарный бюджет выдержек — SEARCH_DEEP_BUDGET_TOKENS.
+    Если Раунд 1 не дал ни одного источника, дальнейшие раунды не запускаются.
     """
     settings = settings or load_settings()
     round1 = await plan_web_search(
@@ -496,8 +906,9 @@ async def deep_research_events(
     )
     round1 = (round1 or [])[:SEARCH_DEEP_ROUND1_QUERIES] or [question[:200]]
     queries = list(round1)
+    diagnostics = _new_diagnostics()
     sources = await gather_search_context(
-        question, round1, settings=settings, max_sources=MAX_SOURCES + 1
+        question, round1, settings=settings, max_sources=MAX_SOURCES + 1, diagnostics=diagnostics
     )
     yield {
         "type": "round",
@@ -505,9 +916,21 @@ async def deep_research_events(
         "queries": round1,
         "found": len(sources),
         "totalSources": len(sources),
+        "diagnostics": diagnostics,
     }
     if not sources:
-        yield {"type": "done", "queries": queries, "sources": []}
+        # Раунд 1 пуст (поисковик заблокирован даже с резервными источниками) —
+        # раунды 2–3 ничего не найдут, сразу отдаём управление модели.
+        diagnostics["error"] = diagnostics.get("error") or (
+            "Раунд 1 не нашёл источников: дальнейшие раунды Deep Research пропущены"
+        )
+        yield {
+            "type": "done",
+            "queries": queries,
+            "sources": [],
+            "stoppedAfterRound1": True,
+            "diagnostics": diagnostics,
+        }
         return
 
     need_more = True  # раунд 2 выполняется всегда
@@ -522,6 +945,7 @@ async def deep_research_events(
             followups = _dedupe_fresh(_fallback_queries(question), queries)
         if not followups:
             break
+        round_diagnostics = _new_diagnostics()
         new_sources = await gather_search_context(
             question,
             followups,
@@ -529,6 +953,7 @@ async def deep_research_events(
             max_sources=3,
             snippet_tokens=SEARCH_DEEP_SHORT_SNIPPET_TOKENS,
             exclude_urls={source["url"] for source in sources},
+            diagnostics=round_diagnostics,
         )
         queries += followups
         sources = fit_sources_to_budget(
@@ -540,8 +965,9 @@ async def deep_research_events(
             "queries": followups,
             "found": len(new_sources),
             "totalSources": len(sources),
+            "diagnostics": round_diagnostics,
         }
-    yield {"type": "done", "queries": queries, "sources": sources}
+    yield {"type": "done", "queries": queries, "sources": sources, "diagnostics": diagnostics}
 
 
 # ---------------------------------------------------------------------------
