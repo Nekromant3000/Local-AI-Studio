@@ -1082,6 +1082,25 @@ export const useAppStore = create<AppState>()((set, get) => ({
               }));
               return;
             }
+            if (event.type === "trace_step") {
+              set((state) => {
+                if (!state.streaming) return {};
+                const prev: SearchProgress = state.streaming.search ?? {
+                  mode: "auto",
+                  phase: "start",
+                  round: 0,
+                  maxRounds: 1,
+                  queries: [],
+                  sources: [],
+                  totalSources: 0,
+                };
+                const steps = [...(prev.traceSteps ?? []), event];
+                return {
+                  streaming: { ...state.streaming, search: { ...prev, traceSteps: steps } },
+                };
+              });
+              return;
+            }
             if (
               event.type === "search_start" ||
               event.type === "search_round" ||
@@ -1156,7 +1175,18 @@ export const useAppStore = create<AppState>()((set, get) => ({
               return;
             }
             if (event.type === "done") {
+              const traceSteps = get().streaming?.search?.traceSteps ?? [];
               applyDone(event, chatId, set);
+              if (traceSteps.length) {
+                set((state) => ({
+                  doc: state.doc
+                    ? {
+                        ...state.doc,
+                        trace: { key: event.requestKeys?.[0] ?? "", steps: traceSteps },
+                      }
+                    : state.doc,
+                }));
+              }
               set({ generating: false, streaming: null, notice: event.warning || null });
               void get().refreshTokens();
               void get().refreshUrlContext();

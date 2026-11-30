@@ -10,10 +10,12 @@ import {
   RefreshCw,
   Save,
   X,
+  Zap,
 } from "lucide-react";
 import clsx from "clsx";
 import { useAppStore } from "../store/useAppStore";
 import ConfirmDialog from "./ConfirmDialog";
+import RequestInspectorModal from "./RequestInspectorModal";
 
 interface ChatHeaderProps {
   onToggleSidebar: () => void;
@@ -68,6 +70,53 @@ function SaveIndicator() {
     );
   }
   return null;
+}
+
+function TraceRequestButton() {
+  const doc = useAppStore((state) => state.doc);
+  const streaming = useAppStore((state) => state.streaming);
+  const generating = useAppStore((state) => state.generating);
+  const [open, setOpen] = useState(false);
+
+  if (!doc) return null;
+  const liveSteps = generating ? (streaming?.search?.traceSteps ?? []) : [];
+  const archivedSteps = doc.trace?.steps ?? [];
+  const steps = generating ? liveSteps : archivedSteps;
+  if (!generating && !archivedSteps.length && !doc.requestKeys?.length) return null;
+
+  const tokenCount = [...steps]
+    .reverse()
+    .find((step) => step.tokens !== undefined)?.tokens;
+  const requestKey = generating ? null : doc.trace?.key || doc.requestKeys?.[0] || null;
+
+  return (
+    <>
+      <button
+        type="button"
+        className={clsx(
+          "icon-btn !gap-1.5 px-2",
+          generating ? "text-amber-300" : "text-ink-400 hover:!text-white",
+        )}
+        onClick={() => setOpen(true)}
+        title="Ход запроса: блоки контекста, раунды поиска и токены в реальном времени"
+      >
+        <Zap size={13} className={clsx(generating && "animate-pulse")} />
+        <span className="hidden text-[10px] font-medium sm:inline">Ход запроса</span>
+        {tokenCount ? (
+          <span className="font-mono text-[9.5px] text-ink-500">
+            {Math.round(tokenCount).toLocaleString("ru-RU")}
+          </span>
+        ) : null}
+      </button>
+      <RequestInspectorModal
+        open={open}
+        onClose={() => setOpen(false)}
+        chatId={doc.id}
+        requestKey={requestKey}
+        liveSteps={steps.length ? steps : null}
+      />
+    </>
+  );
 }
 
 export default function ChatHeader({
@@ -239,6 +288,7 @@ export default function ChatHeader({
           {doc ? (
             <>
               <SaveIndicator />
+              <TraceRequestButton />
               {dirty && !generating ? (
                 <button
                   type="button"

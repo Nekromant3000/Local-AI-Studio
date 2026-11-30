@@ -151,6 +151,8 @@ export interface ChatDocument {
   chat: GasChat;
   /** Ключи (createTime ответа) снимков запроса в data/chat_meta/. */
   requestKeys?: string[];
+  /** Live-трассировка последнего запроса этого чата (ключ = answerKey снимка). */
+  trace?: TraceSnapshot;
 }
 
 export interface RequestBlock {
@@ -175,6 +177,54 @@ export interface RequestSearchRound {
   totalSources: number;
 }
 
+export interface TraceBlock {
+  key: string;
+  label: string;
+  tokens: number;
+  chars: number;
+  text: string;
+  truncated?: boolean;
+}
+
+export interface TraceQueryResult {
+  query: string;
+  status: "ok" | "fallback" | "error";
+  provider?: string;
+  error?: string;
+  attempts?: number;
+}
+
+export interface TraceSourceLink {
+  title?: string;
+  url?: string;
+  domain?: string;
+  tokens?: number;
+  chars?: number;
+}
+
+/** Шаг live-трассировки запроса (SSE trace_step), сохраняется и в снимке. */
+export interface TraceStep {
+  name:
+    | "context_built"
+    | "search_round_start"
+    | "search_query_result"
+    | "search_result"
+    | "search_error"
+    | "prompt_ready";
+  title: string;
+  at?: string;
+  round?: number;
+  queries?: string[] | TraceQueryResult[];
+  reason?: string;
+  found?: number;
+  totalSources?: number;
+  error?: string;
+  tokens?: number;
+  blocks?: TraceBlock[];
+  sources?: TraceSourceLink[];
+  note?: string;
+}
+
 export interface RequestSnapshot {
   answerKey: string;
   chatId: string;
@@ -197,6 +247,7 @@ export interface RequestSnapshot {
   };
   blocks: RequestBlock[];
   totalTokens: number;
+  traceSteps?: TraceStep[];
   messages: Array<{ role: string; content: unknown }>;
 }
 
@@ -408,6 +459,10 @@ export interface SearchErrorEvent {
   message: string;
 }
 
+export interface TraceStepEvent extends TraceStep {
+  type: "trace_step";
+}
+
 export interface GenerateDeltaEvent {
   type: "reasoning_delta" | "content_delta";
   text: string;
@@ -446,7 +501,8 @@ export type GenerateEvent =
   | SearchStartEvent
   | SearchRoundEvent
   | SearchDoneEvent
-  | SearchErrorEvent;
+  | SearchErrorEvent
+  | TraceStepEvent;
 
 export interface DisplayTurn {
   id: string;
@@ -482,6 +538,8 @@ export interface SearchProgress {
   sources: SearchSourceEvent[];
   totalSources: number;
   message?: string;
+  /** Шаги live-трассировки, накопленные за текущую генерацию. */
+  traceSteps?: TraceStep[];
 }
 
 export interface StreamingState {
@@ -493,3 +551,5 @@ export interface StreamingState {
   removedCount: number;
   search: SearchProgress | null;
 }
+
+export type TraceSnapshot = { key: string; steps: TraceStep[] };

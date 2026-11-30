@@ -821,7 +821,7 @@ _FOLLOWUP_PROMPT = """Ты планируешь проверку фактов п
 повторяй уже заданные запросы.
 
 Ответь СТРОГО одним JSON-объектом без пояснений и без markdown:
-{{"queries": ["уточняющий запрос 1"], "need_more": true или false, "contradictions": true или false}}
+{{"queries": ["уточняющий запрос 1"], "need_more": true или false, "contradictions": true или false, "reason": "1-2 коротких предложения: каких фактов не хватает и почему нужен новый раунд (или почему достаточно)"}}
 need_more=true — только если без новых фактов ответ будет неполным или спорным.
 contradictions=true — только если источники прямо противоречат друг другу."""
 
@@ -860,8 +860,8 @@ async def plan_followup_queries(
     base_url: str,
     api_key: str,
     model: str,
-) -> tuple[list[str], bool, bool]:
-    """Анализ найденного: возвращает (уточняющие запросы, нужны ли ещё раунды, есть ли противоречия)."""
+) -> tuple[list[str], bool, bool, str]:
+    """Анализ найденного: (уточняющие запросы, нужны ли ещё раунды, противоречия, обоснование модели)."""
     snippets = "\n\n".join(
         f"[{index}] {source['domain']} — {source['title']}:\n{source['snippet'][:400]}"
         for index, source in enumerate(sources, start=1)
@@ -877,13 +877,14 @@ async def plan_followup_queries(
         ),
     )
     if not decision:
-        return [], False, False
+        return [], False, False, ""
     raw = decision.get("queries")
     queries = _clean_queries(raw if isinstance(raw, list) else [])
     return (
         _dedupe_fresh(queries, asked),
         bool(decision.get("need_more")),
         bool(decision.get("contradictions")),
+        str(decision.get("reason") or "").strip()[:600],
     )
 
 
@@ -938,10 +939,11 @@ async def deep_research_events(
 
     need_more = True  # раунд 2 выполняется всегда
     contradictions = False
+    reason = ""
     for round_no in range(2, SEARCH_DEEP_ROUNDS + 1):
         if round_no > 2 and not (need_more or contradictions):
             break
-        followups, need_more, contradictions = await plan_followup_queries(
+        followups, need_more, contradictions, reason = await plan_followup_queries(
             question, sources, queries, base_url=base_url, api_key=api_key, model=model
         )
         if not followups and round_no == 2:
@@ -966,6 +968,7 @@ async def deep_research_events(
             "type": "round",
             "round": round_no,
             "queries": followups,
+            "reason": reason,
             "found": len(new_sources),
             "totalSources": len(sources),
             "diagnostics": round_diagnostics,

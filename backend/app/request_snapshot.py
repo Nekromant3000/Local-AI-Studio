@@ -161,6 +161,7 @@ def build_snapshot(
     search: dict[str, Any] | None,
     debug: dict[str, Any] | None,
     messages: list[dict[str, Any]],
+    trace_steps: list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
     debug_data = debug if isinstance(debug, dict) else {}
     blocks = [_block_from_debug(key, label, debug_data) for key, label in BLOCK_ORDER]
@@ -185,5 +186,6 @@ def build_snapshot(
         },
         "blocks": blocks,
         "totalTokens": total_tokens,
+        "traceSteps": [step for step in (trace_steps or []) if isinstance(step, dict)],
         "messages": sanitize_messages(messages),
     }

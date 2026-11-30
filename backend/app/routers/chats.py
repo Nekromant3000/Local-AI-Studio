@@ -355,6 +355,53 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             }
         )
 
+        # --- Live Trace: пошаговая карта запроса (trace_step SSE + снимок) ---
+        trace_steps: list[dict[str, Any]] = []
+
+        def _trace(name: str, title: str, **fields: Any) -> dict[str, Any]:
+            step = {"name": name, "title": title, "at": utc_now_iso(), **fields}
+            trace_steps.append(step)
+            return step
+
+        def _debug_blocks(with_search: bool = False) -> list[dict[str, Any]]:
+            entries = [
+                ("system", "System"),
+                ("depth", "Depth Reminder"),
+                ("url", "URL / YouTube"),
+                ("history", "История диалога"),
+            ]
+            if with_search:
+                entries.insert(2, ("search", "Web Search / Deep Research"))
+            blocks = []
+            for key, label in entries:
+                info = context_debug.get(key) if isinstance(context_debug.get(key), dict) else {}
+                text = str(info.get("text") or "")
+                blocks.append(
+                    {
+                        "key": key,
+                        "label": label,
+                        "tokens": int(info.get("tokens") or 0),
+                        "chars": int(info.get("chars") or 0),
+                        "text": text[:6000],
+                        "truncated": len(text) > 6000,
+                    }
+                )
+            return blocks
+
+        base_blocks = _debug_blocks()
+        yield _sse(
+            {
+                "type": "trace_step",
+                **_trace(
+                    "context_built",
+                    "Контекст собран",
+                    tokens=sum(block["tokens"] for block in base_blocks),
+                    blocks=base_blocks,
+                    note="Веб-поиск будет добавлен отдельно" if settings.searchEnabled else "",
+                ),
+            }
+        )
+
         # --- Веб-поиск перед генерацией (5.1) / Deep Research 2–3 раунда (5.2) ---
         search_info: dict[str, Any] | None = None
         search_rounds: list[dict[str, Any]] = []
@@ -402,6 +449,62 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                                     "totalSources": search_event["totalSources"],
                                 }
                             )
+                            yield _sse(
+                                {
+                                    "type": "trace_step",
+                                    **_trace(
+                                        "search_round_start",
+                                        f"Раунд {last_round}: поисковые запросы",
+                                        round=last_round,
+                                        queries=list(search_event.get("queries") or []),
+                                        reason=str(search_event.get("reason") or ""),
+                                    ),
+                                }
+                            )
+                            round_diag = (
+                                search_event.get("diagnostics")
+                                if isinstance(search_event.get("diagnostics"), dict)
+                                else {}
+                            )
+                            query_results = []
+                            for query, info in (round_diag.get("queries") or {}).items():
+                                info = info if isinstance(info, dict) else {}
+                                attempts = info.get("attempts") or []
+                                error_text = str(info.get("error") or "")
+                                query_results.append(
+                                    {
+                                        "query": str(query),
+                                        "status": (
+                                            "error"
+                                            if error_text
+                                            else "fallback"
+                                            if len(attempts) > 1
+                                            else "ok"
+                                        ),
+                                        "provider": str(info.get("used") or ""),
+                                        "error": error_text,
+                                        "attempts": len(attempts),
+                                    }
+                                )
+                            if not query_results and search_event.get("queries"):
+                                query_results = [
+                                    {"query": str(q), "status": "ok", "provider": "", "error": "", "attempts": 1}
+                                    for q in search_event["queries"]
+                                ]
+                            yield _sse(
+                                {
+                                    "type": "trace_step",
+                                    **_trace(
+                                        "search_query_result",
+                                        f"Раунд {last_round}: результаты",
+                                        round=last_round,
+                                        found=int(search_event.get("found") or 0),
+                                        totalSources=int(search_event.get("totalSources") or 0),
+                                        error=str(round_diag.get("error") or ""),
+                                        queries=query_results,
+                                    ),
+                                }
+                            )
                         else:
                             search_info = {
                                 "queries": search_event["queries"],
@@ -409,9 +512,15 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                             }
                 except SearchError as exc:
                     search_error = exc.message
+                    yield _sse(
+                        {"type": "trace_step", **_trace("search_error", "Ошибка поиска", error=exc.message)}
+                    )
                     yield _sse({"type": "search_error", "message": exc.message})
                 except Exception as exc:
                     search_error = f"Ошибка веб-поиска: {exc}"
+                    yield _sse(
+                        {"type": "trace_step", **_trace("search_error", "Ошибка поиска", error=search_error)}
+                    )
                     yield _sse(
                         {"type": "search_error", "message": search_error}
                     )
@@ -443,6 +552,40 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                     yield _sse(
                         {"type": "search_done", "round": last_round, "queries": [], "sources": []}
                     )
+
+        if search_info and search_info["sources"]:
+            yield _sse(
+                {
+                    "type": "trace_step",
+                    **_trace(
+                        "search_result",
+                        "Страницы прочитаны",
+                        tokens=int((context_debug.get("search") or {}).get("tokens") or 0),
+                        sources=[
+                            {
+                                "title": str(source.get("title") or "")[:180],
+                                "url": str(source.get("url") or ""),
+                                "domain": str(source.get("domain") or ""),
+                                "tokens": int(source.get("tokens") or 0),
+                                "chars": len(str(source.get("snippet") or "")),
+                            }
+                            for source in search_info["sources"]
+                        ],
+                    ),
+                }
+            )
+        prompt_blocks = _debug_blocks(with_search=True)
+        yield _sse(
+            {
+                "type": "trace_step",
+                **_trace(
+                    "prompt_ready",
+                    "Итоговый промпт готов",
+                    tokens=sum(block["tokens"] for block in prompt_blocks),
+                    blocks=prompt_blocks,
+                ),
+            }
+        )
 
         final: dict[str, Any] | None = None
         try:
@@ -549,6 +692,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                     },
                     debug=context_debug,
                     messages=messages,
+                    trace_steps=trace_steps,
                 )
                 await run_in_threadpool(request_snapshot.save_snapshot, chat_name, snapshot)
             except Exception:

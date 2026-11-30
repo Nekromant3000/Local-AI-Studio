@@ -1,9 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
-import { Braces, Globe, Loader2, MessagesSquare, Search } from "lucide-react";
+import {
+  AlertTriangle,
+  Braces,
+  Check,
+  ChevronsLeftRight,
+  Globe,
+  Loader2,
+  MessagesSquare,
+  Search,
+  Zap,
+} from "lucide-react";
 import clsx from "clsx";
 import { api, extractErrorMessage } from "../lib/api";
 import { formatDateTime } from "../lib/format";
-import type { RequestSnapshot } from "../types";
+import type { RequestSnapshot, TraceQueryResult, TraceStep } from "../types";
 import CodeBlock from "./CodeBlock";
 import Modal from "./Modal";
 
@@ -12,6 +22,8 @@ interface RequestInspectorModalProps {
   onClose: () => void;
   chatId: string;
   requestKey: string | null | undefined;
+  /** Шаги live-трассировки текущего/последнего запроса (до появления снимка). */
+  liveSteps?: TraceStep[] | null;
 }
 
 const BLOCK_COLORS: Record<string, string> = {
@@ -30,8 +42,186 @@ const BLOCK_DOT: Record<string, string> = {
   history: "bg-accent-400",
 };
 
+const STEP_ACCENT: Record<string, string> = {
+  context_built: "border-violet-300/20 bg-violet-400/[0.05]",
+  search_round_start: "border-sky-300/20 bg-sky-400/[0.05]",
+  search_query_result: "border-sky-300/15 bg-sky-400/[0.03]",
+  search_result: "border-emerald-300/20 bg-emerald-400/[0.05]",
+  search_error: "border-rose-400/25 bg-rose-400/[0.07]",
+  prompt_ready: "border-accent-300/25 bg-accent-500/[0.07]",
+};
+
+const QUERY_STATUS_STYLE: Record<string, string> = {
+  ok: "text-emerald-300",
+  fallback: "text-amber-300",
+  error: "text-rose-300",
+};
+
 function formatTokens(value: number): string {
   return Math.max(0, Math.round(value)).toLocaleString("ru-RU");
+}
+
+function isDetailedQueries(queries: TraceStep["queries"]): queries is TraceQueryResult[] {
+  return !!queries && typeof queries[0] === "object";
+}
+
+function TraceStepBody({ step }: { step: TraceStep }) {
+  return (
+    <div className="space-y-2 px-3 pb-2.5">
+      {step.reason ? (
+        <div className="rounded-lg border border-sky-300/15 bg-sky-400/[0.05] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-sky-100">
+          <span className="text-[9px] uppercase tracking-wider text-sky-300/80">
+            Обоснование модели
+          </span>
+          <div className="mt-0.5">{step.reason}</div>
+        </div>
+      ) : null}
+      {step.error ? <div className="text-[10.5px] text-rose-200">{step.error}</div> : null}
+      {step.note ? <div className="text-[10px] text-ink-500">{step.note}</div> : null}
+
+      {step.blocks?.length ? (
+        <div className="grid gap-1 sm:grid-cols-2">
+          {step.blocks.map((block) => (
+            <details
+              key={`${step.name}-${block.key}`}
+              className="rounded-lg border border-white/[0.05] bg-white/[0.015]"
+            >
+              <summary className="flex cursor-pointer items-center gap-2 px-2 py-1 text-[10.5px] text-ink-200 hover:text-white">
+                <span
+                  className={clsx("h-2 w-2 flex-none rounded-full", BLOCK_DOT[block.key] || "bg-ink-400")}
+                />
+                <span className="min-w-0 flex-1 truncate">{block.label}</span>
+                <span className="font-mono text-[9.5px] text-ink-300">{formatTokens(block.tokens)} ток.</span>
+                <span className="w-[64px] text-right font-mono text-[9px] text-ink-600">
+                  {formatTokens(block.chars)} симв.
+                </span>
+              </summary>
+              {block.text ? (
+                <pre className="max-h-[280px] overflow-auto whitespace-pre-wrap break-words border-t border-white/[0.06] px-2.5 py-2 font-mono text-[10px] leading-relaxed text-ink-300">
+                  {block.text}
+                  {block.truncated ? "\n\n[…обрезано для live-трассировки…]" : ""}
+                </pre>
+              ) : (
+                <div className="border-t border-white/[0.06] px-2.5 py-1.5 text-[10px] text-ink-500">
+                  блок пустой
+                </div>
+              )}
+            </details>
+          ))}
+        </div>
+      ) : null}
+
+      {step.queries?.length ? (
+        isDetailedQueries(step.queries) ? (
+          <div className="space-y-1">
+            {step.queries.map((item) => (
+              <div
+                key={`${step.name}-${item.query}`}
+                className="flex items-start gap-2 rounded-lg border border-white/[0.05] bg-white/[0.015] px-2.5 py-1.5"
+              >
+                <span className={clsx("mt-0.5 font-semibold", QUERY_STATUS_STYLE[item.status] || "text-ink-400")}>
+                  {item.status === "ok" ? "●" : item.status === "fallback" ? "◆" : "✕"}
+                </span>
+                <span className="min-w-0 flex-1 text-[10.5px] text-ink-200">{item.query}</span>
+                {item.provider ? <span className="badge normal-case py-0 text-[8.5px]">{item.provider}</span> : null}
+                {item.status === "fallback" ? (
+                  <span className="text-[9px] text-amber-300">резервный провайдер</span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-1">
+            {(step.queries as string[]).map((query, index) => (
+              <span key={`${query}-${index}`} className="chip py-0.5 text-[9.5px]">
+                {query}
+              </span>
+            ))}
+          </div>
+        )
+      ) : null}
+
+      {step.sources?.length ? (
+        <div className="space-y-1">
+          {step.sources.map((source, index) => (
+            <a
+              key={`${source.url}-${index}`}
+              href={source.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="flex items-start gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 transition-colors hover:border-sky-300/30 hover:bg-sky-400/[0.06]"
+            >
+              <span className="mt-0.5 flex h-4 w-4 flex-none items-center justify-center rounded border border-white/10 bg-white/[0.04] font-mono text-[8.5px] text-ink-400">
+                {index + 1}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[10.5px] text-ink-200">
+                  {source.title || source.domain || source.url}
+                </span>
+                <span className="block truncate text-[9.5px] text-ink-500">{source.domain || source.url}</span>
+              </span>
+              <span className="flex-none font-mono text-[9px] text-ink-500">
+                {formatTokens(source.tokens || 0)} ток.
+                {source.chars ? ` · ${formatTokens(source.chars)} симв.` : ""}
+              </span>
+            </a>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function TraceSection({ steps, live }: { steps: TraceStep[]; live: boolean }) {
+  return (
+    <section className="rounded-xl border border-white/[0.08] bg-white/[0.015] p-3.5">
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-[10.5px] uppercase tracking-wider text-ink-400">
+        <Zap size={12} className="text-amber-300" />
+        Ход выполнения (Live Trace)
+        {live ? (
+          <span className="badge normal-case border-accent-400/25 bg-accent-500/[0.08] text-accent-200">
+            <Loader2 size={9} className="spin" />
+            выполняется
+          </span>
+        ) : null}
+        <span className="ml-auto font-mono text-[9px] normal-case text-ink-600">
+          {steps.length} шаг{steps.length === 1 ? "" : steps.length >= 5 ? "ов" : "а"}
+        </span>
+      </div>
+      <div className="space-y-1.5">
+        {steps.map((step, index) => (
+          <details
+            key={`${step.name}-${step.round ?? ""}-${index}`}
+            className={clsx("rounded-lg border", STEP_ACCENT[step.name] || "border-white/[0.07]")}
+            open={step.name === "search_error" || (live && index === steps.length - 1)}
+          >
+            <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[10.5px] text-ink-200 hover:text-white">
+              {step.name === "search_error" ? (
+                <AlertTriangle size={12} className="flex-none text-rose-300" />
+              ) : step.name === "prompt_ready" ? (
+                <Check size={12} className="flex-none text-accent-300" />
+              ) : (
+                <ChevronsLeftRight size={12} className="flex-none rotate-90 text-ink-400" />
+              )}
+              <span className="min-w-0 flex-1 truncate">{step.title}</span>
+              {step.found !== undefined ? (
+                <span className="font-mono text-[9px] text-ink-500">найдено: {step.found}</span>
+              ) : null}
+              {step.tokens !== undefined && step.name !== "context_built" ? (
+                <span className="font-mono text-[9.5px] text-ink-300">{formatTokens(step.tokens)} ток.</span>
+              ) : null}
+              {step.at ? (
+                <span className="hidden font-mono text-[8.5px] text-ink-600 sm:inline">
+                  {new Date(step.at).toLocaleTimeString("ru-RU")}
+                </span>
+              ) : null}
+            </summary>
+            <TraceStepBody step={step} />
+          </details>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 export default function RequestInspectorModal({
@@ -39,17 +229,21 @@ export default function RequestInspectorModal({
   onClose,
   chatId,
   requestKey,
+  liveSteps,
 }: RequestInspectorModalProps) {
   const [snapshot, setSnapshot] = useState<RequestSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const hasLive = !!liveSteps?.length;
+  const live = hasLive && !snapshot?.traceSteps?.length;
 
   useEffect(() => {
     if (!open) return;
     setSnapshot(null);
     setError(null);
     if (!requestKey) {
-      setError("У этого ответа нет ключа снимка запроса.");
+      if (!hasLive) setError("У этого ответа нет ключа снимка запроса.");
       return;
     }
     let cancelled = false;
@@ -68,7 +262,7 @@ export default function RequestInspectorModal({
     return () => {
       cancelled = true;
     };
-  }, [open, chatId, requestKey]);
+  }, [open, chatId, requestKey, hasLive]);
 
   const total = snapshot
     ? snapshot.totalTokens ||
@@ -80,6 +274,8 @@ export default function RequestInspectorModal({
     [snapshot],
   );
 
+  const traceSteps = snapshot?.traceSteps?.length ? snapshot.traceSteps : liveSteps ?? [];
+
   return (
     <Modal
       open={open}
@@ -90,6 +286,8 @@ export default function RequestInspectorModal({
       size="xl"
       bodyClassName="space-y-4"
     >
+      {traceSteps.length ? <TraceSection steps={traceSteps} live={live} /> : null}
+
       {loading ? (
         <div className="flex items-center justify-center gap-2 py-16 text-[12px] text-ink-300">
           <Loader2 size={16} className="spin" />
