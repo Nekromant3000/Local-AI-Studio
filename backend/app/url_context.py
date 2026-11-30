@@ -96,6 +96,40 @@ def save_chat_meta(chat_name: str, meta: dict[str, Any]) -> None:
     atomic_write_json(CHAT_META_DIR / _chat_urls_filename(chat_name), meta)
 
 
+def get_chat_meta_value(chat_name: str, key: str, default: Any = None) -> Any:
+    return load_chat_meta(chat_name).get(key, default)
+
+
+def set_chat_meta_value(chat_name: str, key: str, value: Any) -> None:
+    """Небольшие per-chat флаги (например, «ждёт авто-название») в chat_meta."""
+    meta = load_chat_meta(chat_name)
+    meta[key] = value
+    save_chat_meta(chat_name, meta)
+
+
+def move_chat_meta(old_name: str, new_name: str) -> None:
+    """Переносит meta-файл чата (исключения ссылок, флаги) при переименовании JSON-файла."""
+    if not old_name or not new_name or old_name == new_name:
+        return
+    old_path = CHAT_META_DIR / _chat_urls_filename(old_name)
+    if not old_path.is_file():
+        return
+    old_meta = load_chat_meta(old_name)
+    new_path = CHAT_META_DIR / _chat_urls_filename(new_name)
+    if new_path.is_file():
+        merged = {**old_meta, **load_chat_meta(new_name)}
+        excluded = {str(item) for item in old_meta.get("excludedUrlIds") or []}
+        excluded |= {str(item) for item in merged.get("excludedUrlIds") or []}
+        merged["excludedUrlIds"] = sorted(excluded)
+        save_chat_meta(new_name, merged)
+    else:
+        save_chat_meta(new_name, old_meta)
+    try:
+        old_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def set_url_excluded(chat_name: str, target_id: str, excluded: bool) -> list[str]:
     meta = load_chat_meta(chat_name)
     excluded_ids = [str(x) for x in meta.get("excludedUrlIds") or []]

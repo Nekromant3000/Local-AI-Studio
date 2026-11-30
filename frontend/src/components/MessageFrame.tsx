@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Bot,
+  Braces,
   Check,
   Globe,
   Link2,
@@ -23,6 +24,7 @@ import CodeBlock from "./CodeBlock";
 import ConfirmDialog from "./ConfirmDialog";
 import CopyButton from "./CopyButton";
 import MarkdownView, { type CitationSource } from "./MarkdownView";
+import RequestInspectorModal from "./RequestInspectorModal";
 import ThinkingBlock from "./ThinkingBlock";
 import UrlContextChips from "./UrlContextChips";
 import YouTubeCards, { collectVideoIds, isHiddenYoutubeAttachment } from "./YouTubeCards";
@@ -65,6 +67,7 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmRun, setConfirmRun] = useState(false);
+  const [requestOpen, setRequestOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const isUser = turn.kind === "user";
@@ -91,6 +94,10 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
     [isUser, mainChunk],
   );
   const citePrefix = `cite-${turn.mainIndex}`;
+  // Ключ снимка запроса — createTime ответного чанка: именно его бэкенд
+  // использует как answerKey в data/chat_meta/*.requests.json.
+  const requestKey =
+    isUser || !mainChunk ? null : String(mainChunk.createTime || turn.timestamp || "") || null;
   const serviceData: Array<{ label: string; value: unknown }> = [];
   if (mainChunk?.grounding) serviceData.push({ label: "Grounding", value: mainChunk.grounding });
   if (mainChunk?.citations?.length)
@@ -396,6 +403,17 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
         <Pencil size={13} />
         Изменить
       </button>
+      {!isUser ? (
+        <button
+          type="button"
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 font-mono text-[10.5px] text-ink-400 transition-colors hover:bg-accent-500/10 hover:text-accent-200 disabled:opacity-40"
+          onClick={() => setRequestOpen(true)}
+          title="Точный снимок запроса: токены по блокам, поиск и итоговые сообщения"
+        >
+          <Braces size={13} />
+          Запрос
+        </button>
+      ) : null}
       <button
         type="button"
         className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] text-accent-300 transition-colors hover:bg-accent-500/10 hover:text-accent-200 disabled:opacity-40"
@@ -425,6 +443,12 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
 
   const confirmDialogs = (
     <>
+      <RequestInspectorModal
+        open={requestOpen}
+        onClose={() => setRequestOpen(false)}
+        chatId={chatId}
+        requestKey={requestKey}
+      />
       <ConfirmDialog
         open={confirmDelete}
         title={isUser ? "Удалить сообщение?" : "Удалить ответ модели?"}

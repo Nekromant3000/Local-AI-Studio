@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 from urllib.parse import urlsplit
 
-from .. import gas_store
+from .. import gas_store, request_snapshot
 from ..attachments import ATTACHMENT_SLOTS, get_attachment_bytes
 from ..config import (
     DEFAULT_SEARCH_MODE,
@@ -30,6 +30,8 @@ from ..llm import (
     append_to_last_user,
     build_grounding_metadata,
     build_messages,
+    fallback_title,
+    generate_chat_title,
     iter_search_events,
     make_generated_chunks,
     prepare_truncation,
@@ -41,6 +43,7 @@ from ..url_context import (
     MAX_URLS_PER_CHAT,
     load_cached_url,
     load_chat_meta,
+    set_chat_meta_value,
     set_url_excluded,
     urls_in_chat,
 )
@@ -52,6 +55,7 @@ router = APIRouter(prefix="/api/chats", tags=["chats"])
 class ChatCreateBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     title: str | None = None
+    autoTitle: bool = False
 
 
 class ChatSaveBody(BaseModel):
@@ -155,7 +159,9 @@ def list_chats(
 
 @router.post("", status_code=201)
 def create_chat(payload: ChatCreateBody) -> dict[str, Any]:
-    return gas_store.create_chat(payload.title, load_settings())
+    return gas_store.create_chat(
+        payload.title, load_settings(), auto_title=bool(payload.autoTitle)
+    )
 
 
 @router.get("/{chat_id}")
@@ -262,6 +268,22 @@ def put_url_context(chat_id: str, payload: UrlContextBody) -> dict[str, Any]:
     return {"ok": True, "excludedUrlIds": sorted(excluded_ids)}
 
 
+@router.get("/{chat_id}/request-snapshot")
+def get_request_snapshot(chat_id: str, key: str = Query(..., min_length=1)) -> dict[str, Any]:
+    """Снимок реально отправленного запроса, привязанный к ответу модели."""
+    chat_name = _chat_name_or_none(chat_id)
+    if not chat_name:
+        raise HTTPException(400, "Некорректный id чата")
+    snapshot = request_snapshot.load_snapshot(chat_name, key)
+    if snapshot is None:
+        raise HTTPException(
+            404,
+            "Снимок запроса не найден: ответ создан до появления инспектора "
+            "или метаданные были очищены.",
+        )
+    return snapshot
+
+
 def _last_user_text(chunks: list[dict[str, Any]]) -> str:
     """Текст последнего пользовательского сообщения (без мыслей модели) — вопрос для поиска."""
     for chunk in reversed(chunks):
@@ -289,9 +311,16 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
     except LLMError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
 
+    chat_name = _chat_name_or_none(chat_id)
+    auto_title_pending = bool(
+        load_chat_meta(chat_name).get("autoTitlePending") if chat_name else False
+    )
+    last_question = _last_user_text(kept)
+
     context_raw = copy.copy(raw)
     chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
     context_raw["chunkedPrompt"] = {**chunked, "chunks": kept}
+    context_debug: dict[str, Any] = {}
     try:
         messages = await run_in_threadpool(
             lambda: build_messages(
@@ -299,7 +328,8 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 send_attachments=settings.sendAttachments,
                 thinking_level=settings.thinkingLevel,
                 url_context=settings.urlContext,
-                chat_name=_chat_name_or_none(chat_id),
+                chat_name=chat_name,
+                debug=context_debug,
             )
         )
     except LLMError as exc:
@@ -327,8 +357,10 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
 
         # --- Веб-поиск перед генерацией (5.1) / Deep Research 2–3 раунда (5.2) ---
         search_info: dict[str, Any] | None = None
+        search_rounds: list[dict[str, Any]] = []
+        search_error = ""
         if settings.searchEnabled:
-            question = _last_user_text(kept)
+            question = last_question
             if question:
                 yield _sse(
                     {
@@ -351,6 +383,16 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                     ):
                         if search_event["type"] == "round":
                             last_round = int(search_event["round"])
+                            search_rounds.append(
+                                {
+                                    "round": last_round,
+                                    "queries": list(search_event.get("queries") or []),
+                                    "found": int(search_event.get("found") or 0),
+                                    "totalSources": int(
+                                        search_event.get("totalSources") or 0
+                                    ),
+                                }
+                            )
                             yield _sse(
                                 {
                                     "type": "search_round",
@@ -366,13 +408,21 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                                 "sources": search_event["sources"],
                             }
                 except SearchError as exc:
+                    search_error = exc.message
                     yield _sse({"type": "search_error", "message": exc.message})
                 except Exception as exc:
+                    search_error = f"Ошибка веб-поиска: {exc}"
                     yield _sse(
-                        {"type": "search_error", "message": f"Ошибка веб-поиска: {exc}"}
+                        {"type": "search_error", "message": search_error}
                     )
                 if search_info and search_info["sources"]:
-                    append_to_last_user(messages, build_search_block(search_info["sources"]))
+                    search_block = build_search_block(search_info["sources"])
+                    append_to_last_user(messages, search_block)
+                    context_debug["search"] = {
+                        "tokens": count_tokens(search_block),
+                        "chars": len(search_block),
+                        "text": search_block,
+                    }
                     yield _sse(
                         {
                             "type": "search_done",
@@ -435,6 +485,8 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             return
         if not content.strip() and reasoning.strip():
             warning = "Модель вернула только reasoning, без финального текста."
+        finished_at = str(final.get("finishedAt") or utc_now_iso())
+        started_at_final = str(final.get("startedAt") or started_at)
         try:
             grounding_metadata = None
             if search_info:
@@ -444,8 +496,8 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             new_chunks = make_generated_chunks(
                 reasoning,
                 content,
-                started_at=final.get("startedAt") or started_at,
-                finished_at=final.get("finishedAt") or utc_now_iso(),
+                started_at=started_at_final,
+                finished_at=finished_at,
                 finish_reason=str(final.get("finishReason") or "STOP"),
                 grounding_metadata=grounding_metadata,
             )
@@ -468,13 +520,77 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             yield _sse({"type": "error", "message": f"Не удалось сохранить ответ: {exc}"})
             return
 
+        # --- Инспектор запроса: компактный снимок в data/chat_meta/ ---
+        if chat_name:
+            try:
+                search_sources = [
+                    {
+                        "title": source.get("title"),
+                        "url": source.get("url"),
+                        "domain": source.get("domain"),
+                        "tokens": int(source.get("tokens") or 0),
+                    }
+                    for source in (search_info or {}).get("sources") or []
+                ]
+                snapshot = request_snapshot.build_snapshot(
+                    answer_key=finished_at,
+                    chat_id=chat_id,
+                    chat_title=chat_name,
+                    model=settings.model,
+                    started_at=started_at_final,
+                    finished_at=finished_at,
+                    usage=final.get("usage") if isinstance(final.get("usage"), dict) else None,
+                    search={
+                        "mode": settings.searchMode if settings.searchEnabled else "off",
+                        "queries": list((search_info or {}).get("queries") or []),
+                        "sources": search_sources,
+                        "rounds": search_rounds,
+                        "error": search_error,
+                    },
+                    debug=context_debug,
+                    messages=messages,
+                )
+                await run_in_threadpool(request_snapshot.save_snapshot, chat_name, snapshot)
+            except Exception:
+                # Инспектор не должен ломать сохранение ответа.
+                pass
+
+        # --- Авто-название черновика после первого сообщения ---
+        final_doc = doc
+        final_chat_id = chat_id
+        final_chat_name = chat_name or doc["title"]
+        if auto_title_pending and chat_name and last_question:
+            try:
+                generated_title = await generate_chat_title(
+                    base_url=settings.baseUrl,
+                    api_key=api_key,
+                    model=settings.model,
+                    user_text=last_question,
+                )
+            except Exception:
+                generated_title = ""
+            title_value = generated_title or fallback_title(last_question)
+            if title_value:
+                try:
+                    renamed = await run_in_threadpool(
+                        gas_store.rename_chat, chat_id, title_value
+                    )
+                    final_doc = renamed
+                    final_chat_id = renamed["id"]
+                    final_chat_name = renamed["title"]
+                    set_chat_meta_value(final_chat_name, "autoTitlePending", False)
+                except Exception:
+                    pass
+
         yield _sse(
             {
                 "type": "done",
-                "chat": doc["chat"],
-                "summary": doc["summary"],
-                "revision": doc["revision"],
-                "title": doc["title"],
+                "id": final_chat_id,
+                "chat": final_doc["chat"],
+                "summary": final_doc["summary"],
+                "revision": final_doc["revision"],
+                "title": final_doc["title"],
+                "requestKeys": request_snapshot.list_keys(final_chat_name),
                 "removedCount": removed_count,
                 "finishReason": final.get("finishReason") or "STOP",
                 "usage": final.get("usage"),

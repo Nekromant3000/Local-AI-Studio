@@ -149,6 +149,55 @@ export interface ChatDocument {
   revision: string;
   summary: ChatSummary;
   chat: GasChat;
+  /** Ключи (createTime ответа) снимков запроса в data/chat_meta/. */
+  requestKeys?: string[];
+}
+
+export interface RequestBlock {
+  key: string;
+  label: string;
+  tokens: number;
+  chars: number;
+  text: string;
+}
+
+export interface RequestSource {
+  title?: string;
+  url?: string;
+  domain?: string;
+  tokens?: number;
+}
+
+export interface RequestSearchRound {
+  round: number;
+  queries: string[];
+  found: number;
+  totalSources: number;
+}
+
+export interface RequestSnapshot {
+  answerKey: string;
+  chatId: string;
+  chatTitle: string;
+  model: string;
+  startedAt?: string;
+  finishedAt?: string;
+  createdAt?: string;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+  } | null;
+  search: {
+    mode: string;
+    queries: string[];
+    sources: RequestSource[];
+    rounds?: RequestSearchRound[];
+    error?: string;
+  };
+  blocks: RequestBlock[];
+  totalTokens: number;
+  messages: Array<{ role: string; content: unknown }>;
 }
 
 export type ThinkingLevel = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "EXTRA_HIGH";
@@ -366,10 +415,13 @@ export interface GenerateDeltaEvent {
 
 export interface GenerateDoneEvent {
   type: "done";
+  /** Новый id, если бэкенд авто-переименовал черновик после первого сообщения. */
+  id?: string;
   chat: GasChat;
   summary: ChatSummary;
   revision: string;
   title: string;
+  requestKeys?: string[];
   removedCount: number;
   finishReason: string;
   usage?: {

@@ -27,7 +27,7 @@ from .config import (
 )
 from . import search_service
 from .docx import docx_bytes_to_markdown
-from .tokens import count_tokens
+from .tokens import FRAME_TOKEN_ESTIMATE, IMAGE_TOKEN_ESTIMATE, count_tokens
 from .url_context import build_context_blocks, gather_url_context
 from .youtube_service import (
     build_youtube_context_blocks,
@@ -330,12 +330,12 @@ def build_depth_reminder(system_text: str, thinking_level: str) -> str:
 
 def inject_depth_reminder(
     messages: list[dict[str, Any]], system_text: str, thinking_level: str
-) -> None:
+) -> str:
     """Вставляет <system_reminder> перед последним сообщением пользователя (в памяти,
-    исходный JSON чата на диске не изменяется)."""
+    исходный JSON чата на диске не изменяется). Возвращает вставленный текст."""
     reminder = build_depth_reminder(system_text, thinking_level)
     if not reminder:
-        return
+        return ""
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         if message.get("role") != "user":
@@ -345,8 +345,48 @@ def inject_depth_reminder(
             content.insert(0, {"type": "text", "text": reminder})
         else:
             message["content"] = f"{reminder}\n\n{content or ''}".strip()
-        return
+        return reminder
     messages.append({"role": "user", "content": reminder})
+    return reminder
+
+
+def _content_stats(content: Any) -> tuple[int, int, int]:
+    """(текстовые токены, символы, число изображений) для content сообщения."""
+    if isinstance(content, str):
+        return count_tokens(content), len(content), 0
+    tokens = 0
+    chars = 0
+    images = 0
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                text = str(part.get("text") or "")
+                tokens += count_tokens(text)
+                chars += len(text)
+            elif part.get("type") == "image_url":
+                images += 1
+    return tokens, chars, images
+
+
+def _content_to_text(content: Any) -> str:
+    """Текстовое представление content для инспектора: изображения — компактные метки."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return "" if content is None else str(content)
+    lines: list[str] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text":
+            lines.append(str(part.get("text") or ""))
+        elif part.get("type") == "image_url":
+            url = str((part.get("image_url") or {}).get("url") or "")
+            label = f"[изображение: base64, ~{max(1, len(url) // 1024)} КБ]" if url.startswith("data:") else "[изображение]"
+            lines.append(label)
+    return "\n".join(lines)
 
 
 def append_to_last_user(messages: list[dict[str, Any]], text: str) -> None:
@@ -387,6 +427,7 @@ def build_messages(
     thinking_level: str = "NONE",
     url_context: bool = False,
     chat_name: str | None = None,
+    debug: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     chunks = raw.get("chunkedPrompt", {}).get("chunks", [])
     system = raw.get("systemInstruction", {})
@@ -540,6 +581,28 @@ def build_messages(
     if not messages:
         raise LLMError("В контексте нет сообщений для генерации", 400)
 
+    if debug is not None:
+        history_tokens = 0
+        history_chars = 0
+        history_images = 0
+        history_lines: list[str] = []
+        for message in messages:
+            tokens, chars, images = _content_stats(message.get("content"))
+            history_tokens += tokens
+            history_chars += chars
+            history_images += images
+            history_lines.append(
+                f"[{message.get('role')}] {_content_to_text(message.get('content'))}"
+            )
+        debug["history"] = {
+            "tokens": history_tokens + history_images * IMAGE_TOKEN_ESTIMATE,
+            "chars": history_chars,
+            "text": "\n\n".join(history_lines),
+        }
+
+    url_block_texts: list[str] = []
+    url_block_tokens = 0
+
     if url_context:
         records = gather_url_context(raw, chat_name, fetch_missing=True)
         blocks = build_context_blocks(records)
@@ -549,6 +612,8 @@ def build_messages(
                 + "\n\n".join(blocks)
             )
             append_to_last_user(messages, url_block)
+            url_block_texts.append(url_block)
+            url_block_tokens += count_tokens(url_block)
 
     # Транскрипты и кадры YouTube-видео подставляются ТОЛЬКО если они уже есть в
     # локальном кэше (загружены явным POST /api/youtube/parse и /extract-frames) —
@@ -561,6 +626,8 @@ def build_messages(
             + "\n\n".join(youtube_blocks)
         )
         append_to_last_user(messages, youtube_block)
+        url_block_texts.append(youtube_block)
+        url_block_tokens += count_tokens(youtube_block)
 
     # Кадры из кэша (умная нарезка auto / capture-frame manual) — мультимодальное
     # дополнение к транскриптам: каждый кадр подписан таймкодом [MM:SS].
@@ -598,6 +665,18 @@ def build_messages(
             images_used += 1
     if len(frame_parts) > 1:
         append_parts_to_last_user(messages, frame_parts)
+        frame_text = "\n".join(
+            str(part.get("text") or "")
+            for part in frame_parts
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+        frame_images = sum(
+            1
+            for part in frame_parts
+            if isinstance(part, dict) and part.get("type") == "image_url"
+        )
+        url_block_texts.append(frame_text)
+        url_block_tokens += count_tokens(frame_text) + frame_images * FRAME_TOKEN_ESTIMATE
     if frame_notes:
         append_to_last_user(
             messages,
@@ -606,7 +685,26 @@ def build_messages(
 
     if system_text.strip():
         messages.insert(0, {"role": "system", "content": system_text.strip()})
-    inject_depth_reminder(messages, system_text, thinking_level)
+    reminder = inject_depth_reminder(messages, system_text, thinking_level)
+
+    if debug is not None:
+        url_text = "\n\n".join(text for text in url_block_texts if text)
+        debug["url"] = {
+            "tokens": url_block_tokens,
+            "chars": len(url_text),
+            "text": url_text,
+        }
+        system_value = system_text.strip()
+        debug["system"] = {
+            "tokens": count_tokens(system_value),
+            "chars": len(system_value),
+            "text": system_value,
+        }
+        debug["depth"] = {
+            "tokens": count_tokens(reminder),
+            "chars": len(reminder),
+            "text": reminder,
+        }
     return messages
 
 
@@ -967,3 +1065,83 @@ def get_attachment_context_summary(raw: dict[str, Any]) -> dict[str, int]:
             if isinstance(chunk.get(slot), dict):
                 documents += 1
     return {"images": images, "documents": documents}
+
+
+TITLE_SYSTEM_PROMPT = (
+    "Ты придумываешь короткие названия чатов. Ответь только названием: 3–5 слов, "
+    "на языке пользователя, без кавычек, без точки в конце, без пояснений и markdown."
+)
+_TITLE_FENCE_RE = re.compile(r"^\s*```[a-zA-Z]*\s*|\s*```\s*$")
+_TITLE_PREFIX_RE = re.compile(r"^\s*(?:название|title|заголовок)\s*[:\-—]\s*", re.IGNORECASE)
+_TITLE_WRAP_CHARS = " \t\r\n\"'«»“”„`.,:;!?—–-"
+
+
+def clean_generated_title(value: str) -> str:
+    """Нормализует название: без кавычек/точки/markdown, одна строка, ≤64 символов."""
+    text = _TITLE_FENCE_RE.sub("", (value or "").strip())
+    text = _TITLE_PREFIX_RE.sub("", text)
+    text = re.sub(r"\s+", " ", text.replace("\n", " ")).strip()
+    text = text.strip(_TITLE_WRAP_CHARS)
+    if len(text) > 64:
+        text = text[:64].rsplit(" ", 1)[0].rstrip(_TITLE_WRAP_CHARS)
+    return text
+
+
+def fallback_title(user_text: str) -> str:
+    """Запасное название из первых слов сообщения, если LLM-вызов не удался."""
+    text = re.sub(r"```.*?```", " ", user_text or "", flags=re.DOTALL)
+    text = re.sub(r"[#*_>`~\[\]()!|]+", " ", text)
+    text = re.sub(r"https?://\S+", " ", text)
+    words = re.findall(r"\S+", text)
+    title = clean_generated_title(" ".join(words[:5]))
+    return title or "Новый чат"
+
+
+async def generate_chat_title(
+    *,
+    base_url: str,
+    api_key: str | None,
+    model: str,
+    user_text: str,
+) -> str:
+    """Быстрый фоновый вызов модели (``reasoning_effort: none``) для названия чата."""
+    base = normalize_base_url(base_url)
+    question = (user_text or "").strip()
+    if not question:
+        return ""
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": TITLE_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    "Придумай название для чата по первому сообщению пользователя.\n\n"
+                    + question[:1500]
+                ),
+            },
+        ],
+        "stream": False,
+        "max_tokens": 64,
+        "temperature": 0.2,
+        "reasoning_effort": "none",
+    }
+    timeout = httpx.Timeout(20.0, connect=8.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                f"{base}/chat/completions", headers=_headers(api_key), json=payload
+            )
+    except httpx.HTTPError as exc:
+        raise LLMError(f"Не удалось сгенерировать название чата: {exc}", 502) from exc
+    if response.status_code >= 400:
+        raise LLMError(_http_error_message(response), response.status_code)
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise LLMError("Сервер вернул не JSON при генерации названия", 502) from exc
+    choices = data.get("choices") if isinstance(data, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices else {}
+    message = choice.get("message") if isinstance(choice, dict) else {}
+    content = message.get("content") if isinstance(message, dict) else ""
+    return clean_generated_title(_extract_delta_text(content))

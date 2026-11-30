@@ -5,6 +5,7 @@ import type {
   GenerateEvent,
   LocalApiSettings,
   ModelInfo,
+  RequestSnapshot,
   SettingsResponse,
   SystemPreset,
   TokenStats,
@@ -152,10 +153,10 @@ export const api = {
     return request<ChatDocument>(`/chats/${encodeURIComponent(id)}`);
   },
 
-  createChat(title: string): Promise<ChatDocument> {
+  createChat(title: string, autoTitle = false): Promise<ChatDocument> {
     return request<ChatDocument>(`/chats`, {
       method: "POST",
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, autoTitle }),
     });
   },
 
@@ -264,6 +265,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ urlId, excluded }),
     });
+  },
+
+  getRequestSnapshot(chatId: string, key: string): Promise<RequestSnapshot> {
+    const params = new URLSearchParams({ key });
+    return request<RequestSnapshot>(
+      `/chats/${encodeURIComponent(chatId)}/request-snapshot?${params.toString()}`,
+    );
   },
 
   extractUrl(

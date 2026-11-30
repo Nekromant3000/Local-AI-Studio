@@ -24,6 +24,7 @@ from .config import (
     chat_local_defaults,
     ensure_dirs,
 )
+from . import request_snapshot
 from .tokens import count_tokens
 from .utils import (
     InvalidNameError,
@@ -270,6 +271,7 @@ def get_document(chat_id: str) -> dict[str, Any]:
         "revision": revision_for(chat_id),
         "summary": meta,
         "chat": sanitize_chat(raw, chat_id),
+        "requestKeys": request_snapshot.list_keys(path.name),
     }
 
 
@@ -287,7 +289,9 @@ def default_chat(settings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def create_chat(title: str | None, settings: dict[str, Any]) -> dict[str, Any]:
+def create_chat(
+    title: str | None, settings: dict[str, Any], *, auto_title: bool = False
+) -> dict[str, Any]:
     ensure_dirs()
     CHAT_DIR.mkdir(parents=True, exist_ok=True)
     base = safe_title(title)
@@ -299,6 +303,11 @@ def create_chat(title: str | None, settings: dict[str, Any]) -> dict[str, Any]:
     path = CHAT_DIR / candidate
     atomic_write_json(path, default_chat(settings))
     invalidate_cache()
+    if auto_title:
+        # Черновик «Оно само»: название сгенерирует первый запрос к модели.
+        from .url_context import set_chat_meta_value
+
+        set_chat_meta_value(candidate, "autoTitlePending", True)
     chat_id = chat_id_encode(candidate)
     return get_document(chat_id)
 
@@ -366,6 +375,16 @@ def rename_chat(chat_id: str, title: str) -> dict[str, Any]:
         path.rename(target)
     except OSError as exc:
         raise ChatValidationError(f"Не удалось переименовать чат: {exc}") from exc
+    try:
+        request_snapshot.move_snapshots(old_name, candidate)
+    except OSError:
+        pass
+    try:
+        from .url_context import move_chat_meta
+
+        move_chat_meta(old_name, candidate)
+    except OSError:
+        pass
     with _cache_lock:
         _meta_cache.pop(old_name, None)
     invalidate_cache()

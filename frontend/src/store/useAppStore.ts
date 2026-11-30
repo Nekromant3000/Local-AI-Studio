@@ -75,7 +75,7 @@ interface AppState {
   queueFiles: (files: FileList | File[]) => void;
   clearUploadQueue: () => void;
   openChat: (id: string) => Promise<void>;
-  createChat: (title: string) => Promise<void>;
+  createChat: (title: string, autoTitle?: boolean) => Promise<void>;
   renameActive: (title: string) => Promise<void>;
   deleteChat: (id: string) => Promise<void>;
   setError: (message: string | null) => void;
@@ -453,9 +453,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
   },
 
-  createChat: async (title) => {
+  createChat: async (title, autoTitle = false) => {
     try {
-      const doc = await api.createChat(title);
+      const doc = await api.createChat(title, autoTitle);
       set((state) => ({
         doc,
         activeId: doc.id,
@@ -1205,21 +1205,28 @@ type StoreSetter = (
 ) => void;
 
 function applyDone(event: GenerateDoneEvent, chatId: string, set: StoreSetter) {
+  // Авто-название может безопасно переименовать файл на диске: бэкенд
+  // возвращает новый id, и активная сессия переезжает на него без перезагрузки.
+  const nextId = event.id || chatId;
   const doc: ChatDocument = {
-    id: chatId,
+    id: nextId,
     title: event.title,
     revision: event.revision,
     summary: event.summary,
     chat: event.chat,
+    requestKeys: event.requestKeys ?? [],
   };
   set((state) => ({
     doc,
-    activeId: chatId,
-    chats: upsertSummary(state.chats, event.summary),
+    activeId: nextId,
+    chats: upsertSummary(
+      nextId === chatId ? state.chats : state.chats.filter((chat) => chat.id !== chatId),
+      event.summary,
+    ),
     dirty: false,
     saveState: "saved",
   }));
-  localStorage.setItem(LAST_CHAT_KEY, chatId);
+  localStorage.setItem(LAST_CHAT_KEY, nextId);
 }
 
 export function useLocalSettings(): LocalApiSettings {

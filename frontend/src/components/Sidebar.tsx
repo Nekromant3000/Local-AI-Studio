@@ -7,6 +7,7 @@ import {
   MessageSquare,
   PanelLeftClose,
   Paperclip,
+  PenLine,
   Plus,
   RefreshCw,
   Search,
@@ -127,6 +128,7 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
   const [newOpen, setNewOpen] = useState(false);
   const [newTitle, setNewTitle] = useState("Новый чат");
   const [creating, setCreating] = useState(false);
+  const [creatingDraft, setCreatingDraft] = useState(false);
   const [deleting, setDeleting] = useState<ChatSummary | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -146,6 +148,18 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
     }, 30);
     return () => clearTimeout(timer);
   }, [newOpen]);
+
+  const handleCreateDraft = async () => {
+    if (creatingDraft) return;
+    setCreatingDraft(true);
+    try {
+      // Мгновенный пустой черновик: имя сгенерирует модель после первого сообщения.
+      await createChat("Новый чат", true);
+      if (overlay) onClose?.();
+    } finally {
+      setCreatingDraft(false);
+    }
+  };
 
   const handleCreate = async () => {
     if (creating) return;
@@ -212,14 +226,27 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
       </div>
 
       <div className="space-y-2 px-3 pb-3">
-        <button
-          type="button"
-          className="btn btn-primary h-9 w-full"
-          onClick={() => setNewOpen(true)}
-        >
-          <Plus size={15} />
-          Новый чат
-        </button>
+        <div className="flex items-stretch gap-1.5">
+          <button
+            type="button"
+            className="btn btn-primary h-9 min-w-0 flex-1"
+            onClick={() => void handleCreateDraft()}
+            disabled={creatingDraft}
+            title="Создать пустой черновик — название появится само после первого сообщения"
+          >
+            {creatingDraft ? <Loader2 size={15} className="spin" /> : <Plus size={15} />}
+            Новый чат
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary h-9 w-9 flex-none !px-0"
+            onClick={() => setNewOpen(true)}
+            title="Создать с именем…"
+            aria-label="Создать с именем"
+          >
+            <PenLine size={14} />
+          </button>
+        </div>
         <div className="relative">
           <Search
             size={13}
@@ -351,8 +378,8 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
       <Modal
         open={newOpen}
         onClose={() => setNewOpen(false)}
-        title="Новый чат"
-        subtitle="Будет создан файл в формате Google AI Studio в папке чатов."
+        title="Создать с именем"
+        subtitle="Ручное имя файла в формате Google AI Studio (без авто-названия)."
         icon={<Plus size={17} />}
         size="sm"
         footer={
