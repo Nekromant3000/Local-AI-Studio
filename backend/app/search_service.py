@@ -620,6 +620,22 @@ def _query_terms(text: str) -> set[str]:
     return {m.group(0).lower() for m in _TOKEN_RE.finditer(text or "")}
 
 
+GROUNDING_TITLE_MAX = 120
+
+
+def _clean_title(value: str, max_len: int = GROUNDING_TITLE_MAX) -> str:
+    """Заголовок источника в одну строку.
+
+    Схлопывает переносы строк и повторные пробелы (чтобы заголовок одной страницы
+    не растягивался на несколько строк и не склеивался с соседними источниками) и
+    обрезает до ``max_len`` символов с многоточием.
+    """
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if len(text) <= max_len:
+        return text
+    return text[:max_len].rstrip() + "…"
+
+
 def _trim_to_tokens(text: str, max_tokens: int) -> str:
     if count_tokens(text) <= max_tokens:
         return text
@@ -759,9 +775,12 @@ async def gather_search_context(
             continue
         page_title = str(page.get("title") or "") if isinstance(page, dict) else ""
         domain = urlparse(item["url"]).netloc
+        # Заголовок приводим к одной строке (без переносов) и обрезаем — иначе
+        # длинные/многоуровневые <title> вылезают за карточку источника в UI.
+        title = _clean_title(item["title"] or page_title or domain)
         sources.append(
             {
-                "title": (item["title"] or page_title or domain)[:200],
+                "title": title,
                 "url": item["url"],
                 "domain": domain,
                 "snippet": snippet,

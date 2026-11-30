@@ -314,12 +314,12 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
                     target="_blank"
                     rel="noreferrer noopener"
                     title={source.url}
-                    className="flex items-start gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 transition-colors hover:border-sky-300/30 hover:bg-sky-400/[0.06]"
+                    className="flex min-w-0 items-start gap-2 overflow-hidden rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 transition-colors hover:border-sky-300/30 hover:bg-sky-400/[0.06]"
                   >
                     <span className="mt-0.5 flex h-4 w-4 flex-none items-center justify-center rounded border border-white/10 bg-white/[0.04] font-mono text-[8.5px] font-semibold text-ink-400">
                       {index + 1}
                     </span>
-                    <span className="min-w-0 flex-1">
+                    <span className="min-w-0 flex-1 overflow-hidden">
                       <span className="block truncate text-[11px] text-ink-200">
                         {source.title || domainOf(source.url)}
                       </span>
