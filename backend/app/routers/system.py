@@ -27,6 +27,12 @@ from ..config import (
 )
 from ..docx import docx_bytes_to_markdown
 from ..llm import MAX_TEXT_ATTACHMENT_CHARS
+from ..system_presets import (
+    delete_preset,
+    import_presets_from_chats,
+    load_presets,
+    save_preset,
+)
 from ..tokens import FILE_TOKEN_ESTIMATE, FRAME_TOKEN_ESTIMATE, count_request, count_tokens
 from ..url_context import gather_url_context
 from ..youtube_service import gather_video_frames, gather_youtube_context
@@ -60,6 +66,14 @@ class SettingsUpdate(BaseModel):
     searxngUrl: str | None = None
     braveApiKey: str | None = None
     tavilyApiKey: str | None = None
+
+
+class SystemPresetBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    id: str | None = None
+    title: str = ""
+    text: str = ""
 
 
 class TokenCountRequest(BaseModel):
@@ -225,6 +239,43 @@ async def select_chat_dir(path: str | None = None) -> dict[str, Any]:
         "cancelled": False,
         "chatDir": str(resolved),
         "chatDirExists": resolved.is_dir(),
+    }
+
+
+@router.get("/system/presets")
+def system_presets() -> dict[str, Any]:
+    """Библиотека сохранённых пресетов System Instructions."""
+    return {"presets": load_presets()}
+
+
+@router.post("/system/presets")
+def save_system_preset(payload: SystemPresetBody) -> dict[str, Any]:
+    """Создание (id пустой/новый) или обновление (существующий id) пресета."""
+    title = (payload.title or "").strip()
+    if not title:
+        raise HTTPException(400, "Укажите название пресета")
+    preset, presets = save_preset(payload.id, title, payload.text)
+    return {"preset": preset, "presets": presets}
+
+
+@router.delete("/system/presets/{preset_id}")
+def delete_system_preset(preset_id: str) -> dict[str, Any]:
+    deleted, presets = delete_preset(preset_id)
+    if not deleted:
+        raise HTTPException(404, "Пресет не найден")
+    return {"ok": True, "deletedId": preset_id, "presets": presets}
+
+
+@router.post("/system/presets/import-from-chats")
+async def import_system_presets() -> dict[str, Any]:
+    """Сканирует папку чатов (только чтение) и добавляет отсутствующие по
+    тексту системные инструкции в библиотеку пресетов."""
+    added, presets = await run_in_threadpool(import_presets_from_chats)
+    return {
+        "ok": True,
+        "added": added,
+        "presets": presets,
+        "chatDir": str(CHAT_DIR),
     }
 
 

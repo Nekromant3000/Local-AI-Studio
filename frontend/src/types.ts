@@ -183,6 +183,13 @@ export interface AppSettings extends LocalApiSettings {
   hasTavilyApiKey?: boolean;
 }
 
+export interface SystemPreset {
+  id: string;
+  title: string;
+  text: string;
+  updatedAt: string;
+}
+
 export interface ModelInfo {
   id: string;
   name: string;

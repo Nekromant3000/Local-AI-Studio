@@ -6,6 +6,7 @@ import type {
   LocalApiSettings,
   ModelInfo,
   SettingsResponse,
+  SystemPreset,
   TokenStats,
   UploadedAsset,
   UrlContextItem,
@@ -196,6 +197,37 @@ export const api = {
     chatDirExists?: boolean;
   }> {
     return request(`/system/select-chat-dir`, { method: "POST" });
+  },
+
+  getSystemPresets(): Promise<{ presets: SystemPreset[] }> {
+    return request<{ presets: SystemPreset[] }>(`/system/presets`);
+  },
+
+  saveSystemPreset(payload: {
+    id?: string | null;
+    title: string;
+    text: string;
+  }): Promise<{ preset: SystemPreset; presets: SystemPreset[] }> {
+    return request<{ preset: SystemPreset; presets: SystemPreset[] }>(`/system/presets`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteSystemPreset(presetId: string): Promise<{ ok: boolean; presets: SystemPreset[] }> {
+    return request<{ ok: boolean; presets: SystemPreset[] }>(
+      `/system/presets/${encodeURIComponent(presetId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  importSystemPresetsFromChats(): Promise<{
+    ok: boolean;
+    added: number;
+    presets: SystemPreset[];
+    chatDir: string;
+  }> {
+    return request(`/system/presets/import-from-chats`, { method: "POST" });
   },
 
   getModels(baseUrl: string, apiKey?: string): Promise<{ models: ModelInfo[]; baseUrl: string }> {

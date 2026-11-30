@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
+  Check,
   Coins,
   Cpu,
+  Download,
   Gauge,
   Globe,
   Info,
@@ -17,12 +19,14 @@ import {
   Search,
   Send,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import clsx from "clsx";
+import { api, extractErrorMessage } from "../lib/api";
 import { useAppStore, useLocalSettings } from "../store/useAppStore";
 import { formatNumber } from "../lib/format";
-import type { SearchMode, SearchProvider, ThinkingLevel } from "../types";
+import type { SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
 import Modal from "./Modal";
 
 interface RightPanelProps {
@@ -127,6 +131,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const saveApiKey = useAppStore((state) => state.saveApiKey);
   const clearApiKey = useAppStore((state) => state.clearApiKey);
   const setNotice = useAppStore((state) => state.setNotice);
+  const setError = useAppStore((state) => state.setError);
   const searchProvider = useAppStore((state) => state.settings.searchProvider ?? "ddgs");
   const searxngUrl = useAppStore((state) => state.settings.searxngUrl ?? "");
   const hasBraveApiKey = useAppStore((state) => state.settings.hasBraveApiKey);
@@ -149,6 +154,16 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [searchKeyDraft, setSearchKeyDraft] = useState("");
   const [searchKeySaving, setSearchKeySaving] = useState(false);
   const [instructionModalOpen, setInstructionModalOpen] = useState(false);
+  const [presets, setPresets] = useState<SystemPreset[]>([]);
+  const [presetsLoading, setPresetsLoading] = useState(false);
+  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
+  const [presetTitle, setPresetTitle] = useState("");
+  const [presetSaveState, setPresetSaveState] = useState<
+    "idle" | "saving" | "saved" | "error"
+  >("idle");
+  const [presetError, setPresetError] = useState<string | null>(null);
+  const [importingPresets, setImportingPresets] = useState(false);
+  const presetSaveSeq = useRef(0);
 
   useEffect(() => {
     setBaseUrl(settings.baseUrl);
@@ -178,6 +193,76 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     const timer = setTimeout(() => setSystemInstruction(systemDraft), 500);
     return () => clearTimeout(timer);
   }, [systemDraft, doc?.id, setSystemInstruction]);
+
+  // Библиотека пресетов подгружается при открытии модалки System Instructions.
+  useEffect(() => {
+    if (!instructionModalOpen) return;
+    let cancelled = false;
+    setPresetsLoading(true);
+    api
+      .getSystemPresets()
+      .then((response) => {
+        if (cancelled) return;
+        setPresets(response.presets);
+        setPresetError(null);
+      })
+      .catch((error) => {
+        if (!cancelled) setPresetError(extractErrorMessage(error));
+      })
+      .finally(() => {
+        if (!cancelled) setPresetsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [instructionModalOpen]);
+
+  useEffect(() => {
+    setSelectedPresetId(null);
+    setPresetTitle("");
+    setPresetSaveState("idle");
+    setPresetError(null);
+  }, [doc?.id]);
+
+  // Автосохранение названия и текста выбранного/создаваемого пресета.
+  useEffect(() => {
+    if (!instructionModalOpen) return;
+    const title = presetTitle.trim();
+    if (!title) return;
+    const selected = selectedPresetId
+      ? presets.find((item) => item.id === selectedPresetId)
+      : undefined;
+    if (selected && selected.title === title && selected.text === systemDraft) return;
+    const timer = setTimeout(() => {
+      const seq = ++presetSaveSeq.current;
+      setPresetSaveState("saving");
+      setPresetError(null);
+      api
+        .saveSystemPreset({
+          id: selectedPresetId ?? undefined,
+          title,
+          text: systemDraft,
+        })
+        .then((response) => {
+          if (seq !== presetSaveSeq.current) return;
+          setPresets(response.presets);
+          setSelectedPresetId(response.preset.id);
+          setPresetSaveState("saved");
+        })
+        .catch((error) => {
+          if (seq !== presetSaveSeq.current) return;
+          setPresetSaveState("error");
+          setPresetError(extractErrorMessage(error));
+        });
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [
+    instructionModalOpen,
+    presetTitle,
+    systemDraft,
+    selectedPresetId,
+    presets,
+  ]);
 
   const currentModel = useMemo(
     () => models.find((item) => item.id === settings.model),
@@ -237,7 +322,95 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     // Мгновенный flush в systemInstruction.text перед закрытием модалки.
     const current = doc?.chat.systemInstruction?.text ?? "";
     if (systemDraft !== current) setSystemInstruction(systemDraft);
+
+    // Не теряем последние правки названия/текста пресета, если закрыли модалку
+    // раньше debounce-таймера.
+    const title = presetTitle.trim();
+    const selected = selectedPresetId
+      ? presets.find((item) => item.id === selectedPresetId)
+      : undefined;
+    if (title && (!selected || selected.title !== title || selected.text !== systemDraft)) {
+      const seq = ++presetSaveSeq.current;
+      setPresetSaveState("saving");
+      api
+        .saveSystemPreset({ id: selectedPresetId ?? undefined, title, text: systemDraft })
+        .then((response) => {
+          if (seq !== presetSaveSeq.current) return;
+          setPresets(response.presets);
+          setSelectedPresetId(response.preset.id);
+          setPresetSaveState("saved");
+        })
+        .catch((error) => {
+          if (seq !== presetSaveSeq.current) return;
+          setPresetSaveState("error");
+          setPresetError(extractErrorMessage(error));
+        });
+    }
     setInstructionModalOpen(false);
+  };
+
+  const selectInstructionPreset = (presetId: string) => {
+    presetSaveSeq.current += 1;
+    setPresetError(null);
+    setPresetSaveState("idle");
+    if (!presetId) {
+      // «+ Создать новую инструкцию»: чистое поле названия и текста.
+      setSelectedPresetId(null);
+      setPresetTitle("");
+      setSystemDraft("");
+      if ((doc?.chat.systemInstruction?.text ?? "") !== "") setSystemInstruction("");
+      return;
+    }
+    const preset = presets.find((item) => item.id === presetId);
+    if (!preset) return;
+    setSelectedPresetId(preset.id);
+    setPresetTitle(preset.title);
+    setSystemDraft(preset.text);
+    // В JSON чата пишется только стандартное systemInstruction.text.
+    if ((doc?.chat.systemInstruction?.text ?? "") !== preset.text) {
+      setSystemInstruction(preset.text);
+    }
+  };
+
+  const importInstructionPresets = async () => {
+    if (importingPresets) return;
+    setImportingPresets(true);
+    setPresetError(null);
+    try {
+      const response = await api.importSystemPresetsFromChats();
+      setPresets(response.presets);
+      setNotice(
+        response.added
+          ? `Импортировано пресетов из чатов: ${response.added}`
+          : "Новых системных инструкций в чатах не найдено",
+      );
+    } catch (error) {
+      const message = extractErrorMessage(error);
+      setPresetError(message);
+      setError(message);
+    } finally {
+      setImportingPresets(false);
+    }
+  };
+
+  const deleteInstructionPreset = async () => {
+    if (!selectedPresetId) return;
+    const name = presetTitle.trim() || "этот пресет";
+    if (!window.confirm(`Удалить пресет «${name}»? Текст в текущем чате останется.`)) return;
+    presetSaveSeq.current += 1;
+    try {
+      const response = await api.deleteSystemPreset(selectedPresetId);
+      setPresets(response.presets);
+      setSelectedPresetId(null);
+      setPresetTitle("");
+      setPresetSaveState("idle");
+      setPresetError(null);
+      setNotice("Пресет удалён");
+    } catch (error) {
+      const message = extractErrorMessage(error);
+      setPresetError(message);
+      setError(message);
+    }
   };
 
   const applyPreset = async (preset: (typeof PRESETS)[number]) => {
@@ -961,7 +1134,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
         onClose={closeInstructionModal}
         icon={<Sparkles size={16} />}
         title="System Instructions"
-        subtitle="Системная инструкция этого чата · systemInstruction.text · автосохранение"
+        subtitle="Библиотека пресетов · в чат пишется только systemInstruction.text · автосохранение"
         size="full"
         bodyClassName="p-4"
         footer={
@@ -976,11 +1149,95 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
           </>
         }
       >
+        <div className="mb-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              className="field min-w-[220px] flex-1 text-[11.5px]"
+              value={selectedPresetId ?? ""}
+              onChange={(event) => selectInstructionPreset(event.target.value)}
+              disabled={presetsLoading}
+              title="Выбрать сохранённый пресет System Instructions"
+            >
+              <option value="">+ Создать новую инструкцию</option>
+              {presets.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.title}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn h-[34px] px-2.5 text-[11px]"
+              onClick={() => void importInstructionPresets()}
+              disabled={importingPresets}
+              title="Найти системные инструкции в папке чатов и добавить отсутствующие"
+            >
+              {importingPresets ? (
+                <Loader2 size={12} className="spin" />
+              ) : (
+                <Download size={12} />
+              )}
+              Импортировать из чатов
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <input
+              className="field text-[12px]"
+              value={presetTitle}
+              onChange={(event) => {
+                setPresetTitle(event.target.value);
+                setPresetSaveState("idle");
+              }}
+              placeholder="Название пресета"
+              spellCheck={false}
+            />
+            <button
+              type="button"
+              className="btn h-[34px] px-2 text-rose-300/90"
+              onClick={() => void deleteInstructionPreset()}
+              disabled={!selectedPresetId}
+              title="Удалить выбранный пресет"
+            >
+              <Trash2 size={13} />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[9.5px] leading-relaxed">
+            {presetSaveState === "saving" ? (
+              <span className="inline-flex items-center gap-1 text-ink-400">
+                <Loader2 size={10} className="spin" /> Сохраняю…
+              </span>
+            ) : presetSaveState === "saved" ? (
+              <span className="inline-flex items-center gap-1 text-emerald-300/90">
+                <Check size={11} /> Сохранено
+              </span>
+            ) : presetSaveState === "error" ? (
+              <span className="text-rose-300/90">Не удалось сохранить пресет</span>
+            ) : (
+              <span className="text-ink-500">
+                Автосохранение названия и текста пресета
+              </span>
+            )}
+            <span className="text-ink-600">
+              {presetsLoading ? "Загружаю библиотеку…" : `${presets.length} пресетов`}
+            </span>
+            {presetError ? (
+              <span className="truncate text-rose-300/90" title={presetError}>
+                {presetError}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
         <textarea
           autoFocus
-          className="field h-[calc(70vh-160px)] min-h-[300px] w-full resize-none text-[13.5px] leading-relaxed"
+          className="field h-[calc(70vh-250px)] min-h-[260px] w-full resize-none text-[13.5px] leading-relaxed"
           value={systemDraft}
-          onChange={(event) => setSystemDraft(event.target.value)}
+          onChange={(event) => {
+            setSystemDraft(event.target.value);
+            setPresetSaveState("idle");
+          }}
           placeholder="Системная инструкция для этого чата…"
           spellCheck={false}
         />
