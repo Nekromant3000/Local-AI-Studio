@@ -458,6 +458,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                                         round=last_round,
                                         queries=list(search_event.get("queries") or []),
                                         reason=str(search_event.get("reason") or ""),
+                                        thought=str(search_event.get("thought") or ""),
                                     ),
                                 }
                             )
@@ -502,6 +503,24 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                                         totalSources=int(search_event.get("totalSources") or 0),
                                         error=str(round_diag.get("error") or ""),
                                         queries=query_results,
+                                    ),
+                                }
+                            )
+                        elif search_event["type"] == "decision":
+                            # Анализ после раунда: решение модели + её мысли
+                            # (полный блок размышлений — в поле thought).
+                            yield _sse(
+                                {
+                                    "type": "trace_step",
+                                    **_trace(
+                                        "search_round_decision",
+                                        str(
+                                            search_event.get("decision")
+                                            or f"Анализ после Раунда {search_event.get('afterRound')}"
+                                        ),
+                                        round=int(search_event.get("afterRound") or 0) or None,
+                                        reason=str(search_event.get("reason") or ""),
+                                        thought=str(search_event.get("thought") or ""),
                                     ),
                                 }
                             )

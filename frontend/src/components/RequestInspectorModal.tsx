@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Brain,
   Braces,
   Check,
   ChevronsLeftRight,
@@ -45,6 +46,7 @@ const BLOCK_DOT: Record<string, string> = {
 const STEP_ACCENT: Record<string, string> = {
   context_built: "border-violet-300/20 bg-violet-400/[0.05]",
   search_round_start: "border-sky-300/20 bg-sky-400/[0.05]",
+  search_round_decision: "border-amber-300/20 bg-amber-300/[0.05]",
   search_query_result: "border-sky-300/15 bg-sky-400/[0.03]",
   search_result: "border-emerald-300/20 bg-emerald-400/[0.05]",
   search_error: "border-rose-400/25 bg-rose-400/[0.07]",
@@ -65,6 +67,21 @@ function isDetailedQueries(queries: TraceStep["queries"]): queries is TraceQuery
   return !!queries && typeof queries[0] === "object";
 }
 
+function ThoughtBlock({ thought }: { thought: string }) {
+  return (
+    <details className="rounded-lg border border-violet-300/15 bg-violet-400/[0.05]">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-1.5 text-[10.5px] text-violet-200 hover:text-white">
+        <Brain size={11} className="flex-none text-violet-300" />
+        <span className="min-w-0 flex-1">Мысли модели</span>
+        <span className="text-[9px] normal-case text-violet-300/70">развернуть</span>
+      </summary>
+      <pre className="max-h-[320px] overflow-auto whitespace-pre-wrap break-words border-t border-violet-300/10 px-2.5 py-2 text-[10.5px] leading-relaxed text-violet-100/90">
+        {thought}
+      </pre>
+    </details>
+  );
+}
+
 function TraceStepBody({ step }: { step: TraceStep }) {
   return (
     <div className="space-y-2 px-3 pb-2.5">
@@ -76,6 +93,7 @@ function TraceStepBody({ step }: { step: TraceStep }) {
           <div className="mt-0.5">{step.reason}</div>
         </div>
       ) : null}
+      {step.thought ? <ThoughtBlock thought={step.thought} /> : null}
       {step.error ? <div className="text-[10.5px] text-rose-200">{step.error}</div> : null}
       {step.note ? <div className="text-[10px] text-ink-500">{step.note}</div> : null}
 
@@ -200,6 +218,8 @@ function TraceSection({ steps, live }: { steps: TraceStep[]; live: boolean }) {
                 <AlertTriangle size={12} className="flex-none text-rose-300" />
               ) : step.name === "prompt_ready" ? (
                 <Check size={12} className="flex-none text-accent-300" />
+              ) : step.name === "search_round_decision" ? (
+                <Brain size={12} className="flex-none text-amber-300" />
               ) : (
                 <ChevronsLeftRight size={12} className="flex-none rotate-90 text-ink-400" />
               )}

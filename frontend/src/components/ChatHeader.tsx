@@ -94,16 +94,18 @@ function TraceRequestButton() {
       <button
         type="button"
         className={clsx(
-          "icon-btn !gap-1.5 px-2",
+          "icon-btn !w-auto shrink-0 !gap-2 whitespace-nowrap rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5",
           generating ? "text-amber-300" : "text-ink-400 hover:!text-white",
         )}
         onClick={() => setOpen(true)}
         title="Ход запроса: блоки контекста, раунды поиска и токены в реальном времени"
       >
-        <Zap size={13} className={clsx(generating && "animate-pulse")} />
-        <span className="hidden text-[10px] font-medium sm:inline">Ход запроса</span>
+        <Zap size={13} className={clsx("flex-none", generating && "animate-pulse")} />
+        <span className="hidden whitespace-nowrap text-[10px] font-medium sm:inline">
+          Ход запроса
+        </span>
         {tokenCount ? (
-          <span className="font-mono text-[9.5px] text-ink-500">
+          <span className="flex-none whitespace-nowrap font-mono text-[9.5px] text-ink-500">
             {Math.round(tokenCount).toLocaleString("ru-RU")}
           </span>
         ) : null}

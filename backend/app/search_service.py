@@ -852,6 +852,22 @@ def fit_sources_to_budget(
     return trimmed
 
 
+def _decision_event(
+    after_round: int, decision: str, reason: str, thought: str,
+    need_more: bool = False, contradictions: bool = False,
+) -> dict[str, Any]:
+    """Отдельный шаг «анализ после раунда»: текст решения + мысли модели (для трассировки UI)."""
+    return {
+        "type": "decision",
+        "afterRound": after_round,
+        "decision": decision,
+        "reason": reason,
+        "thought": thought,
+        "needMore": need_more,
+        "contradictions": contradictions,
+    }
+
+
 async def plan_followup_queries(
     question: str,
     sources: list[dict[str, Any]],
@@ -860,13 +876,17 @@ async def plan_followup_queries(
     base_url: str,
     api_key: str,
     model: str,
-) -> tuple[list[str], bool, bool, str]:
-    """Анализ найденного: (уточняющие запросы, нужны ли ещё раунды, противоречия, обоснование модели)."""
+) -> tuple[list[str], bool, bool, str, str]:
+    """Анализ найденного (лёгкое мышление модели):
+
+    возвращает ``(уточняющие запросы, нужны ли ещё раунды, противоречия,
+    текстовое обоснование reason, полный блок размышлений thought)``.
+    """
     snippets = "\n\n".join(
         f"[{index}] {source['domain']} — {source['title']}:\n{source['snippet'][:400]}"
         for index, source in enumerate(sources, start=1)
     )
-    decision = await _ask_llm_for_json(
+    decision, thought = await _ask_llm_for_json_and_thought(
         base_url,
         api_key,
         model,
@@ -875,9 +895,11 @@ async def plan_followup_queries(
             asked="\n".join(f"- {q}" for q in asked),
             snippets=snippets[:9000],
         ),
+        reasoning_effort="low",
+        max_tokens=1600,
     )
     if not decision:
-        return [], False, False, ""
+        return [], False, False, "", thought
     raw = decision.get("queries")
     queries = _clean_queries(raw if isinstance(raw, list) else [])
     return (
@@ -885,6 +907,7 @@ async def plan_followup_queries(
         bool(decision.get("need_more")),
         bool(decision.get("contradictions")),
         str(decision.get("reason") or "").strip()[:600],
+        thought,
     )
 
 
@@ -896,10 +919,14 @@ async def deep_research_events(
     model: str,
     settings: dict[str, Any] | None = None,
 ):
-    """Async-генератор Deep Research: по событию ``round`` на раунд + финальное ``done``.
+    """Async-генератор Deep Research: ``round`` на раунд, ``decision`` после раунда
+    (решение + мысли модели) и финальное ``done``.
 
     Раунд 1 — 2–3 широких запроса (выдержки ~500 токенов на источник).
-    Раунд 2 — всегда: модель анализирует выдачу и формулирует уточнения.
+    Раунд 2 — всегда: модель анализирует выдачу (лёгкое мышление) и формулирует
+    уточнения; её ``reason`` и ``thought`` уходят в событие этого раунда.
+    После Раунда 2 — обязательный ``decision``-шаг: текст решения («перехожу к
+    ответу» / «запускаю Раунд 3») и мысли модели после прочтения страниц.
     Раунд 3 — только если модель сообщила о прямых противоречиях или отсутствии
     ключевых фактов. Суммарный бюджет выдержек — SEARCH_DEEP_BUDGET_TOKENS.
     Если Раунд 1 не дал ни одного источника, дальнейшие раунды не запускаются.
@@ -940,12 +967,20 @@ async def deep_research_events(
     need_more = True  # раунд 2 выполняется всегда
     contradictions = False
     reason = ""
+    thought = ""
+    # Уточнения, полученные анализом после предыдущего раунда:
+    # (запросы, reason, thought) — не зовём модель дважды на один и тот же анализ.
+    pending: tuple[list[str], str, str] | None = None
     for round_no in range(2, SEARCH_DEEP_ROUNDS + 1):
         if round_no > 2 and not (need_more or contradictions):
             break
-        followups, need_more, contradictions, reason = await plan_followup_queries(
-            question, sources, queries, base_url=base_url, api_key=api_key, model=model
-        )
+        if pending is not None:
+            followups, reason, thought = pending
+            pending = None
+        else:
+            followups, need_more, contradictions, reason, thought = await plan_followup_queries(
+                question, sources, queries, base_url=base_url, api_key=api_key, model=model
+            )
         if not followups and round_no == 2:
             followups = _dedupe_fresh(_fallback_queries(question), queries)
         if not followups:
@@ -964,15 +999,39 @@ async def deep_research_events(
         sources = fit_sources_to_budget(
             sources + new_sources, SEARCH_DEEP_BUDGET_TOKENS
         )
+        # reason/thought — мысли модели МЕЖДУ раундами (планирование этого раунда).
         yield {
             "type": "round",
             "round": round_no,
             "queries": followups,
             "reason": reason,
+            "thought": thought,
             "found": len(new_sources),
             "totalSources": len(sources),
             "diagnostics": round_diagnostics,
         }
+        if round_no < SEARCH_DEEP_ROUNDS:
+            # Анализ ПОСЛЕ раунда (модель уже прочитала страницы нового раунда):
+            # обязательный отдельный шаг с решением — нужен ли следующий раунд.
+            next_followups, need_more, contradictions, reason, thought = (
+                await plan_followup_queries(
+                    question, sources, queries, base_url=base_url, api_key=api_key, model=model
+                )
+            )
+            if need_more or contradictions:
+                verdict = reason or "источники расходятся в ключевых фактах"
+                decision_text = f"Запускаю Раунд {round_no + 1} для проверки: {verdict}"
+            else:
+                verdict = reason or "противоречий нет, фактов достаточно"
+                decision_text = f"Анализ после Раунда {round_no}: {verdict}, перехожу к ответу"
+            yield _decision_event(
+                round_no, decision_text, reason, thought, need_more, contradictions
+            )
+            if not (need_more or contradictions):
+                break
+            if not next_followups:
+                break
+            pending = (next_followups, reason, thought)
     yield {"type": "done", "queries": queries, "sources": sources, "diagnostics": diagnostics}
 
 
@@ -1022,6 +1081,22 @@ _PLANNER_PROMPT = """Веб-поиск будет выполнен ПЕРЕД о
 {{"search": true, "queries": ["запрос 1", "запрос 2", "запрос 3"]}}"""
 
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
+# Блоки размышлений reasoning-моделей внутри content (Gemma/DeepSeek-R1 style).
+_THINK_RE = re.compile(r"<(think|thinking|reasoning)>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+
+
+def _extract_thought(message: dict[str, Any], content: str) -> tuple[str, str]:
+    """Мысли модели: ``reasoning_content`` сервера и/или блоки ``<think>…</think>``.
+
+    Возвращает ``(thought, content_без_блоков_мыслей)`` — JSON парсится уже по чистому
+    content, а thought уходит в трассировку UI (шаги между раундами Deep Research).
+    """
+    thought = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
+    blocks = [m.group(2).strip() for m in _THINK_RE.finditer(content) if m.group(2).strip()]
+    if blocks:
+        thought = "\n\n".join(([thought] if thought else []) + blocks).strip()
+    clean = _THINK_RE.sub("", content).strip() if blocks else content
+    return thought, clean
 
 
 def _normalize_api_base(value: str) -> str:
@@ -1037,29 +1112,47 @@ def _normalize_api_base(value: str) -> str:
     return f"{url}/v1"
 
 
-async def _ask_llm_for_json(
-    base_url: str, api_key: str, model: str, prompt: str
-) -> dict[str, Any] | None:
-    """Один дешёвый не-стриминговый вызов локальной модели, ожидающий JSON."""
+async def _ask_llm_for_json_and_thought(
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    *,
+    reasoning_effort: str | None = None,
+    max_tokens: int = 800,
+) -> tuple[dict[str, Any] | None, str]:
+    """Один не-стриминговый вызов локальной модели, ожидающий JSON.
+
+    С ``reasoning_effort`` (например ``"low"``) модель лёгким мышлением обдумывает
+    задачу; её размышления (``reasoning_content`` или ``<think>…</think>``)
+    возвращаются отдельно в ``thought`` — интерфейс показывает их в шагах
+    Deep Research между раундами и после них. Если сервер не принимает
+    ``reasoning_effort`` (4xx), запрос повторяется без него.
+    """
     base = _normalize_api_base(base_url)
     if not base or not model:
-        return None
+        return None, ""
     payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
         "temperature": 0.0,
-        "max_tokens": 800,
+        "max_tokens": max_tokens,
     }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
         async with httpx.AsyncClient(timeout=CLASSIFY_TIMEOUT) as client:
             response = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
-        if response.status_code >= 400:
-            return None
-        data = response.json()
+            if response.status_code >= 400 and reasoning_effort:
+                payload.pop("reasoning_effort", None)
+                response = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
+            if response.status_code >= 400:
+                return None, ""
+            data = response.json()
         choice = (data.get("choices") or [{}])[0] if isinstance(data, dict) else {}
         message = choice.get("message") or {}
         content = message.get("content")
@@ -1067,17 +1160,27 @@ async def _ask_llm_for_json(
             content = "".join(
                 part.get("text", "") for part in content if isinstance(part, dict)
             )
+        content = str(content or "")
+        thought, clean = _extract_thought(message, content)
+        match = _JSON_RE.search(clean) or _JSON_RE.search(content)
+        if not match:
+            return None, thought
+        try:
+            parsed = json.loads(match.group(0))
+        except ValueError:
+            return None, thought
+        return (parsed if isinstance(parsed, dict) else None), thought
     except Exception as exc:
         logger.debug("Поиск: LLM-классификатор недоступен: %s", exc)
-        return None
-    match = _JSON_RE.search(str(content or ""))
-    if not match:
-        return None
-    try:
-        parsed = json.loads(match.group(0))
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+        return None, ""
+
+
+async def _ask_llm_for_json(
+    base_url: str, api_key: str, model: str, prompt: str
+) -> dict[str, Any] | None:
+    """Один дешёвый не-стриминговый вызов локальной модели, ожидающий JSON."""
+    parsed, _ = await _ask_llm_for_json_and_thought(base_url, api_key, model, prompt)
+    return parsed
 
 
 def _clean_queries(raw: Any) -> list[str]:

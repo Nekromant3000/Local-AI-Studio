@@ -207,6 +207,7 @@ export interface TraceStep {
   name:
     | "context_built"
     | "search_round_start"
+    | "search_round_decision"
     | "search_query_result"
     | "search_result"
     | "search_error"
@@ -216,6 +217,8 @@ export interface TraceStep {
   round?: number;
   queries?: string[] | TraceQueryResult[];
   reason?: string;
+  /** Полный блок размышлений модели (reasoning_content / <think>…) для шагов Deep Research. */
+  thought?: string;
   found?: number;
   totalSources?: number;
   error?: string;
