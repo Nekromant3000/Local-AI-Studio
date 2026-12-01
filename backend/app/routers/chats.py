@@ -383,6 +383,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 thinking_level=settings.thinkingLevel,
                 url_context=settings.urlContext,
                 chat_name=chat_name,
+                chat_id=chat_id,
                 debug=context_debug,
             )
         )
@@ -421,6 +422,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             entries = [
                 ("system", "System"),
                 ("depth", "Depth Reminder"),
+                ("compaction", "Сжатие / Защита"),
                 ("url", "URL / YouTube"),
                 ("history", "История диалога"),
             ]
@@ -455,6 +457,47 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 ),
             }
         )
+
+        # Шаг 6.1А-2: сжатие / защитный срез огромного архива — шаг Live Trace.
+        comp_info = (
+            context_debug.get("compaction")
+            if isinstance(context_debug.get("compaction"), dict)
+            else {}
+        )
+        if comp_info.get("mode") == "compacted":
+            yield _sse(
+                {
+                    "type": "trace_step",
+                    **_trace(
+                        "compaction_applied",
+                        "Сжатие применено: <session_summary>",
+                        savedTokens=int(comp_info.get("savedTokens") or 0),
+                        droppedMessages=int(comp_info.get("droppedCount") or 0),
+                        note=(
+                            "Якорь начала + закреплённые + компактный блок summary + "
+                            "горячий хвост — середина диалога сжата."
+                        ),
+                    ),
+                }
+            )
+        elif comp_info.get("mode") == "guard":
+            yield _sse(
+                {
+                    "type": "trace_step",
+                    **_trace(
+                        "compaction_guard",
+                        "⚠ Защитный срез середины истории",
+                        warning=True,
+                        savedTokens=int(comp_info.get("savedTokens") or 0),
+                        droppedMessages=int(comp_info.get("droppedCount") or 0),
+                        note=(
+                            "Чат больше 85 000 токенов и ещё не сжат: середина убрана "
+                            "(якорь + документные/закреплённые + хвост ~18K), чтобы не "
+                            "переполнить окно модели. Нажмите «Сжать чат» для постоянного summary."
+                        ),
+                    ),
+                }
+            )
 
         # --- Веб-поиск перед генерацией (5.1) / Deep Research 2–3 раунда (5.2) ---
         search_info: dict[str, Any] | None = None

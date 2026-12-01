@@ -27,7 +27,15 @@ from .config import (
 )
 from . import search_service
 from .docx import docx_bytes_to_markdown
-from .tokens import FRAME_TOKEN_ESTIMATE, IMAGE_TOKEN_ESTIMATE, count_tokens
+from .tokens import (
+    ANCHOR_MESSAGES,
+    ARCHIVE_GUARD_TAIL_TOKENS,
+    ARCHIVE_GUARD_TOKEN_LIMIT,
+    FRAME_TOKEN_ESTIMATE,
+    IMAGE_TOKEN_ESTIMATE,
+    count_tokens,
+    plan_chat_context,
+)
 from .url_context import build_context_blocks, gather_url_context
 from .youtube_service import (
     build_youtube_context_blocks,
@@ -427,11 +435,27 @@ def build_messages(
     thinking_level: str = "NONE",
     url_context: bool = False,
     chat_name: str | None = None,
+    chat_id: str | None = None,
     debug: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     chunks = raw.get("chunkedPrompt", {}).get("chunks", [])
     system = raw.get("systemInstruction", {})
     system_text = str(system.get("text") or "") if isinstance(system, dict) else ""
+
+    # Шаг 6.1А-2: защита огромных чатов. Если есть запись сжатия — собираем
+    # Якорь + закреплённые + <session_summary> + Горячий хвост. Если сжатия
+    # нет, а история > 85K токенов — защитный срез середины. compaction_service
+    # импортируем поздно: он сам импортирует llm (цикла на загрузке нет).
+    compaction_record: dict[str, Any] | None = None
+    if chat_id:
+        try:
+            from .compaction_service import get_compaction
+
+            compaction_record = get_compaction(chat_id)
+        except Exception:
+            compaction_record = None
+    plan = plan_chat_context(raw, compaction_record)
+    keep_indices = plan["keepIndices"]
 
     messages: list[dict[str, Any]] = []
     images_used = 0
@@ -447,6 +471,8 @@ def build_messages(
 
     for index, chunk in enumerate(chunks):
         if not isinstance(chunk, dict) or _is_thought(chunk):
+            continue
+        if keep_indices is not None and index not in keep_indices:
             continue
         role = chunk.get("role")
         text = str(chunk.get("text") or "")
@@ -598,6 +624,42 @@ def build_messages(
             "tokens": history_tokens + history_images * IMAGE_TOKEN_ESTIMATE,
             "chars": history_chars,
             "text": "\n\n".join(history_lines),
+        }
+
+    # Компактный блок сжатия вставляется сразу после Якоря начала (первые
+    # ANCHOR_MESSAGES сообщений истории). В JSON чата на диске ничего не меняется.
+    summary_block = str(plan["summaryBlock"] or "")
+    if summary_block:
+        messages.insert(min(ANCHOR_MESSAGES, len(messages)), {"role": "user", "content": summary_block})
+    if debug is not None and plan["mode"] != "full":
+        if plan["mode"] == "compacted":
+            head = (
+                f"Применено сжатие: Якорь (первые {ANCHOR_MESSAGES}) + закреплённые "
+                f"({plan['pinnedCount']}) + <session_summary> + Горячий хвост "
+                f"(после индекса {int((compaction_record or {}).get('compactedUntilIndex') or 0)})."
+            )
+        else:
+            head = (
+                f"⚠ Защитный срез: сжатия нет, а история {plan['historyTokens']} токенов "
+                f"> {ARCHIVE_GUARD_TOKEN_LIMIT}. Оставлены Якорь, закреплённые/документные "
+                f"сообщения и Горячий хвост ~{ARCHIVE_GUARD_TAIL_TOKENS} токенов — "
+                "окно локальной модели не переполнится."
+            )
+        info_text = (
+            f"{head}\nУбрано сообщений: {plan['droppedCount']}, "
+            f"сэкономлено токенов: {plan['savedTokens']}."
+        )
+        if summary_block:
+            info_text = f"{info_text}\n\n{summary_block}"
+        debug["compaction"] = {
+            "tokens": int(plan["summaryTokens"]),
+            "chars": len(info_text),
+            "text": info_text,
+            "mode": plan["mode"],
+            "savedTokens": int(plan["savedTokens"]),
+            "droppedCount": int(plan["droppedCount"]),
+            "archiveTokens": int(plan["archiveTokens"]),
+            "activeTokens": int(plan["activeTokens"]),
         }
 
     url_block_texts: list[str] = []

@@ -23,6 +23,7 @@ BLOCK_ORDER: tuple[tuple[str, str], ...] = (
     ("system", "System"),
     ("depth", "Depth Reminder"),
     ("search", "Web Search / Deep Research"),
+    ("compaction", "Сжатие / Защита"),
     ("url", "URL / YouTube"),
     ("history", "История диалога"),
 )

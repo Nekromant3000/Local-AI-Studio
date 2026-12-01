@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from .. import gas_store
+from .. import compaction_service, gas_store
 from ..attachments import get_attachment_bytes, is_docx_attachment, is_text_attachment
 from ..config import (
     CHAT_DIR,
@@ -33,7 +33,13 @@ from ..system_presets import (
     load_presets,
     save_preset,
 )
-from ..tokens import FILE_TOKEN_ESTIMATE, FRAME_TOKEN_ESTIMATE, count_request, count_tokens
+from ..tokens import (
+    FILE_TOKEN_ESTIMATE,
+    FRAME_TOKEN_ESTIMATE,
+    count_request,
+    count_tokens,
+    plan_chat_context,
+)
 from ..url_context import gather_url_context
 from ..youtube_service import gather_video_frames, gather_youtube_context
 from ..utils import InvalidNameError, chat_id_decode, utc_now_iso
@@ -289,6 +295,7 @@ async def token_count(payload: TokenCountRequest) -> dict[str, Any]:
     youtube_items: list[dict[str, Any]] = []
     frame_tokens = 0
     frame_items: list[dict[str, Any]] = []
+    raw_chat: dict[str, Any] | None = None
 
     if payload.chatId:
         try:
@@ -296,6 +303,7 @@ async def token_count(payload: TokenCountRequest) -> dict[str, Any]:
         except (HTTPException, InvalidNameError, FileNotFoundError):
             raw = None
         if isinstance(raw, dict):
+            raw_chat = raw
             chunks = raw.get("chunkedPrompt", {}).get("chunks") or []
             for index, chunk in enumerate(chunks):
                 if not isinstance(chunk, dict):
@@ -384,7 +392,7 @@ async def token_count(payload: TokenCountRequest) -> dict[str, Any]:
                         }
                     )
 
-    return count_request(
+    result = count_request(
         texts=payload.texts,
         system=payload.system,
         image_count=payload.imageCount,
@@ -398,3 +406,31 @@ async def token_count(payload: TokenCountRequest) -> dict[str, Any]:
         frame_tokens=frame_tokens,
         frame_items=frame_items,
     )
+
+    # Шаг 6.1А-2: раздельный подсчёт — весь архив чата на диске против того,
+    # что реально уйдёт в модель с учётом сжатия <session_summary> или
+    # защитного среза середины (история > 85K токенов без сжатия).
+    compaction: dict[str, Any] | None = None
+    if isinstance(raw_chat, dict) and payload.chatId:
+        try:
+            compaction = await run_in_threadpool(
+                compaction_service.get_compaction, payload.chatId
+            )
+        except Exception:
+            compaction = None
+    if isinstance(raw_chat, dict):
+        plan = plan_chat_context(raw_chat, compaction)
+        result["archiveTokens"] = int(plan["archiveTokens"])
+        result["activeTokens"] = int(plan["activeTokens"])
+        result["isCompacted"] = bool(plan["isCompacted"])
+        result["pinnedCount"] = int(plan["pinnedCount"])
+        result["compactionMode"] = str(plan["mode"])
+        result["savedTokens"] = int(plan["savedTokens"])
+    else:
+        result["archiveTokens"] = int(result["total"])
+        result["activeTokens"] = int(result["total"])
+        result["isCompacted"] = False
+        result["pinnedCount"] = 0
+        result["compactionMode"] = "full"
+        result["savedTokens"] = 0
+    return result
