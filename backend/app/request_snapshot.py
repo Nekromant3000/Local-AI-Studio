@@ -24,6 +24,8 @@ BLOCK_ORDER: tuple[tuple[str, str], ...] = (
     ("depth", "Depth Reminder"),
     ("search", "Web Search / Deep Research"),
     ("compaction", "Сжатие / Защита"),
+    ("local_memory", "Память: сжатые сообщения чата"),
+    ("global_memory", "Память: глобальный RAG"),
     ("url", "URL / YouTube"),
     ("history", "История диалога"),
 )

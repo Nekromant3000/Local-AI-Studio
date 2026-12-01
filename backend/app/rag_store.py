@@ -7,6 +7,9 @@
 
 Индексация инкрементальная по ``mtime`` файла чата; чаты из чёрного списка
 (``data/memory_settings.json`` → ``excludedChatIds``) не индексируются вовсе.
+Шаг 6.3: чаты-«генераторы промптов» («окно №5», «архитектор промптов», …)
+автоматически попадают в чёрный список, если пользователь не настраивал их
+вручную (``manualChatIds``).
 Нарезка: только чистые смысловые пары «Вопрос пользователя + Финальный ответ
 модели»; ``isThought``-чанки, ``<think>``-блоки, HTML-выгрузки поиска и
 системные инструкции вырезаются; Markdown-блоки кода никогда не разрываются.
@@ -70,6 +73,24 @@ _HTML_TAG_RE = re.compile(r"(?i)</?(?:p|br|div|span|a|b|i|em|strong|u|code|pre|u
 _FENCE_RE = re.compile(r"(?s)(```.*?```|~~~.*?~~~)")
 _FTS_TOKEN_RE = re.compile(r"[\w\d_]{3,}", re.UNICODE)
 
+# Шаг 6.3: чаты-«архитекторы промптов» (мета-окна генерации инструкций)
+# загрязняют глобальный поиск шаблонами промптов, поэтому при индексации они
+# автоматически уходят в чёрный список — если пользователь сам ничего не
+# настраивал для этого чата (``manualChatIds`` в memory_settings.json).
+_META_PROMPT_NAME_RE = re.compile(
+    r"(?:окно\s*[№#]\s*\d+"
+    r"|архитектор\s+промптов"
+    r"|генератор\s+промптов"
+    r"|конструктор\s+промптов"
+    r"|библиотека\s+промптов)",
+    re.IGNORECASE,
+)
+
+
+def is_meta_prompt_chat(name: str) -> bool:
+    """Название чата указывает на мета-окно генерации промптов/инструкций."""
+    return bool(_META_PROMPT_NAME_RE.search(Path(name or "").stem))
+
 _models_lock = threading.Lock()
 _embedder: Any = None
 _reranker: Any = None
@@ -83,7 +104,7 @@ _db_lock = threading.Lock()
 
 def load_memory_settings() -> dict[str, Any]:
     ensure_dirs()
-    settings: dict[str, Any] = {"excludedChatIds": []}
+    settings: dict[str, Any] = {"excludedChatIds": [], "manualChatIds": []}
     if MEMORY_SETTINGS_FILE.is_file():
         try:
             import json
@@ -93,6 +114,9 @@ def load_memory_settings() -> dict[str, Any]:
                 excluded = raw.get("excludedChatIds")
                 if isinstance(excluded, list):
                     settings["excludedChatIds"] = [str(x) for x in excluded]
+                manual = raw.get("manualChatIds")
+                if isinstance(manual, list):
+                    settings["manualChatIds"] = [str(x) for x in manual]
         except (OSError, ValueError):
             pass
     return settings
@@ -379,10 +403,90 @@ def _embed_batch(embedder: Any, texts: list[str]) -> list[bytes]:
     return blobs
 
 
+def _reindex_chat(
+    conn: sqlite3.Connection,
+    embedder: Any,
+    model_name: str,
+    path: Path,
+    name: str,
+    chat_id: str,
+    mtime_ns: int,
+) -> int:
+    """Пересобирает чанки одного чата; возвращает число чанков (-1 — файл не читается)."""
+    try:
+        import json
+
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("chunkedPrompt"), dict):
+            return -1
+    except (OSError, ValueError):
+        return -1
+
+    # Сохраняем метки ✅/❌ между пересборками индекса.
+    old_status = {
+        int(row["frame_index"]): str(row["status"])
+        for row in conn.execute(
+            "SELECT frame_index, status FROM chunks WHERE chat_id = ? AND status != 'neutral'",
+            (chat_id,),
+        )
+    }
+    _delete_chat_rows(conn, chat_id)
+
+    pairs = list(iter_frames(raw))
+    metas: list[tuple[int, str]] = []
+    for frame_index, question, answer in pairs:
+        header = f"[{name}]\nВопрос: {question[:400]}\n" if question else f"[{name}]\n"
+        for part in split_preserving_code(answer):
+            metas.append((frame_index, header + part))
+    if metas:
+        blobs = _embed_batch(embedder, [text for _, text in metas])
+        now = utc_now_iso()
+        for (frame_index, text), blob in zip(metas, blobs):
+            cursor = conn.execute(
+                "INSERT INTO chunks(chat_id, chat_title, chat_mtime_ns, frame_index,"
+                " text, embedding_blob, embedding_model, status, updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    chat_id,
+                    name,
+                    mtime_ns,
+                    frame_index,
+                    text,
+                    blob,
+                    model_name,
+                    old_status.get(frame_index, "neutral"),
+                    now,
+                ),
+            )
+            chunk_id = cursor.lastrowid
+            conn.execute(
+                "INSERT INTO chunks_fts(rowid, text, chat_id, chat_title)"
+                " VALUES(?,?,?,?)",
+                (chunk_id, text, chat_id, name),
+            )
+    conn.execute(
+        "INSERT INTO chats(chat_id, chat_name, chat_title, chat_mtime_ns, indexed_at, chunk_count)"
+        " VALUES(?,?,?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET"
+        " chat_name = excluded.chat_name, chat_title = excluded.chat_title,"
+        " chat_mtime_ns = excluded.chat_mtime_ns, indexed_at = excluded.indexed_at,"
+        " chunk_count = excluded.chunk_count",
+        (chat_id, name, name, mtime_ns, utc_now_iso(), len(metas)),
+    )
+    return len(metas)
+
+
 def index_all_chats() -> dict[str, Any]:
-    """Инкрементальная индексация всех чатов активной папки (по mtime файла)."""
+    """Инкрементальная индексация всех чатов активной папки (по mtime файла).
+
+    Шаг 6.3: чаты-генераторы промптов («окно №5», «архитектор промптов», …)
+    автоматически добавляются в ``excludedChatIds`` (если чат не настраивался
+    пользователем вручную) — шаблоны промптов не должны загрязнять поиск.
+    """
     started = time.monotonic()
-    excluded = set(excluded_chat_ids())
+    settings = load_memory_settings()
+    excluded = set(settings["excludedChatIds"])
+    manual = set(settings["manualChatIds"])
+    auto_excluded: list[str] = []
     embedder = get_embedder()
     model_name = str(getattr(embedder, "model_name", EMBED_MODEL))
 
@@ -417,6 +521,15 @@ def index_all_chats() -> dict[str, Any]:
                 path = CHAT_DIR / name
                 chat_id = chat_id_encode(name)
                 seen_ids.add(chat_id)
+                if (
+                    chat_id not in excluded
+                    and chat_id not in manual
+                    and is_meta_prompt_chat(name)
+                ):
+                    # Авто-защита: мета-окно генерации промптов уходит в чёрный
+                    # список, пользователь его не настраивал.
+                    excluded.add(chat_id)
+                    auto_excluded.append(name)
                 try:
                     stat = path.stat()
                 except OSError:
@@ -438,71 +551,14 @@ def index_all_chats() -> dict[str, Any]:
                     skipped += 1
                     continue
 
-                try:
-                    import json
-
-                    raw = json.loads(path.read_text(encoding="utf-8-sig"))
-                    if not isinstance(raw, dict) or not isinstance(
-                        raw.get("chunkedPrompt"), dict
-                    ):
-                        continue
-                except (OSError, ValueError) as exc:
-                    failed.append(f"{name}: {exc}")
-                    continue
-
-                # Сохраняем метки ✅/❌ между пересборками индекса.
-                old_status = {
-                    int(row["frame_index"]): str(row["status"])
-                    for row in conn.execute(
-                        "SELECT frame_index, status FROM chunks WHERE chat_id = ? AND status != 'neutral'",
-                        (chat_id,),
-                    )
-                }
-                _delete_chat_rows(conn, chat_id)
-
-                pairs = list(iter_frames(raw))
-                texts: list[str] = []
-                metas: list[tuple[int, str]] = []
-                for frame_index, question, answer in pairs:
-                    header = f"[{name}]\nВопрос: {question[:400]}\n" if question else f"[{name}]\n"
-                    for part in split_preserving_code(answer):
-                        metas.append((frame_index, header + part))
-                if metas:
-                    blobs = _embed_batch(embedder, [text for _, text in metas])
-                    now = utc_now_iso()
-                    for (frame_index, text), blob in zip(metas, blobs):
-                        cursor = conn.execute(
-                            "INSERT INTO chunks(chat_id, chat_title, chat_mtime_ns, frame_index,"
-                            " text, embedding_blob, embedding_model, status, updated_at)"
-                            " VALUES(?,?,?,?,?,?,?,?,?)",
-                            (
-                                chat_id,
-                                name,
-                                stat.st_mtime_ns,
-                                frame_index,
-                                text,
-                                blob,
-                                model_name,
-                                old_status.get(frame_index, "neutral"),
-                                now,
-                            ),
-                        )
-                        chunk_id = cursor.lastrowid
-                        conn.execute(
-                            "INSERT INTO chunks_fts(rowid, text, chat_id, chat_title)"
-                            " VALUES(?,?,?,?)",
-                            (chunk_id, text, chat_id, name),
-                        )
-                conn.execute(
-                    "INSERT INTO chats(chat_id, chat_name, chat_title, chat_mtime_ns, indexed_at, chunk_count)"
-                    " VALUES(?,?,?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET"
-                    " chat_name = excluded.chat_name, chat_title = excluded.chat_title,"
-                    " chat_mtime_ns = excluded.chat_mtime_ns, indexed_at = excluded.indexed_at,"
-                    " chunk_count = excluded.chunk_count",
-                    (chat_id, name, name, stat.st_mtime_ns, utc_now_iso(), len(metas)),
+                chat_chunks = _reindex_chat(
+                    conn, embedder, model_name, path, name, chat_id, stat.st_mtime_ns
                 )
+                if chat_chunks < 0:
+                    failed.append(f"{name}: файл чата не читается как JSON chunkedPrompt")
+                    continue
                 indexed += 1
-                total_chunks += len(metas)
+                total_chunks += chat_chunks
 
             # Удалённые/переименованные чаты: вычищаем устаревшие строки.
             for stale_id in known_ids - seen_ids - excluded:
@@ -513,6 +569,13 @@ def index_all_chats() -> dict[str, Any]:
         finally:
             conn.close()
 
+    if auto_excluded:
+        settings["excludedChatIds"] = sorted(excluded)
+        save_memory_settings(settings)
+        logger.info(
+            "Auto-excluded meta-prompt chats from memory: %s", ", ".join(auto_excluded)
+        )
+
     global _meta_cache_value
     _meta_cache_value = None
 
@@ -522,7 +585,86 @@ def index_all_chats() -> dict[str, Any]:
         "removedChats": removed,
         "indexedChunks": total_chunks,
         "failedChats": failed,
+        "autoExcludedChats": auto_excluded,
         "embeddingModel": model_name,
+        "tookMs": int((time.monotonic() - started) * 1000),
+    }
+
+
+def index_single_chat(chat_id: str) -> dict[str, Any]:
+    """Индексация одного чата (Шаг 6.3: авто-поиск по сжатым чатам).
+
+    Чаты из чёрного списка (включая автоматически исключённые мета-окна
+    промптов) не индексируются; при совпадении ``mtime`` файл не перечитывается.
+    """
+    name = chat_id_decode(chat_id)
+    settings = load_memory_settings()
+    excluded = set(settings["excludedChatIds"])
+    if chat_id not in excluded and chat_id not in set(settings["manualChatIds"]) and is_meta_prompt_chat(name):
+        excluded.add(chat_id)
+        settings["excludedChatIds"] = sorted(excluded)
+        save_memory_settings(settings)
+        logger.info("Auto-excluded meta-prompt chat from memory: %s", name)
+    if chat_id in excluded:
+        with _db_lock:
+            conn = _connect()
+            try:
+                _delete_chat_rows(conn, chat_id)
+                conn.commit()
+            finally:
+                conn.close()
+        return {"chatId": chat_id, "indexed": False, "skipped": True, "excluded": True, "chunks": 0}
+
+    path = CHAT_DIR / name
+    if not path.is_file():
+        raise FileNotFoundError(f"Чат не найден: {name}")
+    started = time.monotonic()
+    embedder = get_embedder()
+    model_name = str(getattr(embedder, "model_name", EMBED_MODEL))
+
+    with _db_lock:
+        conn = _connect()
+        try:
+            previous_model = _get_meta(conn, "embedding_model")
+            if previous_model is not None and previous_model != model_name:
+                conn.execute("UPDATE chunks SET embedding_blob = NULL, embedding_model = NULL")
+            _set_meta(conn, "embedding_model", model_name)
+
+            stat = path.stat()
+            existing = conn.execute(
+                "SELECT chat_mtime_ns, chat_name, chunk_count FROM chats WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            if (
+                existing
+                and existing["chat_mtime_ns"] == stat.st_mtime_ns
+                and existing["chat_name"] == name
+            ):
+                return {
+                    "chatId": chat_id,
+                    "indexed": False,
+                    "skipped": True,
+                    "excluded": False,
+                    "chunks": int(existing["chunk_count"]),
+                    "tookMs": int((time.monotonic() - started) * 1000),
+                }
+            chunks = _reindex_chat(
+                conn, embedder, model_name, path, name, chat_id, stat.st_mtime_ns
+            )
+            if chunks < 0:
+                raise ValueError(f"Файл чата не читается как JSON chunkedPrompt: {name}")
+            conn.commit()
+        finally:
+            conn.close()
+
+    global _meta_cache_value
+    _meta_cache_value = None
+    return {
+        "chatId": chat_id,
+        "indexed": True,
+        "skipped": False,
+        "excluded": False,
+        "chunks": chunks,
         "tookMs": int((time.monotonic() - started) * 1000),
     }
 
@@ -770,6 +912,10 @@ def set_excluded(chat_id: str, excluded: bool) -> dict[str, Any]:
     if excluded:
         ids.append(chat_id)
     settings["excludedChatIds"] = ids
+    # Ручная настройка чата отключает для него авто-исключение мета-окон (Шаг 6.3).
+    manual = [x for x in settings["manualChatIds"] if x != chat_id]
+    manual.append(chat_id)
+    settings["manualChatIds"] = manual
     save_memory_settings(settings)
     if excluded:
         with _db_lock:

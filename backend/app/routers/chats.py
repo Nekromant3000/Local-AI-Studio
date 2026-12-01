@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 from urllib.parse import urlsplit
 
-from .. import compaction_service, gas_store, request_snapshot
+from .. import compaction_service, gas_store, memory_retriever, request_snapshot
 from ..attachments import ATTACHMENT_SLOTS, get_attachment_bytes
 from ..compaction_service import CompactionError
 from ..config import (
@@ -29,10 +29,13 @@ from ..config import (
 from ..llm import (
     LLMError,
     append_to_last_user,
+    build_global_memory_block,
     build_grounding_metadata,
+    build_local_memory_block,
     build_messages,
     fallback_title,
     generate_chat_title,
+    insert_near_session_summary,
     iter_search_events,
     make_generated_chunks,
     prepare_truncation,
@@ -92,6 +95,9 @@ class GenerateBody(BaseModel):
 
     startIndex: int | None = None
     settings: LocalApiSettings | None = None
+    # Шаг 6.3: одноразовый (эфемерный) глобальный поиск по памяти других чатов.
+    # Флаг НЕ входит в LocalApiSettings — он не сохраняется в JSON чата.
+    useGlobalMemory: bool = False
 
 
 def _sse(event: dict[str, Any]) -> str:
@@ -451,6 +457,8 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 ("system", "System"),
                 ("depth", "Depth Reminder"),
                 ("compaction", "Сжатие / Защита"),
+                ("local_memory", "Память: сжатые сообщения чата"),
+                ("global_memory", "Память: глобальный RAG"),
                 ("url", "URL / YouTube"),
                 ("history", "История диалога"),
             ]
@@ -522,6 +530,97 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                             "Чат больше 85 000 токенов и ещё не сжат: середина убрана "
                             "(якорь + документные/закреплённые + хвост ~18K), чтобы не "
                             "переполнить окно модели. Нажмите «Сжать чат» для постоянного summary."
+                        ),
+                    ),
+                }
+            )
+
+        # --- Шаг 6.3: Query Expansion + подтяжка памяти (только в памяти запроса,
+        # в JSON чата на диске эти блоки никогда не сохраняются) ---
+        compacted_until = 0
+        try:
+            comp_record = await run_in_threadpool(compaction_service.get_compaction, chat_id)
+            compacted_until = int(comp_record.get("compactedUntilIndex") or 0)
+        except Exception:
+            compacted_until = 0
+
+        def _memory_step(scope: str, title: str, info: dict[str, Any], block: str, note: str = "") -> dict[str, Any]:
+            """Шаг Live Trace ``memory_search``: синонимы, источники, реранкер, токены."""
+            return _trace(
+                "memory_search",
+                title,
+                scope=scope,
+                queries=list(info.get("queries") or []),
+                sources=[
+                    {
+                        "chatTitle": str(source.get("chatTitle") or ""),
+                        "frameIndex": int(source.get("frameIndex") or 0),
+                        "score": float(source.get("score") or 0.0),
+                        "rerankScore": float(source.get("rerankScore") or 0.0),
+                        "vectorScore": float(source.get("vectorScore") or 0.0),
+                        "statusLabel": str(source.get("statusLabel") or ""),
+                    }
+                    for source in (info.get("results") or [])
+                ],
+                found=len(info.get("results") or []),
+                tokens=count_tokens(block) if block else 0,
+                compactedUntil=compacted_until if scope == "local" else None,
+                error=str(info.get("error") or ""),
+                note=note,
+            )
+
+        # Авто-поиск по сжатым старым сообщениям этого же чата (compacted > 0).
+        local_block = ""
+        if compacted_until > 0 and last_question:
+            local_info = await memory_retriever.retrieve_chat_local_memory(
+                chat_id, last_question, compacted_until
+            )
+            local_block = build_local_memory_block(local_info.get("results") or [])
+            if local_block:
+                insert_near_session_summary(messages, local_block)
+                context_debug["local_memory"] = {
+                    "tokens": count_tokens(local_block),
+                    "chars": len(local_block),
+                    "text": local_block,
+                }
+            yield _sse(
+                {
+                    "type": "trace_step",
+                    **_memory_step(
+                        "local",
+                        "Память: поиск по сжатым сообщениям чата",
+                        local_info,
+                        local_block,
+                        note=(
+                            f"Ищем только старые (сжатые) сообщения этого чата "
+                            f"(индексы ≤ {compacted_until}); блок вставлен рядом с <session_summary>."
+                        ),
+                    ),
+                }
+            )
+
+        # Эфемерный глобальный RAG по другим чатам — только по флагу useGlobalMemory.
+        if payload.useGlobalMemory and last_question:
+            global_info = await memory_retriever.retrieve_global_memory(last_question, chat_id)
+            global_block = build_global_memory_block(global_info.get("results") or [])
+            if global_block:
+                append_to_last_user(messages, global_block)
+                context_debug["global_memory"] = {
+                    "tokens": count_tokens(global_block),
+                    "chars": len(global_block),
+                    "text": global_block,
+                }
+            yield _sse(
+                {
+                    "type": "trace_step",
+                    **_memory_step(
+                        "global",
+                        "Память: глобальный поиск по другим чатам",
+                        global_info,
+                        global_block,
+                        note=(
+                            "Одноразовые выдержки из других чатов: изоляция роли и стиля, "
+                            "в историю чата не сохраняются."
                         ),
                     ),
                 }
