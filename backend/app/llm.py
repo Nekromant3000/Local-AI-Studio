@@ -162,6 +162,10 @@ class ThinkTagFilter:
         self.in_think = False
 
     def feed(self, text: str) -> list[tuple[str, str]]:
+        if text is None:
+            return []
+        if not isinstance(text, str):
+            text = _extract_delta_text(text)
         if not text:
             return []
         self.buffer += text
@@ -1045,7 +1049,11 @@ def normalize_python_mode(value: Any) -> str:
 
 
 def _strip_python_blocks(text: str) -> str:
-    return PYTHON_TAG_RE.sub("", text or "").strip()
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = _extract_delta_text(text)
+    return PYTHON_TAG_RE.sub("", text).strip()
 
 
 def build_python_instructions(files: list[str], mode: str) -> str:
@@ -1101,9 +1109,9 @@ def _python_report(result: dict[str, Any], attempt: int, max_attempts: int) -> s
         lines.append("Новые/изменённые файлы в рабочей папке: " + ", ".join(files))
     if result.get("success"):
         lines.append(
-            "Опирайся на этот вывод и дай финальный ответ пользоватelю обычным текстом. "
+            "Опирайся на этот вывод и дай финальный ответ пользователю обычным текстом. "
             "Снова присылай <python>…</python> только если нужны дополнительные вычисления."
-        ).replace("пользоватelю", "пользователю")
+        )
     else:
         left = max_attempts - attempt
         lines.append(
@@ -1222,8 +1230,8 @@ async def iter_completion_with_python(
                 "attempt": attempts,
                 "code": code,
                 "success": bool(result.get("success")),
-                "stdout": result.get("stdout", ""),
-                "stderr": result.get("stderr", ""),
+                "stdout": str(result.get("stdout") or ""),
+                "stderr": str(result.get("stderr") or ""),
                 "durationMs": int(result.get("durationMs") or 0),
                 "images": result.get("images") or [],
                 "outputFiles": result.get("outputFiles") or [],
@@ -1268,6 +1276,8 @@ def make_generated_chunks(
     grounding_metadata: dict[str, Any] | None = None,
     python_runs: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
+    reasoning = "" if reasoning is None else (reasoning if isinstance(reasoning, str) else _extract_delta_text(reasoning))
+    content = "" if content is None else (content if isinstance(content, str) else _extract_delta_text(content))
     result: list[dict[str, Any]] = []
     if reasoning.strip():
         text = reasoning.strip()
@@ -1474,7 +1484,7 @@ _TITLE_WRAP_CHARS = " \t\r\n\"'«»“”„`.,:;!?—–-"
 
 def clean_generated_title(value: str) -> str:
     """Нормализует название: без кавычек/точки/markdown, одна строка, ≤64 символов."""
-    text = _TITLE_FENCE_RE.sub("", (value or "").strip())
+    text = _TITLE_FENCE_RE.sub("", str(value or "").strip())
     text = _TITLE_PREFIX_RE.sub("", text)
     text = re.sub(r"\s+", " ", text.replace("\n", " ")).strip()
     text = text.strip(_TITLE_WRAP_CHARS)
@@ -1485,7 +1495,7 @@ def clean_generated_title(value: str) -> str:
 
 def fallback_title(user_text: str) -> str:
     """Запасное название из первых слов сообщения, если LLM-вызов не удался."""
-    text = re.sub(r"```.*?```", " ", user_text or "", flags=re.DOTALL)
+    text = re.sub(r"```.*?```", " ", str(user_text or ""), flags=re.DOTALL)
     text = re.sub(r"[#*_>`~\[\]()!|]+", " ", text)
     text = re.sub(r"https?://\S+", " ", text)
     words = re.findall(r"\S+", text)

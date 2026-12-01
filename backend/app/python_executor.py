@@ -174,6 +174,7 @@ def _snapshot(root: Path) -> dict[str, tuple[int, int]]:
 
 
 def _truncate(text: str) -> str:
+    text = "" if text is None else (text if isinstance(text, str) else str(text))
     if len(text) <= MAX_STDIO_CHARS:
         return text
     head = text[: MAX_STDIO_CHARS - 400]
@@ -192,6 +193,21 @@ def run_python_code(
     Блокирующий — из async-кода звать через ``asyncio.to_thread``.
     """
     started = time.monotonic()
+    # Защита от None/не-строки из ReAct-цикла: код и id чата нормализуем заранее.
+    if code is None or not str(code).strip():
+        return {
+            "success": False,
+            "stdout": "",
+            "stderr": "Пустой код: нечего выполнять.",
+            "durationMs": 0,
+            "images": [],
+            "outputFiles": [],
+            "mountedFiles": [],
+            "timedOut": False,
+            "returnCode": None,
+        }
+    code = code if isinstance(code, str) else str(code)
+    chat_id = "" if chat_id is None else str(chat_id)
     empty_files: dict[str, Any] = {}
     sandbox = sandbox_dir_for(chat_id)
     if sandbox is None:
