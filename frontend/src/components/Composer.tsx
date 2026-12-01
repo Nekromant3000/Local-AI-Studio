@@ -48,6 +48,8 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  // Шаг 6.4: одноразовый глобальный RAG-поиск по памяти других чатов.
+  const [recallMemory, setRecallMemory] = useState(false);
   const dragCounter = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -57,6 +59,7 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
     setAttachments([]);
     setUploadError(null);
     setUploading(0);
+    setRecallMemory(false);
   }, [activeId]);
 
   useEffect(() => {
@@ -140,11 +143,15 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
     const text = draftText;
     const files = attachments;
     if ((!text.trim() && !files.length) || generating) return;
+    // Одноразовый режим: флаг уходит только на это сообщение и сразу гаснет,
+    // чтобы память не тянулась в следующие отправки.
+    const useGlobalMemory = recallMemory;
+    setRecallMemory(false);
     setAttachments([]);
     setUploadError(null);
     setDraftText("");
     setExpanded(false);
-    void sendMessage(text, files, { generate });
+    void sendMessage(text, files, { generate, useGlobalMemory });
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
@@ -330,6 +337,30 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
               disabled={generating}
             >
               <ImageIcon size={16} />
+            </button>
+
+            <button
+              type="button"
+              className={clsx(
+                "ml-1 inline-flex h-8 flex-none items-center gap-1.5 rounded-lg border px-2 text-[10.5px] font-medium transition-colors",
+                recallMemory
+                  ? "border-violet-300/40 bg-violet-400/[0.14] text-violet-200 shadow-[0_0_0_1px_rgba(167,139,250,.14)_inset]"
+                  : "border-white/[0.09] bg-white/[0.03] text-ink-400 hover:border-white/15 hover:text-ink-100",
+              )}
+              onClick={() => setRecallMemory((value) => !value)}
+              disabled={generating}
+              title={
+                recallMemory
+                  ? "Глобальный поиск по памяти других чатов (RAG) включён: выдержки попадут только в это сообщение, затем кнопка выключится"
+                  : "Вспомнить релевантное из памяти других чатов (RAG) — одноразово, только для следующего сообщения"
+              }
+            >
+              <Brain
+                size={14}
+                className={clsx("flex-none", recallMemory && "text-violet-300 animate-pulse")}
+              />
+              <span className="hidden sm:inline">Вспомнить из чатов</span>
+              <span className="sm:hidden">Память</span>
             </button>
 
             <div className="ml-1 hidden items-center gap-1.5 text-[9.5px] text-ink-500 sm:flex">

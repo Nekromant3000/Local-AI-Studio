@@ -18,6 +18,8 @@ import {
 import clsx from "clsx";
 import type { DisplayTurn, GroundingMetadata } from "../types";
 import { formatDateTime } from "../lib/format";
+import { isThought } from "../lib/frames";
+import { api, extractErrorMessage } from "../lib/api";
 import { useAppStore } from "../store/useAppStore";
 import AttachmentGrid from "./AttachmentGrid";
 import CodeBlock from "./CodeBlock";
@@ -31,6 +33,7 @@ import YouTubeCards, { collectVideoIds, isHiddenYoutubeAttachment } from "./YouT
 
 interface MessageFrameProps {
   turn: DisplayTurn;
+  turns: DisplayTurn[];
   chatId: string;
 }
 
@@ -61,7 +64,7 @@ function readGrounding(metadata: GroundingMetadata | null | undefined): {
   return { sources, queries };
 }
 
-export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
+export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(turn.text);
   const [saving, setSaving] = useState(false);
@@ -83,6 +86,41 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
   const pinned = useAppStore(
     (state) => state.compaction?.pinnedIndices?.includes(turn.mainIndex) ?? false,
   );
+
+  // Шаг 6.4 — метки качества ответа для RAG (POST /api/memory/mark).
+  // frame_index считается как в бэкенде (rag_store.iter_frames): порядковый
+  // номер пользовательского вопроса (0-based, без isThought-чанков), к которому
+  // относится этот ответ модели.
+  const frameIndex = useMemo(() => {
+    if (isUser) return -1;
+    let questions = 0;
+    for (const entry of turns) {
+      for (const { index, chunk } of entry.chunks) {
+        if (index >= turn.startIndex) break;
+        if (chunk.role === "user" && !isThought(chunk)) questions += 1;
+      }
+      if (entry.startIndex >= turn.startIndex) break;
+    }
+    return Math.max(0, questions - 1);
+  }, [isUser, turn, turns]);
+
+  const setError = useAppStore((state) => state.setError);
+  const [mark, setMark] = useState<"neutral" | "verified" | "failed">("neutral");
+  const [markBusy, setMarkBusy] = useState(false);
+
+  const applyMark = async (status: "verified" | "failed") => {
+    if (markBusy || generating) return;
+    const next = mark === status ? "neutral" : status;
+    setMarkBusy(true);
+    try {
+      await api.markMemoryFrame(chatId, frameIndex, next);
+      setMark(next);
+    } catch (error) {
+      setError(`Метка памяти: ${extractErrorMessage(error)}`);
+    } finally {
+      setMarkBusy(false);
+    }
+  };
 
   const mainChunk = turn.chunks.find((entry) => entry.index === turn.mainIndex)?.chunk;
   // YouTube-видео сообщения считаем один раз: по ним рисуются карточки, а
@@ -206,6 +244,46 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
       >
         📌 {pinned ? "Закреплено" : "Закрепить"}
       </button>
+      {!isUser ? (
+        <button
+          type="button"
+          className={clsx(
+            "chip !py-0.5 text-[9px] transition-colors",
+            mark === "verified"
+              ? "!border-emerald-300/30 !bg-emerald-300/[0.1] text-emerald-200"
+              : "text-ink-500 hover:text-ink-200",
+          )}
+          onClick={() => void applyMark("verified")}
+          disabled={markBusy || generating}
+          title={
+            mark === "verified"
+              ? "Ответ помечен как рабочее решение: его фрагменты получают вес в глобальном поиске (RAG). Нажмите, чтобы снять метку"
+              : "✅ Рабочее решение — фрагменты этого ответа получат вес в глобальном поиске (RAG)"
+          }
+        >
+          ✅
+        </button>
+      ) : null}
+      {!isUser ? (
+        <button
+          type="button"
+          className={clsx(
+            "chip !py-0.5 text-[9px] transition-colors",
+            mark === "failed"
+              ? "!border-rose-400/30 !bg-rose-400/[0.1] text-rose-200"
+              : "text-ink-500 hover:text-ink-200",
+          )}
+          onClick={() => void applyMark("failed")}
+          disabled={markBusy || generating}
+          title={
+            mark === "failed"
+              ? "Ответ помечен как неудачная попытка: его фрагменты полностью исключены из глобального поиска (RAG). Нажмите, чтобы снять метку"
+              : "❌ Неудачная попытка — фрагменты этого ответа будут исключены из глобального поиска (RAG)"
+          }
+        >
+          ❌
+        </button>
+      ) : null}
     </div>
   );
 

@@ -377,7 +377,7 @@ export default function ChatWorkspace() {
               <div className="mx-auto w-full max-w-4xl px-3 py-5 sm:px-5 sm:py-6">
                 <div className="space-y-4 sm:space-y-5">
                   {turns.map((turn) => (
-                    <MessageFrame key={turn.id} turn={turn} chatId={doc.id} />
+                    <MessageFrame key={turn.id} turn={turn} turns={turns} chatId={doc.id} />
                   ))}
                   {streaming ? <StreamingMessage /> : null}
                 </div>

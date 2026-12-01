@@ -50,10 +50,13 @@ export default function CompactionModal({ open, onClose }: CompactionModalProps)
     [agreementsText],
   );
 
+  // Сравниваем исходный текст textarea с исходными пунктами договора:
+  // любое реальное изменение (в том числе пробелы и пустые строки) активирует «Сохранить».
+  const agreementsTextRaw = (compaction?.agreements ?? []).join("\n");
   const dirty =
     summary !== (compaction?.summary ?? "") ||
     styleAndRules !== (compaction?.styleAndRules ?? "") ||
-    agreements.join("\n") !== (compaction?.agreements ?? []).join("\n");
+    agreementsText !== agreementsTextRaw;
 
   const hasRecord = Boolean(compaction?.exists);
 

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
   Clock,
+  Database,
   FolderOpen,
   Loader2,
   MessageSquare,
@@ -18,6 +19,7 @@ import {
 import clsx from "clsx";
 import type { ChatSummary } from "../types";
 import { formatRelativeDate, stripMarkdown, truncate } from "../lib/format";
+import { api, extractErrorMessage, type MemoryStatus } from "../lib/api";
 import { useAppStore } from "../store/useAppStore";
 import ConfirmDialog from "./ConfirmDialog";
 import Modal from "./Modal";
@@ -108,6 +110,89 @@ function ChatRow({
       >
         <Trash2 size={12} />
       </button>
+    </div>
+  );
+}
+
+/** Шаг 6.4 — плашка управления глобальной базой памяти (RAG) в нижней части сайдбара. */
+function MemoryIndexPanel() {
+  const setNotice = useAppStore((state) => state.setNotice);
+  const setError = useAppStore((state) => state.setError);
+  const [status, setStatus] = useState<MemoryStatus | null>(null);
+  const [reindexing, setReindexing] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getMemoryStatus()
+      .then((res) => {
+        if (!cancelled) setStatus(res);
+      })
+      .catch(() => {
+        // статус не критичен: панель просто покажет «—»
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleReindex = async () => {
+    if (reindexing) return;
+    setReindexing(true);
+    try {
+      const res = await api.reindexMemory();
+      const fresh = await api.getMemoryStatus();
+      setStatus(fresh);
+      setNotice(
+        `База памяти: обновлено ${res.indexedChats} чатов (${res.indexedChunks} чанков) за ${(
+          res.tookMs / 1000
+        ).toFixed(1)} с`,
+      );
+    } catch (error) {
+      setError(`Индексация памяти: ${extractErrorMessage(error)}`);
+    } finally {
+      setReindexing(false);
+    }
+  };
+
+  return (
+    <div className="flex-none border-t border-white/[0.06] px-3.5 py-2.5">
+      <div className="flex items-center gap-2">
+        <Database size={13} className="flex-none text-sky-300/80" />
+        <span className="section-title">База памяти (RAG)</span>
+        <button
+          type="button"
+          className="btn btn-secondary ml-auto !py-1 text-[10px]"
+          onClick={() => void handleReindex()}
+          disabled={reindexing}
+          title="Инкрементальная индексация всех чатов в локальную базу (SQLite FTS5 + векторы)"
+        >
+          {reindexing ? <Loader2 size={11} className="spin" /> : <RefreshCw size={11} />}
+          {reindexing ? "Индексирую…" : "Индексировать"}
+        </button>
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[9.5px] text-ink-500">
+        {status ? (
+          <>
+            <span>Чатов: {status.indexedChats}</span>
+            <span>· Чанков: {status.totalChunks}</span>
+            {status.excludedChatIds.length ? (
+              <span title="Чаты, исключённые из общей памяти">
+                · вне базы: {status.excludedChatIds.length}
+              </span>
+            ) : null}
+            {status.verifiedChunks || status.failedChunks ? (
+              <span title="Метки качества ответов ✅/❌">
+                · ✅{status.verifiedChunks} ❌{status.failedChunks}
+              </span>
+            ) : null}
+          </>
+        ) : (
+          <span className={reindexing ? "" : "italic"}>
+            {reindexing ? "Индексация…" : "Статус недоступен"}
+          </span>
+        )}
+      </div>
     </div>
   );
 }
@@ -344,6 +429,8 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
           </div>
         )}
       </div>
+
+      <MemoryIndexPanel />
 
       <div className="flex-none border-t border-white/[0.06] px-3.5 py-2.5">
         <div className="flex items-center gap-2 text-[9px] text-ink-500">

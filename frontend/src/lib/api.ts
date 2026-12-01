@@ -213,6 +213,37 @@ export const api = {
     });
   },
 
+  // ─── Глобальная база памяти чатов (RAG, Шаг 6.4) ─────────────────────────
+  // GET /api/memory/status — счётчики базы и чёрный список;
+  // POST /reindex — инкрементальная индексация; POST /exclude — чат вне базы;
+  // POST /mark — метка качества ответа ✅/❌/neutral.
+
+  getMemoryStatus(): Promise<MemoryStatus> {
+    return request<MemoryStatus>(`/memory/status`);
+  },
+
+  reindexMemory(): Promise<MemoryReindexResult> {
+    return request<MemoryReindexResult>(`/memory/reindex`, { method: "POST" });
+  },
+
+  setMemoryExcluded(chatId: string, excluded: boolean): Promise<MemoryExcludeResult> {
+    return request<MemoryExcludeResult>(`/memory/exclude`, {
+      method: "POST",
+      body: JSON.stringify({ chat_id: chatId, excluded }),
+    });
+  },
+
+  markMemoryFrame(
+    chatId: string,
+    frameIndex: number,
+    status: FrameMarkStatus,
+  ): Promise<{ ok: boolean; chatId: string; frameIndex: number; status: FrameMarkStatus }> {
+    return request(`/memory/mark`, {
+      method: "POST",
+      body: JSON.stringify({ chat_id: chatId, frame_index: frameIndex, status }),
+    });
+  },
+
   getSettings(): Promise<SettingsResponse> {
     return request<SettingsResponse>(`/settings`);
   },
@@ -458,13 +489,51 @@ export interface LocalAssetItem {
   isText: boolean;
 }
 
+/** Метка качества ответа в базе памяти: ✅ рабочее решение / ❌ неудачная попытка. */
+export type FrameMarkStatus = "neutral" | "verified" | "failed";
+
+export interface MemoryStatus {
+  indexedChats: number;
+  totalChunks: number;
+  embeddedChunks: number;
+  verifiedChunks: number;
+  failedChunks: number;
+  excludedChatIds: string[];
+  embeddingModel: string;
+  rerankerModel: string;
+  dbPath: string;
+}
+
+export interface MemoryReindexResult {
+  indexedChats: number;
+  skippedChats: number;
+  removedChats: number;
+  indexedChunks: number;
+  failedChats: string[];
+  autoExcludedChats: string[];
+  embeddingModel: string;
+  tookMs: number;
+}
+
+export interface MemoryExcludeResult {
+  ok: boolean;
+  chatId: string;
+  excluded: boolean;
+  excludedChatIds: string[];
+}
+
 export interface StreamCallbacks {
   onEvent: (event: GenerateEvent) => void;
 }
 
 export async function streamGenerate(
   chatId: string,
-  payload: { startIndex: number | null; settings: LocalApiSettings },
+  payload: {
+    startIndex: number | null;
+    settings: LocalApiSettings;
+    /** Шаг 6.4: одноразовый глобальный RAG-поиск по памяти других чатов. */
+    useGlobalMemory?: boolean;
+  },
   callbacks: StreamCallbacks,
   signal?: AbortSignal,
 ): Promise<void> {

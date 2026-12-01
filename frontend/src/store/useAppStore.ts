@@ -141,9 +141,9 @@ interface AppState {
   sendMessage: (
     text: string,
     attachments: PendingAttachment[],
-    options?: { generate?: boolean },
+    options?: { generate?: boolean; useGlobalMemory?: boolean },
   ) => Promise<void>;
-  regenerateFrom: (startIndex: number) => Promise<void>;
+  regenerateFrom: (startIndex: number, options?: { useGlobalMemory?: boolean }) => Promise<void>;
   stopGeneration: () => void;
   refreshActive: () => Promise<void>;
 }
@@ -1116,10 +1116,13 @@ export const useAppStore = create<AppState>()((set, get) => ({
       void get().refreshTokens();
       return;
     }
-    await get().regenerateFrom(oldLength + newChunks.length - 1);
+    // Шаг 6.4: флаг useGlobalMemory одноразовый — только на эту генерацию.
+    await get().regenerateFrom(oldLength + newChunks.length - 1, {
+      useGlobalMemory: Boolean(options?.useGlobalMemory),
+    });
   },
 
-  regenerateFrom: async (startIndex) => {
+  regenerateFrom: async (startIndex, options) => {
     const doc = get().doc;
     if (!doc) return;
     if (get().generating) return;
@@ -1160,7 +1163,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     try {
       await streamGenerate(
         chatId,
-        { startIndex, settings },
+        { startIndex, settings, useGlobalMemory: Boolean(options?.useGlobalMemory) },
         {
           onEvent: (event: GenerateEvent) => {
             if (event.type === "start") {

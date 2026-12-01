@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Brain,
   Check,
   Cloud,
   CloudOff,
@@ -13,6 +14,7 @@ import {
   Zap,
 } from "lucide-react";
 import clsx from "clsx";
+import { api, extractErrorMessage } from "../lib/api";
 import { useAppStore } from "../store/useAppStore";
 import ConfirmDialog from "./ConfirmDialog";
 import RequestInspectorModal from "./RequestInspectorModal";
@@ -118,6 +120,80 @@ function TraceRequestButton() {
         liveSteps={steps.length ? steps : null}
       />
     </>
+  );
+}
+
+/**
+ * Шаг 6.4 — переключатель «Исключить из общей памяти» (POST /api/memory/exclude).
+ * Ручной чёрный список RAG: исключённый чат вычёркивается из базы и больше
+ * не участвует в глобальном поиске «Вспомнить из чатов».
+ */
+function MemoryExcludeToggle() {
+  const doc = useAppStore((state) => state.doc);
+  const setNotice = useAppStore((state) => state.setNotice);
+  const setError = useAppStore((state) => state.setError);
+  const [excluded, setExcluded] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const id = doc?.id;
+    setExcluded(false);
+    if (!id) return;
+    let cancelled = false;
+    void api
+      .getMemoryStatus()
+      .then((res) => {
+        if (!cancelled) setExcluded(res.excludedChatIds.includes(id));
+      })
+      .catch(() => {
+        // без статуса базы кнопка просто остаётся в нейтральном состоянии
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [doc?.id]);
+
+  const toggle = async () => {
+    if (!doc || busy) return;
+    setBusy(true);
+    try {
+      const res = await api.setMemoryExcluded(doc.id, !excluded);
+      setExcluded(res.excluded);
+      setNotice(
+        res.excluded
+          ? "Чат исключён из общей памяти (RAG) — его чанки удалены из базы"
+          : "Чат возвращён в общую память — он попадёт в базу после «Индексировать» в сайдбаре",
+      );
+    } catch (error) {
+      setError(`Общая память: ${extractErrorMessage(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!doc) return null;
+  return (
+    <button
+      type="button"
+      className={clsx(
+        "icon-btn !w-auto shrink-0 !gap-1.5 whitespace-nowrap rounded-full border px-2.5",
+        excluded
+          ? "border-amber-300/25 bg-amber-300/[0.07] !text-amber-200"
+          : "border-white/[0.08] bg-white/[0.03] text-ink-400 hover:!text-white",
+      )}
+      onClick={() => void toggle()}
+      disabled={busy}
+      title={
+        excluded
+          ? "Этот чат исключён из общей памяти (RAG) и не участвует в глобальном поиске. Нажмите, чтобы вернуть его в базу"
+          : "Исключить этот чат из общей памяти (RAG) — например, чаты-архитекторы промптов"
+      }
+    >
+      {busy ? <Loader2 size={12} className="spin" /> : <Brain size={12} className="flex-none" />}
+      <span className="hidden whitespace-nowrap text-[10px] font-medium sm:inline">
+        {excluded ? "Вне памяти" : "В памяти"}
+      </span>
+    </button>
   );
 }
 
@@ -290,6 +366,7 @@ export default function ChatHeader({
           {doc ? (
             <>
               <SaveIndicator />
+              <MemoryExcludeToggle />
               <TraceRequestButton />
               {dirty && !generating ? (
                 <button
