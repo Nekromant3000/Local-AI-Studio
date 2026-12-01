@@ -23,6 +23,8 @@ import type {
   LocalApiSettings,
   ModelInfo,
   PendingAttachment,
+  PythonMode,
+  PythonRun,
   SearchProgress,
   StreamingState,
   ThinkingLevel,
@@ -33,6 +35,13 @@ import type {
 } from "../types";
 
 const LAST_CHAT_KEY = "local-ai-studio:last-chat";
+// Шаг 7.2: режим Python-песочницы — локальное предпочтение UI (по умолчанию «auto»).
+const PYTHON_MODE_KEY = "local-ai-studio:python-mode";
+
+function readPythonMode(): PythonMode {
+  const value = localStorage.getItem(PYTHON_MODE_KEY);
+  return value === "always" || value === "off" ? value : "auto";
+}
 
 type SaveState = "idle" | "saving" | "saved" | "error";
 
@@ -69,6 +78,10 @@ interface AppState {
   draftText: string;
   uploadQueue: File[];
   isHistoryOpen: boolean;
+
+  // ── Python-песочница (Шаг 7.2) ──
+  pythonMode: PythonMode;
+  setPythonMode: (mode: PythonMode) => void;
 
   bootstrap: () => Promise<void>;
   loadChats: (refresh?: boolean) => Promise<void>;
@@ -346,6 +359,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
   draftText: "",
   uploadQueue: [],
   isHistoryOpen: false,
+  pythonMode: readPythonMode(),
+  setPythonMode: (mode) => {
+    localStorage.setItem(PYTHON_MODE_KEY, mode);
+    set({ pythonMode: mode });
+  },
 
   bootstrap: async () => {
     set({ loadingChats: true, error: null });
@@ -1157,13 +1175,19 @@ export const useAppStore = create<AppState>()((set, get) => ({
         cutoffIndex: cutoff,
         removedCount: 0,
         search: null,
+        pythonRuns: [],
       },
     });
 
     try {
       await streamGenerate(
         chatId,
-        { startIndex, settings, useGlobalMemory: Boolean(options?.useGlobalMemory) },
+        {
+          startIndex,
+          settings,
+          useGlobalMemory: Boolean(options?.useGlobalMemory),
+          pythonMode: get().pythonMode,
+        },
         {
           onEvent: (event: GenerateEvent) => {
             if (event.type === "start") {
@@ -1245,6 +1269,40 @@ export const useAppStore = create<AppState>()((set, get) => ({
                   search = { ...prev, phase: "error", message: event.message };
                 }
                 return { streaming: { ...state.streaming, search } };
+              });
+              return;
+            }
+            if (event.type === "python_start") {
+              set((state) => {
+                if (!state.streaming) return {};
+                const run: PythonRun = {
+                  attempt: event.attempt,
+                  code: event.code,
+                  success: false,
+                  stdout: "",
+                  stderr: "",
+                  durationMs: 0,
+                  images: [],
+                  outputFiles: [],
+                  running: true,
+                };
+                return {
+                  streaming: { ...state.streaming, pythonRuns: [...state.streaming.pythonRuns, run] },
+                };
+              });
+              return;
+            }
+            if (event.type === "python_result") {
+              set((state) => {
+                if (!state.streaming) return {};
+                const { type, ...run } = event;
+                const prev = state.streaming.pythonRuns;
+                const idx = prev.findIndex((r) => r.attempt === run.attempt);
+                const pythonRuns =
+                  idx >= 0
+                    ? prev.map((r, i) => (i === idx ? { ...r, ...run, running: false } : r))
+                    : [...prev, { ...run, running: false }];
+                return { streaming: { ...state.streaming, pythonRuns } };
               });
               return;
             }

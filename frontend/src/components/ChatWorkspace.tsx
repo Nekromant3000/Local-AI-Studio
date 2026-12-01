@@ -286,7 +286,7 @@ export default function ChatWorkspace() {
       const frame = requestAnimationFrame(() => scrollToBottom());
       return () => cancelAnimationFrame(frame);
     }
-  }, [streaming?.content.length, streaming?.reasoning.length]);
+  }, [streaming?.content.length, streaming?.reasoning.length, streaming?.pythonRuns.length]);
 
   useEffect(() => {
     if (loadingDoc) stickRef.current = true;

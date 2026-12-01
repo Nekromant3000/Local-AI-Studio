@@ -20,6 +20,7 @@ import {
   Search,
   Send,
   Sparkles,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -27,7 +28,7 @@ import clsx from "clsx";
 import { api, extractErrorMessage } from "../lib/api";
 import { useAppStore, useLocalSettings } from "../store/useAppStore";
 import { formatNumber } from "../lib/format";
-import type { SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
+import type { PythonMode, SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
 import CompactionModal from "./CompactionModal";
 import Modal from "./Modal";
 
@@ -72,8 +73,21 @@ const SEARCH_MODE_OPTIONS: Array<{ value: SearchMode; label: string; hint: strin
   },
 ];
 
-const SEARCH_PROVIDER_OPTIONS: Array<{ value: SearchProvider; label: string }> = [
-  { value: "ddgs", label: "DuckDuckGo (без ключа)" },
+const PYTHON_MODE_OPTIONS: Array<{ value: PythonMode; label: string; hint: string }> = [
+  {
+    value: "auto",
+    label: "Авто",
+    hint: "Модель сама решает, когда нужен Python: код выполняется в изолированной песочнице",
+  },
+  {
+    value: "always",
+    label: "Всегда",
+    hint: "Модель обязана писать и выполнять Python-код перед каждым ответом",
+  },
+  { value: "off", label: "Выкл", hint: "Без Python-песочницы: код не выполняется" },
+];
+
+const SEARCH_PROVIDER_OPTIONS: Array<{ value: SearchProvider; label: string }> = [  { value: "ddgs", label: "DuckDuckGo (без ключа)" },
   { value: "searxng", label: "SearXNG" },
   { value: "brave", label: "Brave Search" },
   { value: "tavily", label: "Tavily" },
@@ -139,6 +153,8 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const hasBraveApiKey = useAppStore((state) => state.settings.hasBraveApiKey);
   const hasTavilyApiKey = useAppStore((state) => state.settings.hasTavilyApiKey);
   const updateGlobalSettings = useAppStore((state) => state.updateGlobalSettings);
+  const pythonMode = useAppStore((state) => state.pythonMode);
+  const setPythonMode = useAppStore((state) => state.setPythonMode);
   const compaction = useAppStore((state) => state.compaction);
   const compactionLoading = useAppStore((state) => state.compactionLoading);
   const compactNow = useAppStore((state) => state.compactNow);
@@ -1218,6 +1234,45 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 </div>
               </div>
             ) : null}
+          </div>
+        </Section>
+
+        <Section title="Выполнение кода (Python)" icon={<Terminal size={12} />}>
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-3 rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[10.5px] text-ink-200">
+                  <Terminal size={11} className="text-emerald-300" />
+                  Python-песочница
+                </div>
+                <div className="mt-0.5 text-[9px] text-ink-500">
+                  Код из ответов модели выполняется в изолированном контейнере: stdout, stderr,
+                  графики matplotlib и файлы на скачивание.
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Режим
+              </label>
+              <div className="flex flex-wrap gap-1">
+                {PYTHON_MODE_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    title={option.hint}
+                    className={clsx("chip py-0.5 text-[9.5px]", {
+                      "border-emerald-300/40 bg-emerald-400/10 text-emerald-200":
+                        pythonMode === option.value,
+                    })}
+                    onClick={() => setPythonMode(option.value)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         </Section>
 

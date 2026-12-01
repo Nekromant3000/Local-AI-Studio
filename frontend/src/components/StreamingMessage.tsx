@@ -13,6 +13,7 @@ import { formatElapsed } from "../lib/format";
 import { useAppStore } from "../store/useAppStore";
 import type { SearchProgress } from "../types";
 import MarkdownView from "./MarkdownView";
+import PythonRunFrames from "./PythonRunFrames";
 
 function searchStatusLabel(search: SearchProgress): string {
   const deep = search.mode === "deep";
@@ -33,6 +34,7 @@ function searchStatusLabel(search: SearchProgress): string {
 
 export default function StreamingMessage() {
   const streaming = useAppStore((state) => state.streaming);
+  const activeId = useAppStore((state) => state.activeId);
   const stopGeneration = useAppStore((state) => state.stopGeneration);
   const [thinkingOpen, setThinkingOpen] = useState(true);
   const [, setTick] = useState(0);
@@ -137,6 +139,11 @@ export default function StreamingMessage() {
               </div>
             ) : null}
           </div>
+        ) : null}
+
+        {/* Шаг 7.2: живые запуски Python — строго до текста ответа модели */}
+        {streaming.pythonRuns.length ? (
+          <PythonRunFrames runs={streaming.pythonRuns} chatId={activeId ?? undefined} />
         ) : null}
 
         {hasContent ? (

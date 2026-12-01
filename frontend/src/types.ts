@@ -103,6 +103,8 @@ export interface Chunk {
   grounding?: unknown;
   groundingMetadata?: GroundingMetadata | null;
   citations?: unknown[];
+  /** Шаг 7.2: запуски Python-песочницы этого ответа (пишет бэкенд, см. make_generated_chunks). */
+  pythonRuns?: PythonRun[];
   [key: string]: unknown;
 }
 
@@ -274,6 +276,32 @@ export interface RequestSnapshot {
 export type ThinkingLevel = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "EXTRA_HIGH";
 
 export type SearchMode = "auto" | "always" | "deep";
+
+/** Шаг 7.2: режим Python-песочницы (эфемерный, как useGlobalMemory, в JSON чата не пишется). */
+export type PythonMode = "auto" | "always" | "off";
+
+/** Файл, созданный/изменённый скриптом в песочнице (скачивание через /api/sandbox/{chatId}/{name}). */
+export interface SandboxOutputFile {
+  name: string;
+  size?: number;
+  url?: string;
+}
+
+/** Один запуск Python-скрипта из pythonRuns (События SSE python_start/python_result, Шаг 7.1). */
+export interface PythonRun {
+  attempt: number;
+  code: string;
+  success: boolean;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  /** base64 PNG-графики (plt.show() → __chart_NNN.png). */
+  images: string[];
+  outputFiles: SandboxOutputFile[];
+  timedOut?: boolean;
+  /** Живой статус генерации: true — код уже виден, результат ещё не пришёл. */
+  running?: boolean;
+}
 
 export type SearchProvider = "ddgs" | "searxng" | "brave" | "tavily";
 
@@ -510,6 +538,19 @@ export interface TraceStepEvent extends TraceStep {
   type: "trace_step";
 }
 
+/** Шаг 7.2: модель прислала <python>-блок, код отправлен в песочницу (код уже виден в UI). */
+export interface PythonStartEvent {
+  type: "python_start";
+  attempt: number;
+  maxAttempts: number;
+  code: string;
+}
+
+/** Шаг 7.2: завершение запуска — вывод/графики/файлы того же запуска. */
+export interface PythonResultEvent extends PythonRun {
+  type: "python_result";
+}
+
 export interface GenerateDeltaEvent {
   type: "reasoning_delta" | "content_delta";
   text: string;
@@ -549,7 +590,9 @@ export type GenerateEvent =
   | SearchRoundEvent
   | SearchDoneEvent
   | SearchErrorEvent
-  | TraceStepEvent;
+  | TraceStepEvent
+  | PythonStartEvent
+  | PythonResultEvent;
 
 export interface DisplayTurn {
   id: string;
@@ -597,6 +640,8 @@ export interface StreamingState {
   cutoffIndex: number;
   removedCount: number;
   search: SearchProgress | null;
+  /** Шаг 7.2: живые запуски Python-песочницы текущей генерации (python_start/python_result). */
+  pythonRuns: PythonRun[];
 }
 
 export type TraceSnapshot = { key: string; steps: TraceStep[] };

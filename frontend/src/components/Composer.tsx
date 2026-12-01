@@ -11,6 +11,7 @@ import {
   Save,
   Send,
   Square,
+  Terminal,
   X,
 } from "lucide-react";
 import clsx from "clsx";
@@ -31,6 +32,12 @@ const THINKING_BADGE_LABEL: Record<string, string> = {
   EXTRA_HIGH: "Extra High",
 };
 
+const PYTHON_BADGE_LABEL: Record<string, string> = {
+  auto: "Авто",
+  always: "Всегда",
+  off: "Выкл",
+};
+
 export default function Composer({ onOpenSettings }: ComposerProps) {
   const draftText = useAppStore((state) => state.draftText);
   const setDraftText = useAppStore((state) => state.setDraftText);
@@ -42,6 +49,7 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   const uploadQueue = useAppStore((state) => state.uploadQueue);
   const clearUploadQueue = useAppStore((state) => state.clearUploadQueue);
   const settings = useLocalSettings();
+  const pythonMode = useAppStore((state) => state.pythonMode);
 
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [uploading, setUploading] = useState(0);
@@ -370,6 +378,18 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
                   Мышление · {THINKING_BADGE_LABEL[settings.thinkingLevel] ?? settings.thinkingLevel} · 65536
                 </span>
               ) : null}
+              <span
+                className={clsx(
+                  "badge",
+                  pythonMode === "off"
+                    ? "border-white/10 bg-white/[0.04] text-ink-500"
+                    : "border-emerald-300/20 bg-emerald-300/[0.06] text-emerald-200",
+                )}
+                title="Режим выполнения Python-кода в песочнице (настраивается в правой панели)"
+              >
+                <Terminal size={10} />
+                Python · {PYTHON_BADGE_LABEL[pythonMode] ?? pythonMode}
+              </span>
               {tokenStats ? (
                 <span title="Приблизительный размер текущего контекста">
                   {tokenStats.total.toLocaleString("ru-RU")} ток.

@@ -6,6 +6,7 @@ import type {
   GenerateEvent,
   LocalApiSettings,
   ModelInfo,
+  PythonMode,
   RequestSnapshot,
   SettingsResponse,
   SystemPreset,
@@ -533,6 +534,8 @@ export async function streamGenerate(
     settings: LocalApiSettings;
     /** Шаг 6.4: одноразовый глобальный RAG-поиск по памяти других чатов. */
     useGlobalMemory?: boolean;
+    /** Шаг 7.2: режим Python-песочницы (auto|always|off), эфемерный, вне runSettings. */
+    pythonMode?: PythonMode;
   },
   callbacks: StreamCallbacks,
   signal?: AbortSignal,

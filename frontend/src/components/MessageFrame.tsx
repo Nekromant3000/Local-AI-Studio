@@ -26,6 +26,7 @@ import CodeBlock from "./CodeBlock";
 import ConfirmDialog from "./ConfirmDialog";
 import CopyButton from "./CopyButton";
 import MarkdownView, { type CitationSource } from "./MarkdownView";
+import PythonRunFrames from "./PythonRunFrames";
 import RequestInspectorModal from "./RequestInspectorModal";
 import ThinkingBlock from "./ThinkingBlock";
 import UrlContextChips from "./UrlContextChips";
@@ -353,6 +354,10 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
   // фреймами над текстом; у model остаются внутри, но вертикальным столбиком).
   const textBody = (
     <>
+      {mainChunk?.pythonRuns?.length ? (
+        <PythonRunFrames runs={mainChunk.pythonRuns} chatId={chatId} />
+      ) : null}
+
       {mainChunk?.executableCode?.code ? (
         <CodeBlock
           code={mainChunk.executableCode.code}
