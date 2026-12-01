@@ -28,7 +28,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .attachments import ATTACHMENT_SLOTS
+from .attachments import ATTACHMENT_SLOTS, IMAGE_SLOTS
 from .config import DATA_DIR, load_settings
 from .gas_store import load_raw, resolve_path
 from .llm import stream_completion
@@ -37,12 +37,23 @@ from .utils import atomic_write_json, chat_id_decode, utc_now_iso
 
 COMPACT_DIR = DATA_DIR / "compaction"
 
+# Жёсткий бюджет одного запроса сжимателя: системный промпт + предыдущий
+# summary/agreements/style + порция середины. Гарантированно влезает в окно
+# даже малых моделей (131k) и исключает 400 «prompt leaves no room».
+MAX_COMPACT_PROMPT_TOKENS = 45_000
+# Запас на служебные переводы строк шаблона промпта.
+_PROMPT_SAFETY_MARGIN = 256
+
 # Якорь начала и горячий хвост — сообщения, которые никогда не сжимаются.
 ANCHOR_MESSAGES = 2
 HOT_TAIL_MESSAGES = 8
 
 # chat_id — base64url без паддинга; дополнительно страхуемся от path traversal.
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+
+# Сырые base64-изображения в тексте: data-URI целиком и длинные blob'ы.
+_DATA_URI_RE = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
+_BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/]{512,}={0,2}")
 
 DOCUMENT_SLOTS = ("driveDocument", "inlineFile")
 
@@ -272,20 +283,102 @@ _SYSTEM_PROMPT = (
 )
 
 
+def _strip_image_payloads(text: str) -> str:
+    """Убирает из текста сырые base64-изображения (data-URI и длинные blob'ы).
+
+    Описание картинки уже есть в ответах модели, поэтому в запросе сжатия
+    достаточно короткой пометки — это экономит сотни тысяч токенов.
+    """
+    if not text:
+        return ""
+    text = _DATA_URI_RE.sub("[Изображение]", text)
+    return _BASE64_BLOB_RE.sub("[Изображение]", text)
+
+
+def _message_body(chunk: dict[str, Any]) -> str:
+    text = _strip_image_payloads(str(chunk.get("text") or "").strip())
+    if text:
+        return text
+    if any(slot in chunk for slot in IMAGE_SLOTS):
+        return "[Изображение]"
+    return "(текст сообщения пуст, есть вложение)"
+
+
+def _render_middle_message(
+    index: int, chunk: dict[str, Any], body: str | None = None
+) -> str:
+    """Строка сообщения для промпта сжимателя (картинки — только пометкой)."""
+    role = str(chunk.get("role") or "user")
+    marks = [
+        "[Изображение]" if slot in IMAGE_SLOTS else slot
+        for slot in ATTACHMENT_SLOTS
+        if slot in chunk
+    ]
+    suffix = f" [вложения: {', '.join(marks)}]" if marks else ""
+    body = _message_body(chunk) if body is None else body
+    return f"[#{index} {role}]{suffix}\n{body}"
+
+
+def _truncate_to_tokens(text: str, limit: int) -> str:
+    """Сжимает текст до лимита токенов (для гигантских одиночных сообщений)."""
+    if limit <= 0 or not text:
+        return ""
+    tokens = count_tokens(text)
+    if tokens <= limit:
+        return text
+    cut = text[: max(1, int(len(text) * limit / max(tokens, 1)))]
+    while count_tokens(cut) > limit and len(cut) > 1:
+        cut = cut[: max(1, int(len(cut) * 0.9))]
+    return cut.rstrip() + " …"
+
+
+def _next_batch(
+    record: dict[str, Any],
+    pending: list[tuple[int, dict[str, Any]]],
+    attachments: list[str],
+) -> list[tuple[int, dict[str, Any]]]:
+    """Откусывает от ``pending`` очередную порцию под бюджет промпта.
+
+    Бюджет считается по ТЕКУЩЕМУ record (summary/agreements/style уже
+    накопленные), поэтому каждый реальный запрос сжимателя гарантированно
+    не превышает ``MAX_COMPACT_PROMPT_TOKENS``.
+    """
+    overhead = count_tokens(_SYSTEM_PROMPT) + count_tokens(
+        _build_llm_prompt(record, [], attachments)
+    )
+    budget = max(0, MAX_COMPACT_PROMPT_TOKENS - overhead - _PROMPT_SAFETY_MARGIN)
+    batch: list[tuple[int, dict[str, Any]]] = []
+    used = 0
+    while pending:
+        index, chunk = pending[0]
+        line_tokens = count_tokens(_render_middle_message(index, chunk))
+        if batch:
+            line_tokens += 2  # разделитель "\n\n" между сообщениями
+            if used + line_tokens > budget:
+                break
+        elif line_tokens > budget:
+            # Одиночное сообщение больше всего бюджета: обрезаем его текст.
+            pending.pop(0)
+            header_tokens = count_tokens(_render_middle_message(index, chunk, body=""))
+            room = max(0, budget - header_tokens - 8)
+            truncated = _truncate_to_tokens(_message_body(chunk), room)
+            batch.append(
+                (index, {"role": str(chunk.get("role") or "user"), "text": truncated})
+            )
+            break
+        batch.append(pending.pop(0))
+        used += line_tokens
+    return batch
+
+
 def _build_llm_prompt(
     record: dict[str, Any],
     middle: list[tuple[int, dict[str, Any]]],
     attachments: list[str],
 ) -> str:
-    lines: list[str] = []
-    for index, chunk in middle:
-        role = str(chunk.get("role") or "user")
-        text = str(chunk.get("text") or "").strip()
-        marks = [slot for slot in ATTACHMENT_SLOTS if slot in chunk]
-        suffix = f" [вложения: {', '.join(marks)}]" if marks else ""
-        body = text or "(текст сообщения пуст, есть вложение)"
-        lines.append(f"[#{index} {role}]{suffix}\n{body}")
-    dialogue = "\n\n".join(lines)
+    dialogue = "\n\n".join(
+        _render_middle_message(index, chunk) for index, chunk in middle
+    )
     has_documents = bool(attachments)
     style_task = (
         "В чате есть прикреплённые документы/образцы текстов. Извлеки из диалога "
@@ -372,11 +465,16 @@ def _merge_agreements(old: list[str], new: Any) -> list[str]:
 
 
 async def compact_chat(chat_id: str) -> dict[str, Any]:
-    """Одно запрос к локальному LLM: обновляет summary, пополняет agreements и
-    (при наличии вложений/образцов) дополняет styleAndRules.
+    """Последовательные запросы к локальному LLM: обновляют summary, пополняют
+    agreements и (при наличии вложений/образцов) дополняют styleAndRules.
 
     Берёт сообщения между Якорем (первые 2 сообщения) и Горячим хвостом
-    (последние 8 сообщений), исключая закреплённые. Оригинальный чат не меняется.
+    (последние 8 сообщений), исключая закреплённые. Середина отправляется
+    порциями (батчами): каждый батч вместе с текущим summary и системным
+    промптом гарантированно <= ``MAX_COMPACT_PROMPT_TOKENS``, сырые
+    base64-изображения в запрос не попадают ([Изображение]). Каждый следующий
+    батч работает уже с накопленным результатом, поэтому договорённости и
+    правила не теряются. Оригинальный чат не меняется.
     """
     raw = load_raw(chat_id)
     chunks = raw.get("chunkedPrompt", {}).get("chunks", [])
@@ -404,25 +502,34 @@ async def compact_chat(chat_id: str) -> dict[str, Any]:
         )
 
     attachments = _chat_attachments(raw)
-    prompt = _build_llm_prompt(record, middle, attachments)
-    answer = await _ask_llm(
-        [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ]
-    )
-    data = _parse_llm_json(answer)
-
-    new_summary = str(data.get("summary") or "").strip()
-    record["summary"] = new_summary or record["summary"]
-    record["agreements"] = _merge_agreements(record["agreements"], data.get("agreements"))
-    new_style = str(data.get("styleAndRules") or "").strip()
-    if new_style:
-        record["styleAndRules"] = (
-            f"{record['styleAndRules']}\n\n{new_style}".strip()
-            if record["styleAndRules"]
-            else new_style
+    pending = list(middle)
+    batch_count = 0
+    while pending:
+        batch = _next_batch(record, pending, attachments)
+        if not batch:
+            break
+        batch_count += 1
+        prompt = _build_llm_prompt(record, batch, attachments)
+        answer = await _ask_llm(
+            [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ]
         )
+        data = _parse_llm_json(answer)
+
+        new_summary = str(data.get("summary") or "").strip()
+        record["summary"] = new_summary or record["summary"]
+        record["agreements"] = _merge_agreements(
+            record["agreements"], data.get("agreements")
+        )
+        new_style = str(data.get("styleAndRules") or "").strip()
+        if new_style:
+            record["styleAndRules"] = (
+                f"{record['styleAndRules']}\n\n{new_style}".strip()
+                if record["styleAndRules"]
+                else new_style
+            )
 
     middle_tokens = sum(
         count_tokens(str(chunk.get("text") or "")) for _, chunk in middle
@@ -437,5 +544,6 @@ async def compact_chat(chat_id: str) -> dict[str, Any]:
 
     saved = save_compaction(chat_id, record)
     saved["compactedNowCount"] = len(middle)
+    saved["compactionBatches"] = batch_count
     saved["skippedPinnedCount"] = len(pinned)
     return saved
