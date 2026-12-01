@@ -28,6 +28,7 @@ from .config import (
 )
 from . import search_service
 from .docx import docx_bytes_to_markdown
+from .python_executor import collect_chat_files, run_python_code
 from .tokens import (
     ANCHOR_MESSAGES,
     ARCHIVE_GUARD_TAIL_TOKENS,
@@ -1017,6 +1018,246 @@ async def iter_search_events(
     yield {"type": "done", "queries": queries, "sources": sources, "diagnostics": diagnostics}
 
 
+# ---------------------------------------------------------------------------
+# Шаг 7.1 — Python-песочница: режим, промпт-инструкция и ReAct-цикл
+# «модель → <python>…</python> → выполнение → stderr обратно модели» (до 3
+# попыток). Запуск — app/python_executor.py; цикл ничего не пишет в JSON чата,
+# шаги складываются в pythonRuns метаданных ответа и в Live Trace.
+# ---------------------------------------------------------------------------
+
+PYTHON_MODES = ("auto", "always", "off")
+DEFAULT_PYTHON_MODE = "auto"
+PYTHON_MAX_ATTEMPTS = 3
+PYTHON_TAG_RE = re.compile(r"<\s*python\s*>(.*?)<\s*/\s*python\s*>", re.IGNORECASE | re.DOTALL)
+# Эвристика для «auto»: вычисления/анализ данных/работа с файлами в вопросе.
+PYTHON_TRIGGER_RE = re.compile(
+    r"(посчит|вычисл|рассчит|выполни код|напиши код|скрипт|python|"
+    r"анализ[а-яё ]{0,12}данн|обработк|график|диаграмм|chart|plot|статистик|"
+    r"сводн|таблиц|csv|xlsx|excel|pandas|numpy|matplotlib|прогноз|корреляц|"
+    r"уравнени|формул|средн(?:ее|ее|е)|процент|сколько будет|data analysis)",
+    re.IGNORECASE,
+)
+
+
+def normalize_python_mode(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in PYTHON_MODES else DEFAULT_PYTHON_MODE
+
+
+def _strip_python_blocks(text: str) -> str:
+    return PYTHON_TAG_RE.sub("", text or "").strip()
+
+
+def build_python_instructions(files: list[str], mode: str) -> str:
+    """Блок ``<python_sandbox>`` с правилами вызова кода и списком файлов песочницы."""
+    if files:
+        files_line = (
+            "Файлы, уже лежащие в рабочей папке (открывай напрямую по имени): "
+            + ", ".join(files)
+        )
+    else:
+        files_line = "Файлов в рабочей папке нет — создавай всё сам."
+    obligation = (
+        "Для этой задачи ты ОБЯЗАН выполнить работу кодом"
+        if mode == "always"
+        else "Если задача требует вычислений, анализа данных или работы с файлами"
+    )
+    return (
+        "<python_sandbox>\n"
+        "У тебя есть локальная песочница Python (рабочая папка этого чата, таймаут запуска 20 с, "
+        f"до {PYTHON_MAX_ATTEMPTS} попыток за ответ).\n"
+        f"{obligation} — оберни полный готовый скрипт в теги <python>…</python>: ровно один блок "
+        "за ответ, без пояснений внутри тегов, код должен быть самодостаточным.\n"
+        f"{files_line}\n"
+        "Правила песочницы:\n"
+        "1) Все промежуточные результаты печатай через print() — stdout вернётся тебе следующим сообщением.\n"
+        "2) Графики matplotlib: импортируй matplotlib.pyplot и в конце вызови plt.show() — окно не нужен, "
+        "все фигуры автоматически сохранятся в PNG и покажутся пользователю.\n"
+        "3) Итоговые файлы (PNG/CSV/XLSX/…) сохраняй в рабочую папку — они станут доступны для скачивания.\n"
+        "4) Интернет отключён; работай только внутри рабочей папки; таймаут 20 секунд.\n"
+        "5) Если запуск вернул ошибку (stderr) — изучи её, исправь и пришли полный исправленный скрипт "
+        "в <python>…</python> снова.\n"
+        "6) После удачного выполнения дай финальный ответ пользователю обычным текстом без тега <python>.\n"
+        "</python_sandbox>"
+    )
+
+
+def _python_report(result: dict[str, Any], attempt: int, max_attempts: int) -> str:
+    """Ответ модели о запуске: stdout/stderr/графики/файлы + директива на следующее действие."""
+    status = "успешно" if result.get("success") else "ОШИБКА"
+    lines = [
+        f"Результат выполнения Python-кода (попытка {attempt}/{max_attempts}): "
+        f"скрипт завершился {status} за {result.get('durationMs')} мс."
+    ]
+    stdout = str(result.get("stdout") or "").strip()
+    lines.append("stdout:\n```\n" + (stdout or "(пусто)") + "\n```")
+    stderr = str(result.get("stderr") or "").strip()
+    lines.append("stderr:\n```\n" + (stderr or "(пусто)") + "\n```")
+    images = int(len(result.get("images") or []))
+    if images:
+        lines.append(f"Перехвачено графиков: {images}.")
+    files = [str(item.get("name")) for item in result.get("outputFiles") or [] if item.get("name")]
+    if files:
+        lines.append("Новые/изменённые файлы в рабочей папке: " + ", ".join(files))
+    if result.get("success"):
+        lines.append(
+            "Опирайся на этот вывод и дай финальный ответ пользоватelю обычным текстом. "
+            "Снова присылай <python>…</python> только если нужны дополнительные вычисления."
+        ).replace("пользоватelю", "пользователю")
+    else:
+        left = max_attempts - attempt
+        lines.append(
+            f"Исправь ошибку по stderr и пришли полный исправленный скрипт в <python>…</python> "
+            f"ещё раз (осталось попыток: {left})."
+        )
+    return "\n\n".join(lines)
+
+
+async def iter_completion_with_python(
+    *,
+    base_url: str,
+    api_key: str | None,
+    model: str,
+    messages: list[dict[str, Any]],
+    thinking_level: str,
+    temperature: float,
+    top_p: float,
+    max_output_tokens: int,
+    python_mode: str = DEFAULT_PYTHON_MODE,
+    chat_id: str | None = None,
+    question_text: str = "",
+    chat_raw: dict[str, Any] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Стриминг генерации с ReAct-циклом Python-песочницы.
+
+    ``python_mode``: ``off`` — обычный ``stream_completion``; ``auto`` — песочница
+    включается при вычислениях/анализе в вопросе или прикреплённых файлах;
+    ``always`` — инструкция добавляется всегда. При ``always``/срабатывании
+    ``auto`` в последнее user-сообщение (только в памяти запроса) дописывается
+    ``<python_sandbox>`` со списком смонтированных файлов. Если модель прислала
+    ``<python>…</python>`` — код выполняется, результат (а при ошибке — stderr
+    с директивой исправить код) возвращается модели новым user-сообщением, и цикл
+    повторяется (до :data:`PYTHON_MAX_ATTEMPTS` запусков). События: обычные
+    ``content_delta``/``reasoning_delta`` плюс ``python_ready``/``python_start``/
+    ``python_result``; финальный ``final`` несёт ``pythonRuns`` и ``pythonWarning``.
+    """
+    mode = normalize_python_mode(python_mode)
+    files: list[tuple[str, bytes]] = []
+    if mode != "off" and chat_id and isinstance(chat_raw, dict):
+        try:
+            files = await asyncio.to_thread(collect_chat_files, chat_raw)
+        except Exception:
+            files = []
+    python_active = mode != "off" and bool(chat_id) and (
+        mode == "always" or bool(files) or bool(PYTHON_TRIGGER_RE.search(question_text or ""))
+    )
+    if python_active:
+        names = [name for name, _ in files]
+        append_to_last_user(messages, build_python_instructions(names, mode))
+        yield {"type": "python_ready", "mode": mode, "files": names}
+
+    def stream_kwargs() -> dict[str, Any]:
+        return dict(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            messages=messages,
+            thinking_level=thinking_level,
+            temperature=temperature,
+            top_p=top_p,
+            max_output_tokens=max_output_tokens,
+        )
+
+    runs: list[dict[str, Any]] = []
+    reasoning_parts: list[str] = []
+    usage: dict[str, Any] | None = None
+    first_started = ""
+    last_final: dict[str, Any] | None = None
+    warning = ""
+    attempts = 0
+
+    while True:
+        final: dict[str, Any] | None = None
+        async for event in stream_completion(**stream_kwargs()):
+            if event.get("type") == "final":
+                final = event
+            else:
+                yield event
+        if final is None:
+            break
+        last_final = final
+        usage = final.get("usage") or usage
+        first_started = first_started or str(final.get("startedAt") or "")
+        reasoning_parts.append(str(final.get("reasoning") or ""))
+
+        if not python_active:
+            break
+        content = str(final.get("content") or "")
+        blocks = [block.strip() for block in PYTHON_TAG_RE.findall(content) if block.strip()]
+        if not blocks:
+            break
+        if attempts >= PYTHON_MAX_ATTEMPTS:
+            warning = (
+                f"Лимит из {PYTHON_MAX_ATTEMPTS} запусков Python-песочницы исчерпан — "
+                "ответ дан по уже полученным результатам."
+            )
+            break
+
+        reports: list[str] = []
+        for code in blocks:
+            if attempts >= PYTHON_MAX_ATTEMPTS:
+                warning = (
+                    f"Часть блоков <python> пропущена: лимит {PYTHON_MAX_ATTEMPTS} запусков."
+                )
+                break
+            attempts += 1
+            yield {
+                "type": "python_start",
+                "attempt": attempts,
+                "maxAttempts": PYTHON_MAX_ATTEMPTS,
+                "code": code,
+            }
+            result = await asyncio.to_thread(run_python_code, code, chat_id or "", files)
+            run_record = {
+                "attempt": attempts,
+                "code": code,
+                "success": bool(result.get("success")),
+                "stdout": result.get("stdout", ""),
+                "stderr": result.get("stderr", ""),
+                "durationMs": int(result.get("durationMs") or 0),
+                "images": result.get("images") or [],
+                "outputFiles": result.get("outputFiles") or [],
+                "timedOut": bool(result.get("timedOut")),
+            }
+            runs.append(run_record)
+            yield {"type": "python_result", **run_record}
+            reports.append(_python_report(result, attempts, PYTHON_MAX_ATTEMPTS))
+
+        clean = _strip_python_blocks(content)
+        messages.append({"role": "assistant", "content": clean or "(пропуск: был только код)"})
+        messages.append({"role": "user", "content": "\n\n".join(reports)})
+
+    if last_final is None:
+        return
+    content = str(last_final.get("content") or "")
+    if python_active:
+        # Код живёт в pythonRuns; в текст ответа чата блоки <python> не пишутся.
+        content = _strip_python_blocks(content) or content
+    yield {
+        "type": "final",
+        "content": content,
+        "reasoning": "\n\n".join(part for part in reasoning_parts if part.strip()),
+        "usage": usage,
+        "finishReason": last_final.get("finishReason") or "STOP",
+        "startedAt": first_started or last_final.get("startedAt"),
+        "finishedAt": last_final.get("finishedAt"),
+        "maxTokens": last_final.get("maxTokens"),
+        "pythonRuns": runs,
+        "pythonMode": mode,
+        "pythonWarning": warning,
+    }
+
+
 def make_generated_chunks(
     reasoning: str,
     content: str,
@@ -1025,6 +1266,7 @@ def make_generated_chunks(
     finished_at: str,
     finish_reason: str = "STOP",
     grounding_metadata: dict[str, Any] | None = None,
+    python_runs: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     if reasoning.strip():
@@ -1052,6 +1294,8 @@ def make_generated_chunks(
         }
         if grounding_metadata:
             chunk["groundingMetadata"] = grounding_metadata
+        if python_runs:
+            chunk["pythonRuns"] = python_runs
         result.append(chunk)
     return result
 

@@ -28,6 +28,7 @@ from ..config import (
     THINKING_MAX_OUTPUT_TOKENS,
 )
 from ..llm import (
+    DEFAULT_PYTHON_MODE,
     LLMError,
     append_to_last_user,
     build_global_memory_block,
@@ -37,10 +38,10 @@ from ..llm import (
     fallback_title,
     generate_chat_title,
     insert_near_session_summary,
+    iter_completion_with_python,
     iter_search_events,
     make_generated_chunks,
     prepare_truncation,
-    stream_completion,
 )
 from ..search_service import SearchError, build_search_block
 from ..tokens import count_tokens
@@ -99,6 +100,8 @@ class GenerateBody(BaseModel):
     # Шаг 6.3: одноразовый (эфемерный) глобальный поиск по памяти других чатов.
     # Флаг НЕ входит в LocalApiSettings — он не сохраняется в JSON чата.
     useGlobalMemory: bool = False
+    # Шаг 7.1: режим Python-песочницы (auto|always|off), тоже эфемерный.
+    pythonMode: str = DEFAULT_PYTHON_MODE
 
 
 def _sse(event: dict[str, Any]) -> str:
@@ -847,7 +850,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
 
         final: dict[str, Any] | None = None
         try:
-            async for event in stream_completion(
+            async for event in iter_completion_with_python(
                 base_url=settings.baseUrl,
                 api_key=api_key,
                 model=settings.model,
@@ -856,9 +859,63 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 temperature=settings.temperature,
                 top_p=settings.topP,
                 max_output_tokens=settings.maxOutputTokens,
+                python_mode=payload.pythonMode,
+                chat_id=chat_id,
+                question_text=last_question,
+                chat_raw=context_raw,
             ):
-                if event.get("type") == "final":
+                etype = str(event.get("type") or "")
+                if etype == "final":
                     final = event
+                    continue
+                if etype == "python_ready":
+                    yield _sse(
+                        {
+                            "type": "trace_step",
+                            **_trace(
+                                "python_ready",
+                                "Python-песочница готова",
+                                detail="; ".join(str(name) for name in event.get("files") or [])
+                                or "файлы чата в песочнице не найдены",
+                            ),
+                        }
+                    )
+                    continue
+                if etype == "python_start":
+                    yield _sse(
+                        {
+                            "type": "trace_step",
+                            **_trace(
+                                "python_run",
+                                f"Запуск Python (попытка {event.get('attempt')}/{event.get('maxAttempts')})",
+                                code=str(event.get("code") or ""),
+                            ),
+                        }
+                    )
+                    yield _sse(event)
+                    continue
+                if etype == "python_result":
+                    stdout = str(event.get("stdout") or "")
+                    stderr = str(event.get("stderr") or "")
+                    yield _sse(
+                        {
+                            "type": "trace_step",
+                            **_trace(
+                                "python_run",
+                                f"Python {'выполнился' if event.get('success') else 'завершился с ошибкой'}"
+                                f" (попытка {event.get('attempt')})",
+                                durationMs=int(event.get("durationMs") or 0),
+                                stdout=stdout[:4000],
+                                stderr=stderr[:4000],
+                                charts=len(event.get("images") or []),
+                                files=[
+                                    str(f.get("name") or "")
+                                    for f in event.get("outputFiles") or []
+                                ],
+                            ),
+                        }
+                    )
+                    yield _sse(event)
                     continue
                 yield _sse(event)
         except asyncio.CancelledError:
@@ -875,7 +932,9 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             return
         reasoning = str(final.get("reasoning") or "")
         content = str(final.get("content") or "")
+        python_runs = list(final.get("pythonRuns") or []) or None
         warning = None
+        python_warning = str(final.get("pythonWarning") or "")
         if not reasoning.strip() and not content.strip():
             yield _sse(
                 {
@@ -886,6 +945,8 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             return
         if not content.strip() and reasoning.strip():
             warning = "Модель вернула только reasoning, без финального текста."
+        if python_warning:
+            warning = f"{warning} {python_warning}".strip() if warning else python_warning
         finished_at = str(final.get("finishedAt") or utc_now_iso())
         started_at_final = str(final.get("startedAt") or started_at)
         try:
@@ -901,6 +962,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 finished_at=finished_at,
                 finish_reason=str(final.get("finishReason") or "STOP"),
                 grounding_metadata=grounding_metadata,
+                python_runs=python_runs,
             )
             raw["chunkedPrompt"]["chunks"] = kept + new_chunks
             run_settings = raw.get("runSettings") if isinstance(raw.get("runSettings"), dict) else {}

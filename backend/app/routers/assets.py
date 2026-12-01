@@ -31,6 +31,7 @@ from ..attachments import (
 from ..config import ATTACHMENTS_DIR, CHAT_DIR, THUMB_DIR, UPLOAD_DIR
 from ..docx import docx_bytes_to_markdown
 from ..docx_preview import generate_docx_pages, generate_docx_thumbnail
+from ..python_executor import is_safe_sandbox_path, sandbox_dir_for
 from ..url_context import fetch_url_page, normalize_url
 from ..utils import human_size, natural_key, sha1_hex
 
@@ -164,6 +165,34 @@ def get_upload(temp_id: str) -> FileResponse:
 
 
 DOCX_ASSET_RE = re.compile(r"[a-f0-9]{40}")
+
+
+@router.get("/sandbox/{chat_id}/{filename:path}")
+def get_sandbox_file(chat_id: str, filename: str, download: bool = False) -> FileResponse:
+    """Файл, созданный Python-скриптом в песочнице чата (Шаг 7.1).
+
+    Отдаём только файлы строго внутри ``data/sandbox/{chat_id}/``; служебные
+    артефакты выполнения (скрипт, логи, ``__chart_*``) скрыты.
+    """
+    sandbox = sandbox_dir_for(chat_id)
+    if sandbox is None or not sandbox.is_dir():
+        raise HTTPException(404, "Песочница не найдена")
+    name = filename.replace("\\", "/")
+    if not name or name.startswith("/") or name.split("/")[-1].startswith("__"):
+        raise HTTPException(404, "Файл не найден")
+    path = sandbox / name
+    try:
+        resolved = path.resolve()
+    except OSError:
+        raise HTTPException(404, "Файл не найден")
+    if not resolved.is_file() or not is_safe_sandbox_path(resolved, sandbox.resolve()):
+        raise HTTPException(404, "Файл не найден")
+    return FileResponse(
+        resolved,
+        media_type=_mime_for_path(resolved),
+        filename=resolved.name if download else None,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/assets/docx-thumb/{asset_id}")
