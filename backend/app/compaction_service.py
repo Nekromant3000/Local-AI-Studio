@@ -277,9 +277,13 @@ def _chat_attachments(raw: dict[str, Any]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 _SYSTEM_PROMPT = (
-    "Ты — строгий сервис сжатия диалогов. Отвечай ТОЛЬКО одним валидным JSON-"
-    "объектом без markdown-ограждений и без пояснений. Не выдумывай факты: "
-    "используй только то, что явно сказано в диалоге."
+    "Ты — строгий сервис сжатия диалогов. Отвечай ПРОСТЫМ ТЕКСТОМ: без JSON, "
+    "без markdown-ограждений (в том числе без ```), без пояснений и преамбул. "
+    "Ответ — ровно три секции, каждая начинается с маркера на отдельной строке:"
+    "\n===SUMMARY===\n(краткий пересказ всей сжатой середины диалога)"
+    "\n===AGREEMENTS===\n- пункт 1\n- пункт 2"
+    "\n===STYLE===\n(извлечённые требования/ГОСТы и особенности стиля или пусто)"
+    "\nНе выдумывай факты: используй только то, что явно сказано в диалоге."
 )
 
 
@@ -399,32 +403,105 @@ def _build_llm_prompt(
         f"{style_task}\n\n"
         "NEW MIDDLE PART OF THE DIALOGUE (сжать в summary):\n"
         f"{dialogue}\n\n"
-        "Верни JSON строго вида:\n"
-        "{\n"
-        '  "summary": "обновлённый пересказ ВСЕЙ сжатой середины (предыдущий '
-        'пересказ + новая часть), без потерь смысла",\n'
-        '  "agreements": ["все конкретные договорённости, цифры, флаги и '
-        'правила: старые + новые, без дублей"],\n'
-        '  "styleAndRules": "ТОЛЬКО новые формулировки требований/ГОСТов и '
-        'особенностей стиля, которых ещё нет в существующем блоке; пустая '
-        'строка, если новых нет"\n'
-        "}"
+        "Отвечай простым текстом, ровно тремя секциями (маркер — на отдельной "
+        "строке, без кавычек, без JSON, без ```): \n"
+        "===SUMMARY===\n"
+        "обновлённый пересказ ВСЕЙ сжатой середины (предыдущий пересказ + новая "
+        "часть), без потерь смысла\n"
+        "===AGREEMENTS===\n"
+        "- все конкретные договорённости, цифры, флаги и правила: старые + "
+        "новые, без дублей; каждая строка начинается с дефиса\n"
+        "===STYLE===\n"
+        "ТОЛЬКО новые формулировки требований/ГОСТов и особенностей стиля, "
+        "которых ещё нет в существующем блоке; пусто, если новых нет"
     )
 
 
-def _parse_llm_json(text: str) -> dict[str, Any]:
-    stripped = (text or "").strip()
-    stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", stripped).strip()
-    start, end = stripped.find("{"), stripped.rfind("}")
+# --- Разбор ответа в текстовом формате с маркерами секций -------------------
+# JSON от локальных моделей хрупок: ```json-обёртки и «кривые» кавычки ломают
+# json.loads(). Маркеры ===SUMMARY=== / ===AGREEMENTS=== / ===STYLE=== модель
+# испортить практически не может, а если совсем ничего не распарсилось — весь
+# очищенный текст уходит в summary, без падения с ошибкой 500.
+_SECTION_RE = re.compile(
+    r"^={2,}\s*(SUMMARY|AGREEMENTS|STYLE)\s*={2,}\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_THINK_PAIR_RE = re.compile(
+    r"<\s*(think|thinking|reasoning)\b[^>]*>.*?<\s*/\s*\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_THINK_STRAY_RE = re.compile(r"</?\s*(?:think|thinking|reasoning)\b[^>]*/?>", re.IGNORECASE)
+_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*|\s*```\s*$")
+_BULLET_RE = re.compile(r"^\s*(?:[-*•—–]|\d+[.)])\s+")
+
+_SECTION_KEYS = {"SUMMARY": "summary", "AGREEMENTS": "agreements", "STYLE": "styleAndRules"}
+
+
+def _clean_llm_text(text: str) -> str:
+    """Снимает <think>...</think>-мысли и markdown-ограждения ```...```."""
+    cleaned = _THINK_PAIR_RE.sub("", text or "")
+    cleaned = _THINK_STRAY_RE.sub("", cleaned)
+    cleaned = _FENCE_RE.sub("", cleaned.strip())
+    return cleaned.strip()
+
+
+def _agreement_items(block: str) -> list[str]:
+    items: list[str] = []
+    for line in block.splitlines():
+        line = _BULLET_RE.sub("", line.strip(), count=1).strip()
+        if line:
+            items.append(line)
+    return items
+
+
+def _sections_from_markers(cleaned: str) -> dict[str, str] | None:
+    """Режет текст по маркерам; None, если ни одного маркера нет."""
+    matches = list(_SECTION_RE.finditer(cleaned))
+    if not matches:
+        return None
+    sections: dict[str, str] = {}
+    for pos, match in enumerate(matches):
+        key = _SECTION_KEYS[match.group(1).upper()]
+        end = matches[pos + 1].start() if pos + 1 < len(matches) else len(cleaned)
+        chunk = cleaned[match.end() : end].strip()
+        if key in sections and chunk:
+            sections[key] = f"{sections[key]}\n{chunk}".strip()
+        else:
+            sections.setdefault(key, chunk)
+    return sections
+
+
+def _sections_from_json(cleaned: str) -> dict[str, str] | None:
+    """Запасной разбор, если модель всё же вернула JSON (не строгий, щадящий)."""
+    start, end = cleaned.find("{"), cleaned.rfind("}")
     if start == -1 or end <= start:
-        raise CompactionError("Модель не вернула JSON-объект. Попробуйте другую модель.")
+        return None
     try:
-        data = json.loads(stripped[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise CompactionError(f"Модель вернула некорректный JSON: {exc}") from exc
+        data = json.loads(cleaned[start : end + 1])
+    except json.JSONDecodeError:
+        return None
     if not isinstance(data, dict):
-        raise CompactionError("Модель вернула не объект JSON.")
-    return data
+        return None
+    agreements = data.get("agreements")
+    return {
+        "summary": str(data.get("summary") or "").strip(),
+        "agreements": "\n".join(
+            f"- {item}" for item in (agreements if isinstance(agreements, list) else [])
+            if str(item).strip()
+        ),
+        "styleAndRules": str(data.get("styleAndRules") or "").strip(),
+    }
+
+
+def _parse_llm_answer(text: str) -> dict[str, Any]:
+    """Маркеры секций → JSON-фолбэк → весь текст в summary. Ошибок не бросает."""
+    cleaned = _clean_llm_text(text)
+    sections = _sections_from_markers(cleaned) or _sections_from_json(cleaned) or {}
+    return {
+        "summary": sections.get("summary") or ("" if sections else cleaned),
+        "agreements": _agreement_items(sections.get("agreements", "")),
+        "styleAndRules": sections.get("styleAndRules", ""),
+    }
 
 
 async def _ask_llm(messages: list[dict[str, str]]) -> str:
@@ -441,6 +518,8 @@ async def _ask_llm(messages: list[dict[str, str]]) -> str:
         api_key=str(settings.get("apiKey") or ""),
         model=model,
         messages=messages,
+        # thinking_level="NONE" → reasoning_effort:"none" в запросе: модель не
+        # тратит минуты на длинное мышление и быстро отвечает по каждому батчу.
         thinking_level="NONE",
         temperature=0.2,
         top_p=0.9,
@@ -516,7 +595,7 @@ async def compact_chat(chat_id: str) -> dict[str, Any]:
                 {"role": "user", "content": prompt},
             ]
         )
-        data = _parse_llm_json(answer)
+        data = _parse_llm_answer(answer)
 
         new_summary = str(data.get("summary") or "").strip()
         record["summary"] = new_summary or record["summary"]
