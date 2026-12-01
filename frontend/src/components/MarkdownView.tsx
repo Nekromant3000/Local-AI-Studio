@@ -1,6 +1,9 @@
 import { Children, isValidElement, useMemo, type MouseEvent, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import "katex/dist/katex.min.css";
 import clsx from "clsx";
 import CodeBlock from "./CodeBlock";
 
@@ -145,7 +148,11 @@ export default function MarkdownView({
   const text = citations?.length ? linkifyCitations(children || "", citations.length) : children || "";
   return (
     <div className={clsx(compact ? "prose-compact" : "prose-chat", className)}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
+        components={components}
+      >
         {text}
       </ReactMarkdown>
     </div>

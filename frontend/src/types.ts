@@ -202,10 +202,26 @@ export interface TraceSourceLink {
   chars?: number;
 }
 
+/** Найденный RAG-чанк памяти (шаг ``memory_search``): чат, дата, релевантность, текст. */
+export interface TraceMemorySource {
+  chatTitle: string;
+  frameIndex: number;
+  date?: string;
+  score: number;
+  rerankScore?: number;
+  vectorScore?: number;
+  statusLabel?: string;
+  tokens?: number;
+  snippet?: string;
+}
+
 /** Шаг live-трассировки запроса (SSE trace_step), сохраняется и в снимке. */
 export interface TraceStep {
   name:
     | "context_built"
+    | "compaction_applied"
+    | "compaction_guard"
+    | "memory_search"
     | "search_round_start"
     | "search_round_decision"
     | "search_query_result"
@@ -225,6 +241,7 @@ export interface TraceStep {
   tokens?: number;
   blocks?: TraceBlock[];
   sources?: TraceSourceLink[];
+  memorySources?: TraceMemorySource[];
   note?: string;
 }
 

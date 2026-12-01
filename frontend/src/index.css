@@ -359,8 +359,10 @@ button {
   font-size: 1em;
 }
 
-.prose-chat strong {
-  color: #f1f6fe;
+/* Мягкий светло-серый для жирного текста: длинный bold на кириллице не режет глаза. */
+.prose-chat strong,
+.prose-chat b {
+  color: #e2e8f0;
   font-weight: 650;
 }
 
@@ -468,6 +470,18 @@ button {
 .prose-chat input[type="checkbox"] {
   accent-color: #7c8cff;
   margin-right: 5px;
+}
+
+/* KaTeX: формулы не должны расширять сообщения */
+.prose-chat .katex-display {
+  margin: 0.85em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.15em 0;
+}
+
+.prose-chat .katex {
+  font-size: 1.06em;
 }
 
 .prose-compact {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -545,23 +546,37 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             compacted_until = 0
 
         def _memory_step(scope: str, title: str, info: dict[str, Any], block: str, note: str = "") -> dict[str, Any]:
-            """Шаг Live Trace ``memory_search``: синонимы, источники, реранкер, токены."""
+            """Шаг Live Trace ``memory_search``: синонимы, найденные чанки (чат,
+            дата, релевантность, вес в токенах и сам текст), реранкер, токены."""
+            found_chunks: list[dict[str, Any]] = []
+            for source in (info.get("results") or []):
+                snippet = str(source.get("snippet") or "")
+                date = ""
+                try:
+                    mtime = float(source.get("chatMtime") or 0)
+                    if mtime > 0:
+                        date = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+                except (TypeError, ValueError, OSError):
+                    date = ""
+                found_chunks.append(
+                    {
+                        "chatTitle": str(source.get("chatTitle") or ""),
+                        "frameIndex": int(source.get("frameIndex") or 0),
+                        "date": date,
+                        "score": float(source.get("score") or 0.0),
+                        "rerankScore": float(source.get("rerankScore") or 0.0),
+                        "vectorScore": float(source.get("vectorScore") or 0.0),
+                        "statusLabel": str(source.get("statusLabel") or ""),
+                        "tokens": count_tokens(snippet) if snippet else 0,
+                        "snippet": snippet,
+                    }
+                )
             return _trace(
                 "memory_search",
                 title,
                 scope=scope,
                 queries=list(info.get("queries") or []),
-                sources=[
-                    {
-                        "chatTitle": str(source.get("chatTitle") or ""),
-                        "frameIndex": int(source.get("frameIndex") or 0),
-                        "score": float(source.get("score") or 0.0),
-                        "rerankScore": float(source.get("rerankScore") or 0.0),
-                        "vectorScore": float(source.get("vectorScore") or 0.0),
-                        "statusLabel": str(source.get("statusLabel") or ""),
-                    }
-                    for source in (info.get("results") or [])
-                ],
+                memorySources=found_chunks,
                 found=len(info.get("results") or []),
                 tokens=count_tokens(block) if block else 0,
                 compactedUntil=compacted_until if scope == "local" else None,

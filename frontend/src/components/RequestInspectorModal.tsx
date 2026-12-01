@@ -45,6 +45,7 @@ const BLOCK_DOT: Record<string, string> = {
 
 const STEP_ACCENT: Record<string, string> = {
   context_built: "border-violet-300/20 bg-violet-400/[0.05]",
+  memory_search: "border-fuchsia-300/20 bg-fuchsia-400/[0.05]",
   search_round_start: "border-sky-300/20 bg-sky-400/[0.05]",
   search_round_decision: "border-amber-300/20 bg-amber-300/[0.05]",
   search_query_result: "border-sky-300/15 bg-sky-400/[0.03]",
@@ -83,6 +84,8 @@ function ThoughtBlock({ thought }: { thought: string }) {
 }
 
 function TraceStepBody({ step }: { step: TraceStep }) {
+  // Ссылки веб-поиска: у старых снимков память тоже лежит в sources — без url их не рисуем.
+  const webSources = (step.sources ?? []).filter((source) => source.url);
   return (
     <div className="space-y-2 px-3 pb-2.5">
       {step.reason ? (
@@ -159,9 +162,57 @@ function TraceStepBody({ step }: { step: TraceStep }) {
         )
       ) : null}
 
-      {step.sources?.length ? (
+      {step.memorySources?.length ? (
+        <div className="space-y-1.5">
+          {step.memorySources.map((chunk, index) => (
+            <div
+              key={`${chunk.chatTitle}-${chunk.frameIndex}-${index}`}
+              className="rounded-lg border border-fuchsia-300/15 bg-fuchsia-400/[0.04]"
+            >
+              <div className="flex items-start gap-2 px-2.5 py-1.5">
+                <span className="mt-0.5 flex h-4 w-4 flex-none items-center justify-center rounded border border-white/10 bg-white/[0.04] font-mono text-[8.5px] text-ink-400">
+                  {index + 1}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[10.5px] text-ink-100" title={chunk.chatTitle}>
+                    «{chunk.chatTitle || "без названия"}»
+                  </span>
+                  <span className="block text-[9px] text-ink-500">
+                    обмен #{chunk.frameIndex}
+                    {chunk.date ? ` · ${formatDateTime(chunk.date)}` : ""}
+                    {chunk.statusLabel ? ` · ${chunk.statusLabel}` : ""}
+                  </span>
+                </span>
+                <span className="flex-none font-mono text-[9px] text-ink-500">
+                  {formatTokens(chunk.tokens || 0)} ток.
+                </span>
+                <span
+                  className="flex-none rounded border border-fuchsia-300/20 bg-fuchsia-400/[0.08] px-1.5 py-0.5 font-mono text-[9px] text-fuchsia-200"
+                  title={`Итоговая релевантность (с реранком и time-decay)${
+                    chunk.rerankScore !== undefined ? ` · реранк ${chunk.rerankScore.toFixed(3)}` : ""
+                  }`}
+                >
+                  rel {chunk.score.toFixed(3)}
+                </span>
+              </div>
+              {chunk.snippet ? (
+                <details className="border-t border-fuchsia-300/10">
+                  <summary className="cursor-pointer list-none px-2.5 py-1 text-[9.5px] text-fuchsia-200/70 hover:text-white">
+                    текст фрагмента ({formatTokens(chunk.snippet.length)} симв.)
+                  </summary>
+                  <pre className="max-h-[260px] overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 text-[10px] leading-relaxed text-ink-300">
+                    {chunk.snippet}
+                  </pre>
+                </details>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {webSources.length ? (
         <div className="space-y-1">
-          {step.sources.map((source, index) => (
+          {webSources.map((source, index) => (
             <a
               key={`${source.url}-${index}`}
               href={source.url}
@@ -220,6 +271,8 @@ function TraceSection({ steps, live }: { steps: TraceStep[]; live: boolean }) {
                 <Check size={12} className="flex-none text-accent-300" />
               ) : step.name === "search_round_decision" ? (
                 <Brain size={12} className="flex-none text-amber-300" />
+              ) : step.name === "memory_search" ? (
+                <Brain size={12} className="flex-none text-fuchsia-300" />
               ) : (
                 <ChevronsLeftRight size={12} className="flex-none rotate-90 text-ink-400" />
               )}

@@ -47,6 +47,16 @@ export default function StreamingMessage() {
   const hasContent = Boolean(streaming.content);
   const search = streaming.search;
   const searchActive = search && search.phase !== "done" && search.phase !== "error";
+  // Режим «Авто»: если модель так и не выполнила ни одного поискового запроса,
+  // пустая плашка «Поиск: ничего не найдено» только шумит — скрываем её.
+  const searchPlateVisible =
+    !!search &&
+    !(
+      search.mode === "auto" &&
+      search.phase === "done" &&
+      !search.sources.length &&
+      !search.queries.length
+    );
 
   return (
     <section className="w-full animate-fade-up">
@@ -75,7 +85,7 @@ export default function StreamingMessage() {
           </button>
         </div>
 
-        {search ? (
+        {searchPlateVisible ? (
           <div
             className={
               search.phase === "error"
