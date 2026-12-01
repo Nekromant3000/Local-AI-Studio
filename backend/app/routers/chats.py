@@ -13,8 +13,9 @@ from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 from urllib.parse import urlsplit
 
-from .. import gas_store, request_snapshot
+from .. import compaction_service, gas_store, request_snapshot
 from ..attachments import ATTACHMENT_SLOTS, get_attachment_bytes
+from ..compaction_service import CompactionError
 from ..config import (
     DEFAULT_SEARCH_MODE,
     DEFAULT_THINKING_LEVEL,
@@ -266,6 +267,59 @@ def put_url_context(chat_id: str, payload: UrlContextBody) -> dict[str, Any]:
         raise HTTPException(404, "Ссылка не найдена в чате")
     excluded_ids = set_url_excluded(chat_name, url_id_pattern, bool(payload.excluded))
     return {"ok": True, "excludedUrlIds": sorted(excluded_ids)}
+
+
+class PinBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    index: int
+
+
+def _compaction_error(exc: Exception) -> HTTPException:
+    return HTTPException(
+        getattr(exc, "status_code", 400), getattr(exc, "message", str(exc))
+    )
+
+
+@router.get("/{chat_id}/compaction")
+async def get_chat_compaction(chat_id: str) -> dict[str, Any]:
+    """Запись сжатия чата (summary, agreements, styleAndRules, pins)."""
+    record = await run_in_threadpool(compaction_service.get_compaction, chat_id)
+    return {"compaction": record}
+
+
+@router.post("/{chat_id}/compact")
+async def compact_chat(chat_id: str) -> dict[str, Any]:
+    """Сжимает середину диалога (между якорем и горячим хвостом) одним
+    запросом к локальному LLM. Оригинальный чат GAS не изменяется."""
+    try:
+        record = await compaction_service.compact_chat(chat_id)
+    except CompactionError as exc:
+        raise _compaction_error(exc) from exc
+    except LLMError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    return {"compaction": record}
+
+
+@router.delete("/{chat_id}/compaction")
+async def delete_chat_compaction(chat_id: str) -> dict[str, Any]:
+    try:
+        deleted = await run_in_threadpool(compaction_service.delete_compaction, chat_id)
+    except CompactionError as exc:
+        raise _compaction_error(exc) from exc
+    return {"ok": True, "deleted": deleted}
+
+
+@router.post("/{chat_id}/pin")
+async def pin_message(chat_id: str, payload: PinBody) -> dict[str, Any]:
+    """Закрепить/открепить сообщение (никогда не попадает в сжатие)."""
+    try:
+        record = await run_in_threadpool(
+            compaction_service.toggle_pin_message, chat_id, payload.index
+        )
+    except CompactionError as exc:
+        raise _compaction_error(exc) from exc
+    return {"pinnedIndices": record["pinnedIndices"]}
 
 
 @router.get("/{chat_id}/request-snapshot")
