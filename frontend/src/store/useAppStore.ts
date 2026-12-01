@@ -16,6 +16,7 @@ import type {
   ChatDocument,
   ChatSummary,
   Chunk,
+  CompactionRecord,
   GenerateDoneEvent,
   GenerateEvent,
   GasChat,
@@ -83,6 +84,17 @@ interface AppState {
   setHistoryOpen: (open: boolean) => void;
   setDraftText: (text: string) => void;
   refreshTokens: () => Promise<void>;
+  compaction: CompactionRecord | null;
+  compactionLoading: boolean;
+  refreshCompaction: () => Promise<void>;
+  compactNow: () => Promise<boolean>;
+  saveCompaction: (payload: {
+    summary: string;
+    agreements: string[];
+    styleAndRules: string;
+  }) => Promise<boolean>;
+  resetCompaction: () => Promise<void>;
+  togglePin: (index: number) => Promise<void>;
   refreshUrlContext: () => Promise<void>;
   setUrlExcluded: (urlId: string, excluded: boolean) => Promise<void>;
   probeYoutube: (videoId: string) => Promise<void>;
@@ -325,6 +337,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
   modelsBaseUrl: "",
   tokenStats: null,
   tokenLoading: false,
+  compaction: null,
+  compactionLoading: false,
   urlContextItems: [],
   youtube: {},
   streaming: null,
@@ -434,6 +448,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       streaming: null,
       generating: false,
       tokenStats: null,
+      compaction: null,
       urlContextItems: [],
       draftText: "",
     });
@@ -443,6 +458,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       set({ doc, loadingDoc: false, saveState: "idle", dirty: false });
       localStorage.setItem(LAST_CHAT_KEY, doc.id);
       void get().refreshTokens();
+      void get().refreshCompaction();
       void get().refreshUrlContext();
       const local = localSettingsFor(doc, get().settings);
       if (get().modelsBaseUrl !== local.baseUrl) {
@@ -467,6 +483,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
         streaming: null,
         generating: false,
         dirty: false,
+        compaction: null,
       }));
       localStorage.setItem(LAST_CHAT_KEY, doc.id);
       void get().refreshTokens();
@@ -525,6 +542,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
             activeId: null,
             doc: null,
             tokenStats: null,
+            compaction: null,
             draftText: "",
             dirty: false,
             saveState: "idle",
@@ -570,6 +588,82 @@ export const useAppStore = create<AppState>()((set, get) => ({
       if (seq === tokenRequestSeq) set({ tokenStats: stats, tokenLoading: false });
     } catch {
       if (seq === tokenRequestSeq) set({ tokenLoading: false });
+    }
+  },
+
+  refreshCompaction: async () => {
+    const id = get().activeId;
+    if (!id) {
+      set({ compaction: null, compactionLoading: false });
+      return;
+    }
+    set({ compactionLoading: true });
+    try {
+      const res = await api.getCompaction(id);
+      if (get().activeId === id) set({ compaction: res.compaction, compactionLoading: false });
+    } catch {
+      // панель токенов не должна падать из-за недоступности данных компакт-файла
+      if (get().activeId === id) set({ compaction: null, compactionLoading: false });
+    }
+  },
+
+  compactNow: async () => {
+    const id = get().activeId;
+    if (!id) return false;
+    set({ compactionLoading: true });
+    try {
+      const res = await api.compactChat(id);
+      set({ compaction: res.compaction, compactionLoading: false });
+      set({
+        notice: `Сжатие выполнено: ${res.compaction.originalTokens} → ${res.compaction.compactedTokens} ток.`,
+      });
+      void get().refreshTokens();
+      return true;
+    } catch (error) {
+      set({ compactionLoading: false, error: errorMessage(error) });
+      return false;
+    }
+  },
+
+  saveCompaction: async (payload) => {
+    const id = get().activeId;
+    if (!id) return false;
+    try {
+      const res = await api.saveCompaction(id, payload);
+      set({ compaction: res.compaction, notice: "Договорённости сохранены" });
+      void get().refreshTokens();
+      return true;
+    } catch (error) {
+      set({ error: errorMessage(error) });
+      return false;
+    }
+  },
+
+  resetCompaction: async () => {
+    const id = get().activeId;
+    if (!id) return;
+    try {
+      await api.deleteCompaction(id);
+      set({ compaction: null, notice: "Сжатие сброшено" });
+      void get().refreshTokens();
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  togglePin: async (index) => {
+    const id = get().activeId;
+    if (!id) return;
+    try {
+      const res = await api.pinMessage(id, index);
+      set((state) => ({
+        compaction: state.compaction
+          ? { ...state.compaction, pinnedIndices: res.pinnedIndices }
+          : state.compaction,
+      }));
+      void get().refreshTokens();
+    } catch (error) {
+      set({ error: errorMessage(error) });
     }
   },
 

@@ -79,6 +79,10 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
   const totalChunks = useAppStore(
     (state) => state.doc?.chat.chunkedPrompt?.chunks?.length ?? 0,
   );
+  const togglePin = useAppStore((state) => state.togglePin);
+  const pinned = useAppStore(
+    (state) => state.compaction?.pinnedIndices?.includes(turn.mainIndex) ?? false,
+  );
 
   const mainChunk = turn.chunks.find((entry) => entry.index === turn.mainIndex)?.chunk;
   // YouTube-видео сообщения считаем один раз: по ним рисуются карточки, а
@@ -185,6 +189,23 @@ export default function MessageFrame({ turn, chatId }: MessageFrameProps) {
       <span className="ml-auto font-mono text-[9px] text-ink-600">
         #{turn.mainIndex}
       </span>
+      <button
+        type="button"
+        className={clsx(
+          "chip !py-0.5 text-[9px] transition-colors",
+          pinned
+            ? "!border-amber-300/30 !bg-amber-300/[0.1] text-amber-200"
+            : "text-ink-500 hover:text-ink-200",
+        )}
+        onClick={() => void togglePin(turn.mainIndex)}
+        title={
+          pinned
+            ? "Сообщение закреплено: не попадает под сжатие и всегда уходит в запрос целиком. Нажмите, чтобы открепить"
+            : "Закрепить сообщение: оно не попадёт под сжатие и всегда уйдёт в запрос целиком"
+        }
+      >
+        📌 {pinned ? "Закреплено" : "Закрепить"}
+      </button>
     </div>
   );
 

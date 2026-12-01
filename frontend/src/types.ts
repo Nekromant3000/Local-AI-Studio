@@ -313,6 +313,33 @@ export interface TokenStats {
   thoughts: number;
   approximate: boolean;
   tokenizer?: string;
+  // Шаг 6.1А/6.1Б: активный срез против всего файла (файлы GAS бывают 400–900K
+  // токенов, но в запрос уходит только активный хвост + компакт + закреплённые)
+  context?: number;
+  percent?: number;
+  byTurn?: unknown[];
+  largest?: unknown[];
+  oversized?: unknown[];
+  archiveTokens?: number;
+  activeTokens?: number;
+  isCompacted?: boolean;
+  pinnedCount?: number;
+  compactionMode?: "full" | "compacted" | "guard";
+  savedTokens?: number;
+}
+
+// Память чата (compact_v1) — см. backend/app/compaction_service.py
+export interface CompactionRecord {
+  exists: boolean;
+  version: number;
+  summary: string;
+  agreements: string[];
+  styleAndRules: string;
+  pinnedIndices: number[];
+  compactedUntilIndex: number;
+  originalTokens: number;
+  compactedTokens: number;
+  updatedAt: string | null;
 }
 
 export interface UrlContextItem {

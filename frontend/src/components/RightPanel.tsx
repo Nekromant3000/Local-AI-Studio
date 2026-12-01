@@ -14,6 +14,7 @@ import {
   Lock,
   Maximize2,
   PenLine,
+  Pin,
   RefreshCw,
   Save,
   Search,
@@ -27,6 +28,7 @@ import { api, extractErrorMessage } from "../lib/api";
 import { useAppStore, useLocalSettings } from "../store/useAppStore";
 import { formatNumber } from "../lib/format";
 import type { SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
+import CompactionModal from "./CompactionModal";
 import Modal from "./Modal";
 
 interface RightPanelProps {
@@ -137,6 +139,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const hasBraveApiKey = useAppStore((state) => state.settings.hasBraveApiKey);
   const hasTavilyApiKey = useAppStore((state) => state.settings.hasTavilyApiKey);
   const updateGlobalSettings = useAppStore((state) => state.updateGlobalSettings);
+  const compaction = useAppStore((state) => state.compaction);
+  const compactionLoading = useAppStore((state) => state.compactionLoading);
+  const compactNow = useAppStore((state) => state.compactNow);
+  const refreshCompaction = useAppStore((state) => state.refreshCompaction);
 
   const [baseUrl, setBaseUrl] = useState(settings.baseUrl);
   const [modelDraft, setModelDraft] = useState(settings.model);
@@ -154,6 +160,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [searchKeyDraft, setSearchKeyDraft] = useState("");
   const [searchKeySaving, setSearchKeySaving] = useState(false);
   const [instructionModalOpen, setInstructionModalOpen] = useState(false);
+  const [compactionModalOpen, setCompactionModalOpen] = useState(false);
   const [presets, setPresets] = useState<SystemPreset[]>([]);
   const [presetsLoading, setPresetsLoading] = useState(false);
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
@@ -271,9 +278,17 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
 
   const total = tokenStats?.total ?? 0;
   const context = Math.max(2048, settings.contextWindow || 131072);
-  const percent = Math.min(100, Math.round((total / context) * 100));
-  const overLimit = total > context;
+  // Шаг 6.1А: в окно контекста попадает только активный срез (горячий хвост +
+  // компакт + закреплённые), поэтому большой GAS-файл (400–900K ток.) не должен
+  // красить индикатор, если активная часть влезает.
+  const activeTokens = tokenStats?.activeTokens ?? total;
+  const archiveTokens = tokenStats?.archiveTokens ?? total;
+  const percent = Math.min(100, Math.round((activeTokens / context) * 100));
+  const overLimit = activeTokens > context;
   const nearLimit = percent >= 85;
+  const showArchiveLine =
+    Boolean(tokenStats) && (archiveTokens > activeTokens || Boolean(tokenStats?.isCompacted));
+  const guardMode = tokenStats?.compactionMode === "guard";
 
   const commitBaseUrl = () => {
     const value = baseUrl.trim();
@@ -505,10 +520,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
             <div className="flex items-end justify-between">
               <div>
                 <div className="font-mono text-[24px] font-semibold leading-none text-ink-100">
-                  {tokenStats ? formatNumber(total) : "—"}
+                  {tokenStats ? formatNumber(activeTokens) : "—"}
                 </div>
                 <div className="mt-1 text-[9.5px] uppercase tracking-wider text-ink-500">
-                  токенов в истории
+                  токенов в активном контексте
                 </div>
               </div>
               <div className="text-right text-[9.5px] text-ink-400">
@@ -536,6 +551,31 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               />
             </div>
 
+            {showArchiveLine ? (
+              <div className="mt-2 flex items-center gap-1.5 text-[10px] text-ink-400">
+                <span>
+                  Всего в файле:{" "}
+                  <span className="font-mono text-ink-200">{formatNumber(archiveTokens)}</span> ток.
+                </span>
+                {tokenStats?.isCompacted ? (
+                  <span
+                    className="chip py-0.5 text-[9px] text-sky-300"
+                    title="Середина диалога сжата в память чата — в запрос уходит выжимка, а не архив"
+                  >
+                    Сжато
+                  </span>
+                ) : null}
+                {guardMode ? (
+                  <span
+                    className="chip py-0.5 text-[9px] text-amber-300"
+                    title="Архив больше 85K токенов — в запрос автоматически берётся только активный хвост"
+                  >
+                    Авто-срез &gt;85K
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+
             <div className="mt-2.5 grid grid-cols-2 gap-x-4">
               <StatRow label="Система" value={tokenStats ? formatNumber(tokenStats.system) : "—"} />
               <StatRow label="Сообщения" value={tokenStats ? formatNumber(tokenStats.messages) : "—"} />
@@ -562,6 +602,66 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               {overLimit ? (
                 <span className="ml-auto text-rose-300">превышено окно контекста</span>
               ) : null}
+            </div>
+          </div>
+        </Section>
+
+        <Section
+          title="Память чата (Компактинг)"
+          icon={<Pin size={12} />}
+          action={
+            <button
+              type="button"
+              className="icon-btn h-6 w-6"
+              onClick={() => void refreshCompaction()}
+              disabled={compactionLoading || !doc}
+              title="Обновить данные памяти чата"
+            >
+              <RefreshCw size={12} className={compactionLoading ? "spin" : undefined} />
+            </button>
+          }
+        >
+          <div className="rounded-xl border border-white/[0.08] bg-white/[0.022] p-3">
+            <div className="text-[10.5px] leading-relaxed text-ink-300">
+              {compaction?.exists ? (
+                <>
+                  Середина диалога сжата до сообщения{" "}
+                  <span className="font-mono text-ink-200">{compaction.compactedUntilIndex}</span> ·{" "}
+                  <span className="font-mono text-ink-200">{formatNumber(compaction.originalTokens)}</span>{" "}
+                  →{" "}
+                  <span className="font-mono text-ink-200">{formatNumber(compaction.compactedTokens)}</span>{" "}
+                  ток. · закреплено{" "}
+                  <span className="font-mono text-ink-200">{compaction.pinnedIndices.length}</span>.
+                  Оригинальный файл чата не изменяется.
+                </>
+              ) : (
+                <>
+                  Сжатия ещё нет — в запрос уходит весь активный хвост переписки.
+                  «Сжать сейчас» сохранит ранние сообщения в виде выжимки и договорённостей.
+                </>
+              )}
+            </div>
+            <div className="mt-2.5 flex items-center gap-2">
+              <button
+                type="button"
+                className="btn text-[10.5px]"
+                onClick={() => void compactNow()}
+                disabled={compactionLoading || !doc}
+                title="Модель перескажет середину диалога; оригинальный чат GAS не трогается"
+              >
+                {compactionLoading ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+                Сжать сейчас
+              </button>
+              <button
+                type="button"
+                className="btn text-[10.5px]"
+                onClick={() => setCompactionModalOpen(true)}
+                disabled={!doc}
+                title="Просмотр и ручное редактирование пересказа, договорённостей и стиля"
+              >
+                <Brain size={12} />
+                Договорённости и выжимка
+              </button>
             </div>
           </div>
         </Section>
@@ -1242,6 +1342,11 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
           spellCheck={false}
         />
       </Modal>
+
+      <CompactionModal
+        open={compactionModalOpen}
+        onClose={() => setCompactionModalOpen(false)}
+      />
     </aside>
   );
 }

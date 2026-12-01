@@ -2,6 +2,7 @@ import type {
   AppSettings,
   ChatDocument,
   ChatListResponse,
+  CompactionRecord,
   GenerateEvent,
   LocalApiSettings,
   ModelInfo,
@@ -171,6 +172,44 @@ export const api = {
     return request<ChatDocument>(`/chats/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify({ title }),
+    });
+  },
+
+  // Память чата (компактинг): summary + договорённости + стиль, закреплённые сообщения
+  getCompaction(id: string): Promise<{ compaction: CompactionRecord }> {
+    return request<{ compaction: CompactionRecord }>(
+      `/chats/${encodeURIComponent(id)}/compaction`,
+    );
+  },
+
+  saveCompaction(
+    id: string,
+    payload: { summary: string; agreements: string[]; styleAndRules: string },
+  ): Promise<{ compaction: CompactionRecord }> {
+    return request<{ compaction: CompactionRecord }>(
+      `/chats/${encodeURIComponent(id)}/compaction`,
+      { method: "PUT", body: JSON.stringify(payload) },
+    );
+  },
+
+  deleteCompaction(id: string): Promise<{ ok: boolean; deleted: boolean }> {
+    return request<{ ok: boolean; deleted: boolean }>(
+      `/chats/${encodeURIComponent(id)}/compaction`,
+      { method: "DELETE" },
+    );
+  },
+
+  compactChat(id: string): Promise<{ compaction: CompactionRecord }> {
+    return request<{ compaction: CompactionRecord }>(
+      `/chats/${encodeURIComponent(id)}/compact`,
+      { method: "POST" },
+    );
+  },
+
+  pinMessage(id: string, index: number): Promise<{ pinnedIndices: number[] }> {
+    return request<{ pinnedIndices: number[] }>(`/chats/${encodeURIComponent(id)}/pin`, {
+      method: "POST",
+      body: JSON.stringify({ index }),
     });
   },
 

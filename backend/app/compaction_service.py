@@ -149,6 +149,38 @@ def save_compaction(chat_id: str, record: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+def update_compaction(
+    chat_id: str,
+    summary: str | None = None,
+    agreements: list[str] | None = None,
+    style_and_rules: str | None = None,
+) -> dict[str, Any]:
+    """Ручное редактирование полей выжимки (Шаг 6.1Б).
+
+    Обновляются только переданные поля (``None`` — не трогать); закреплённые
+    сообщения, граница ``compactedUntilIndex`` и счётчики сохраняются.
+    ``compactedTokens`` пересчитывается по новому содержимому.
+    """
+    resolve_path(chat_id)
+    record = _load_record_or_empty(chat_id)
+    if summary is not None:
+        record["summary"] = str(summary)
+    if agreements is not None:
+        record["agreements"] = [
+            str(item).strip()
+            for item in (agreements if isinstance(agreements, list) else [])
+            if str(item).strip()
+        ]
+    if style_and_rules is not None:
+        record["styleAndRules"] = str(style_and_rules)
+    record["compactedTokens"] = (
+        count_tokens(record["summary"])
+        + sum(count_tokens(item) for item in record["agreements"])
+        + count_tokens(record["styleAndRules"])
+    )
+    return save_compaction(chat_id, record)
+
+
 def delete_compaction(chat_id: str) -> bool:
     """Удаляет запись сжатия. Оригинальный чат не затрагивается."""
     resolve_path(chat_id)

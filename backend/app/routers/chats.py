@@ -310,6 +310,34 @@ async def delete_chat_compaction(chat_id: str) -> dict[str, Any]:
     return {"ok": True, "deleted": deleted}
 
 
+class CompactionUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    summary: str | None = None
+    agreements: list[str] | None = None
+    styleAndRules: str | None = None
+
+
+@router.put("/{chat_id}/compaction")
+async def put_chat_compaction(chat_id: str, payload: CompactionUpdateBody) -> dict[str, Any]:
+    """Ручное редактирование выжимки: пересказ, договорённости, стиль и ГОСТы.
+
+    Обновляются только переданные поля; закреплённые сообщения и границы
+    сжатия сохраняются, ``compactedTokens`` пересчитывается.
+    """
+    try:
+        record = await run_in_threadpool(
+            compaction_service.update_compaction,
+            chat_id,
+            summary=payload.summary,
+            agreements=payload.agreements,
+            style_and_rules=payload.styleAndRules,
+        )
+    except CompactionError as exc:
+        raise _compaction_error(exc) from exc
+    return {"compaction": record}
+
+
 @router.post("/{chat_id}/pin")
 async def pin_message(chat_id: str, payload: PinBody) -> dict[str, Any]:
     """Закрепить/открепить сообщение (никогда не попадает в сжатие)."""
