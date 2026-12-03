@@ -1032,14 +1032,14 @@ async def iter_search_events(
 
 # ---------------------------------------------------------------------------
 # Шаг 7.1 — Python-песочница: режим, промпт-инструкция и ReAct-цикл
-# «модель → <python>…</python> → выполнение → stderr обратно модели» (до 3
-# попыток). Запуск — app/python_executor.py; цикл ничего не пишет в JSON чата,
+# «модель → <python>…</python> → выполнение → stderr обратно модели» (до 4
+# шагов). Запуск — app/python_executor.py; цикл ничего не пишет в JSON чата,
 # шаги складываются в pythonRuns метаданных ответа и в Live Trace.
 # ---------------------------------------------------------------------------
 
 PYTHON_MODES = ("auto", "always", "off")
 DEFAULT_PYTHON_MODE = "auto"
-PYTHON_MAX_ATTEMPTS = 3
+PYTHON_MAX_ATTEMPTS = 4
 PYTHON_TAG_RE = re.compile(r"<\s*python\s*>(.*?)<\s*/\s*python\s*>", re.IGNORECASE | re.DOTALL)
 # Эвристика для «auto»: вычисления/анализ данных/работа с файлами в вопросе.
 PYTHON_TRIGGER_RE = re.compile(
@@ -1048,6 +1048,17 @@ PYTHON_TRIGGER_RE = re.compile(
     r"сводн|таблиц|csv|xlsx|excel|pandas|numpy|matplotlib|прогноз|корреляц|"
     r"уравнени|формул|средн(?:ее|ее|е)|процент|сколько будет|data analysis)",
     re.IGNORECASE,
+)
+# Страховка от «забытого» тега: модель обещает запустить код или ждёт stdout,
+# но блок <python>…</python> не приложила — один повторный запрос с подсказкой
+# (в лимит запусков не входит).
+PYTHON_INTENT_RE = re.compile(
+    r"(жду\s+stdout|жду\s+вывод|запуска\w*\s+(?:скрипт|код)|сейчас\s+(?:выполню|запущу|пришлю)"
+    r"|(?:выполню|запущу|пришлю)\s+(?:исполняемый\s+|готовый\s+|полный\s+)?(?:код|скрипт))",
+    re.IGNORECASE,
+)
+PYTHON_MISSING_CODE_HINT = (
+    "Ты не приложила блок <python>...</python>. Напиши исполняемый код прямо сейчас."
 )
 
 
@@ -1203,7 +1214,11 @@ async def iter_completion_with_python(
     ``<python_sandbox>`` со списком смонтированных файлов. Если модель прислала
     ``<python>…</python>`` — код выполняется, результат (а при ошибке — stderr
     с директивой исправить код) возвращается модели новым user-сообщением, и цикл
-    повторяется (до :data:`PYTHON_MAX_ATTEMPTS` запусков). События: обычные
+    повторяется (до :data:`PYTHON_MAX_ATTEMPTS` запусков). Текст модели до и после
+    блоков кода сохраняется из всех шагов цикла и попадает в финальный ответ, а
+    если модель «обещает» выполнить код без тега (:data:`PYTHON_INTENT_RE`) —
+    делается один повторный запрос с подсказкой :data:`PYTHON_MISSING_CODE_HINT`.
+    События: обычные
     ``content_delta``/``reasoning_delta`` плюс ``python_ready``/``python_start``/
     ``python_result``; финальный ``final`` несёт ``pythonRuns`` и ``pythonWarning``.
     """
@@ -1253,6 +1268,11 @@ async def iter_completion_with_python(
     last_final: dict[str, Any] | None = None
     warning = ""
     attempts = 0
+    # Текст модели вокруг блоков кода из ВСЕХ шагов цикла: сам код живёт в
+    # pythonRuns, а «план действий» модели должен остаться в ответе и быть
+    # видимым ей в следующих сообщениях диалога.
+    final_text_parts: list[str] = []
+    python_nudge_sent = False
 
     while True:
         final: dict[str, Any] | None = None
@@ -1272,7 +1292,23 @@ async def iter_completion_with_python(
             break
         content = str(final.get("content") or "")
         blocks = [block.strip() for block in PYTHON_TAG_RE.findall(content) if block.strip()]
+        # Вырезаем только сами блоки <python>…</python>: весь текст модели до тега
+        # и после </python> сохраняется и в историю запроса, и в финальный ответ.
+        clean = _strip_python_blocks(content)
+        if clean:
+            final_text_parts.append(clean)
         if not blocks:
+            # Модель явно пишет, что запускает скрипт / ждёт stdout, но не приложила
+            # тег кода — один автоматический повторный запрос с подсказкой.
+            if (
+                not python_nudge_sent
+                and attempts < PYTHON_MAX_ATTEMPTS
+                and PYTHON_INTENT_RE.search(clean)
+            ):
+                python_nudge_sent = True
+                messages.append({"role": "assistant", "content": clean or content})
+                messages.append({"role": "user", "content": PYTHON_MISSING_CODE_HINT})
+                continue
             break
         if attempts >= PYTHON_MAX_ATTEMPTS:
             warning = (
@@ -1315,7 +1351,6 @@ async def iter_completion_with_python(
             yield {"type": "python_result", **run_record}
             reports.append(_python_report(result, attempts, PYTHON_MAX_ATTEMPTS))
 
-        clean = _strip_python_blocks(content)
         messages.append({"role": "assistant", "content": clean or "(пропуск: был только код)"})
         messages.append({"role": "user", "content": "\n\n".join(reports)})
 
@@ -1323,8 +1358,11 @@ async def iter_completion_with_python(
         return
     content = str(last_final.get("content") or "")
     if python_active:
-        # Код живёт в pythonRuns; в текст ответа чата блоки <python> не пишутся.
-        content = _strip_python_blocks(content) or content
+        # Код живёт в pythonRuns; в текст ответа чата блоки <python> не пишутся,
+        # но весь текст модели ДО <python> и ПОСЛЕ </python> из всех шагов цикла
+        # объединяется в final_text — модель видит свой план в следующих ходах.
+        merged = "\n\n".join(part for part in final_text_parts if part.strip())
+        content = merged or _strip_python_blocks(content) or content
     yield {
         "type": "final",
         "content": content,
