@@ -1060,6 +1060,20 @@ PYTHON_INTENT_RE = re.compile(
 PYTHON_MISSING_CODE_HINT = (
     "Ты не приложила блок <python>...</python>. Напиши исполняемый код прямо сейчас."
 )
+# Принудительная директива режима «always» действует ТОЛЬКО на первом шаге цикла
+# ReAct. После первого успешного запуска она заменяется в истории запроса на
+# свободную формулировку — иначе модель зацикливается и шлёт пустой <python>
+# на втором шаге вместо текстового отчёта.
+PYTHON_ALWAYS_DIRECTIVE_LINE = (
+    "Для этой задачи ты ОБЯЗАН выполнить работу кодом — оберни полный готовый скрипт "
+    "в теги <python>…</python>: ровно один блок за ответ, без пояснений внутри тегов, "
+    "код должен быть самодостаточным."
+)
+PYTHON_FREE_MODE_DIRECTIVE_LINE = (
+    "Основная работа кодом уже выполнена. Если дополнительных вычислений не требуется — "
+    "сразу дай финальный текстовый отчёт пользователю без тега <python>; новый блок "
+    "<python>…</python> присылай только если действительно нужен ещё один расчёт."
+)
 
 
 def normalize_python_mode(value: Any) -> str:
@@ -1079,12 +1093,18 @@ def build_python_instructions(
     files: list[str],
     mode: str,
     workspace_dir: str | None = None,
+    force_execution: bool = False,
 ) -> str:
     """Блок ``<python_sandbox>`` с правилами вызова кода и списком файлов песочницы.
 
     Если ``workspace_dir`` задан (Шаг 8.1), рабочая папка — реальная папка ПК
     пользователя: скрипт работает с её файлами на месте, перед каждым запуском
-    создаётся автоматический снимок в ``.las_backup/``."""
+    создаётся автоматический снимок в ``.las_backup/``.
+
+    ``force_execution`` — принудительная директива режима ``always`` («ОБЯЗАН
+    выполнить работу кодом»). Передаётся только на первом шаге цикла ReAct
+    (пока не было ни одного запуска). После первого успешного запуска директива
+    заменяется на свободную формулировку (см. :func:`_relax_python_directive`)."""
     if workspace_dir:
         header = (
             "У тебя есть Python-инструмент, который выполняет скрипты ПРЯМО в рабочей папке "
@@ -1121,16 +1141,20 @@ def build_python_instructions(
             "3) Итоговые файлы (PNG/CSV/XLSX/…) сохраняй в рабочую папку — они станут доступны для скачивания.\n"
             "4) Интернет отключён; работай только внутри рабочей папки; таймаут 20 секунд.\n"
         )
-    obligation = (
-        "Для этой задачи ты ОБЯЗАН выполнить работу кодом"
-        if mode == "always"
-        else "Если задача требует вычислений, анализа данных или работы с файлами"
-    )
+    if mode == "always" and force_execution:
+        obligation_line = PYTHON_ALWAYS_DIRECTIVE_LINE
+    elif mode == "always":
+        obligation_line = PYTHON_FREE_MODE_DIRECTIVE_LINE
+    else:
+        obligation_line = (
+            "Если задача требует вычислений, анализа данных или работы с файлами — оберни "
+            "полный готовый скрипт в теги <python>…</python>: ровно один блок за ответ, "
+            "без пояснений внутри тегов, код должен быть самодостаточным."
+        )
     return (
         "<python_sandbox>\n"
         f"{header}"
-        f"{obligation} — оберни полный готовый скрипт в теги <python>…</python>: ровно один блок "
-        "за ответ, без пояснений внутри тегов, код должен быть самодостаточным.\n"
+        f"{obligation_line}\n"
         f"{files_line}\n"
         "Правила песочницы:\n"
         "1) Все промежуточные результаты печатай через print() — stdout вернётся тебе следующим сообщением.\n"
@@ -1151,6 +1175,32 @@ def build_python_instructions(
         "7) После удачного выполнения дай финальный ответ пользователю обычным текстом без тега <python>.\n"
         "</python_sandbox>"
     )
+
+
+def _relax_python_directive(messages: list[dict[str, Any]]) -> None:
+    """После первого успешного запуска меняет принудительную директиву режима
+    ``always`` внутри ``<python_sandbox>`` на свободную формулировку (в памяти
+    запроса). Без этого модель видит «ОБЯЗАН вызвать <python>» на каждом шаге
+    и на втором витке шлёт пустой блок вместо текстового отчёта."""
+    for message in reversed(messages):
+        content = message.get("content")
+        if isinstance(content, str):
+            if PYTHON_ALWAYS_DIRECTIVE_LINE in content:
+                message["content"] = content.replace(
+                    PYTHON_ALWAYS_DIRECTIVE_LINE, PYTHON_FREE_MODE_DIRECTIVE_LINE
+                )
+                return
+        elif isinstance(content, list):
+            for part in content:
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and PYTHON_ALWAYS_DIRECTIVE_LINE in str(part.get("text") or "")
+                ):
+                    part["text"] = str(part["text"]).replace(
+                        PYTHON_ALWAYS_DIRECTIVE_LINE, PYTHON_FREE_MODE_DIRECTIVE_LINE
+                    )
+                    return
 
 
 def _python_report(result: dict[str, Any], attempt: int, max_attempts: int) -> str:
@@ -1211,7 +1261,12 @@ async def iter_completion_with_python(
     включается при вычислениях/анализе в вопросе или прикреплённых файлах;
     ``always`` — инструкция добавляется всегда. При ``always``/срабатывании
     ``auto`` в последнее user-сообщение (только в памяти запроса) дописывается
-    ``<python_sandbox>`` со списком смонтированных файлов. Если модель прислала
+    ``<python_sandbox>`` со списком смонтированных файлов. Принудительная
+    директива ``always`` («ОБЯЗАН вызвать <python>») действует только на первом
+    шаге: после первого успешного запуска она заменяется на свободную
+    (:func:`_relax_python_directive`) — без дополнительных вычислений модель
+    сразу пишет финальный текстовый отчёт без тега ``<python>``. Если модель
+    прислала
     ``<python>…</python>`` — код выполняется, результат (а при ошибке — stderr
     с директивой исправить код) возвращается модели новым user-сообщением, и цикл
     повторяется (до :data:`PYTHON_MAX_ATTEMPTS` запусков). Текст модели до и после
@@ -1240,7 +1295,14 @@ async def iter_completion_with_python(
             names = [name for name, _ in files]
         append_to_last_user(
             messages,
-            build_python_instructions(names, mode, str(workspace) if workspace else None),
+            build_python_instructions(
+                names,
+                mode,
+                str(workspace) if workspace else None,
+                # Принуд («ОБЯЗАН выполнить код») — только на первом шаге цикла;
+                # после первого успеха директива смягчается (см. _relax_python_directive).
+                force_execution=(mode == "always"),
+            ),
         )
         yield {
             "type": "python_ready",
@@ -1351,8 +1413,17 @@ async def iter_completion_with_python(
             yield {"type": "python_result", **run_record}
             reports.append(_python_report(result, attempts, PYTHON_MAX_ATTEMPTS))
 
-        messages.append({"role": "assistant", "content": clean or "(пропуск: был только код)"})
+        # Код остаётся в истории запроса: блоки <python>…</python> вырезаются
+        # только из финального ответа чата, а не из сообщений цикла. На 2-м и
+        # 3-м витках модель видит собственный скрипт и правит его по stderr,
+        # а не переписывает вслепую с нуля.
+        messages.append({"role": "assistant", "content": content or "(пропуск: был только код)"})
         messages.append({"role": "user", "content": "\n\n".join(reports)})
+        # Фикс зацикливания режима «always»: как только хотя бы один скрипт отработал
+        # успешно, принудительная директива заменяется на свободную — следующий шаг
+        # цикла пишет финальный текстовый отчёт без тега <python>.
+        if mode == "always" and any(run["success"] for run in runs):
+            _relax_python_directive(messages)
 
     if last_final is None:
         return

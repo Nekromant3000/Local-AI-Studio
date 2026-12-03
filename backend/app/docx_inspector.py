@@ -40,6 +40,11 @@ from docx.text.paragraph import Paragraph
 
 EMU_PER_CM = 360000
 
+# VML (легендарный формат картинок w:pict → v:imagedata) отсутствует в nsmap
+# python-docx, поэтому эти URI используются напрямую через lxml-теги.
+_VML_IMAGEDATA_TAG = "{urn:schemas-microsoft-com:vml}imagedata"
+_RELATION_ID_ATTR = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
 _HEADING_RE = re.compile(r"^(?:heading|заголовок)\s*(\d)", re.IGNORECASE)
 _TITLE_STYLES = {"title", "título", "заголовок"}
 _CAPTION_STYLES = ("caption", "название", "подпись", "imagem")
@@ -304,6 +309,25 @@ def _media_files(path: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _rel_archive_path(rel_id: Any, document: Document) -> str | None:
+    """Путь файла в OOXML-архиве (``word/media/...``) по relationship-id."""
+    if not rel_id:
+        return None
+    try:
+        rel = document.part.rels[rel_id]
+        partname = getattr(rel, "target_partname", None)
+        if partname is not None:
+            return str(partname).lstrip("/")
+        if not rel.is_external:
+            # относительный ref ("media/image1.png") резолвим от папки part'а ("word")
+            ref = str(rel.target_ref)
+            base = str(document.part.partname).rsplit("/", 1)[0].lstrip("/")
+            return f"{base}/{ref}" if base else ref
+    except Exception:
+        return None
+    return None
+
+
 def _drawing_images(drawing: Any, document: Document) -> list[dict[str, Any]]:
     """Карточка(и) картинок из одного ``w:drawing``: размеры в см + файл архива."""
     entries: list[dict[str, Any]] = []
@@ -322,24 +346,39 @@ def _drawing_images(drawing: Any, document: Document) -> list[dict[str, Any]]:
             display_cm = None
     for blip in drawing.iter(qn("a:blip")):
         embed = blip.get(qn("r:embed")) or blip.get(qn("r:link"))
-        archive_path = None
-        if embed:
-            try:
-                rel = document.part.rels[embed]
-                partname = getattr(rel, "target_partname", None)
-                if partname is not None:
-                    archive_path = str(partname).lstrip("/")
-                elif not rel.is_external:
-                    # относительный ref ("media/image1.png") резолвим от папки part'а ("word")
-                    ref = str(rel.target_ref)
-                    base = str(document.part.partname).rsplit("/", 1)[0].lstrip("/")
-                    archive_path = f"{base}/{ref}" if base else ref
-            except Exception:
-                archive_path = None
-        entries.append({"archive": archive_path, "displayCm": display_cm})
+        entries.append({"archive": _rel_archive_path(embed, document), "displayCm": display_cm})
     if not entries and display_cm:
         entries.append({"archive": None, "displayCm": display_cm})
     return entries
+
+
+def _pict_images(pict: Any, document: Document) -> list[dict[str, Any]]:
+    """Карточки картинок старого VML-формата (``w:pict`` → ``v:imagedata``)."""
+    entries: list[dict[str, Any]] = []
+    for img in pict.iter(_VML_IMAGEDATA_TAG):
+        archive = _rel_archive_path(img.get(_RELATION_ID_ATTR), document)
+        entries.append({"archive": archive, "displayCm": None})
+    return entries
+
+
+def _image_card(
+    paragraph_index: int | None,
+    card: dict[str, Any],
+    media: dict[str, dict[str, Any]],
+    caption: str | None = None,
+    source: str = "body",
+) -> dict[str, Any]:
+    """Единый формат карточки картинки для карты структуры."""
+    media_info = media.get(card.get("archive") or "", {})
+    return {
+        "paragraphIndex": paragraph_index,
+        "archive": card.get("archive"),
+        "pixels": media_info.get("pixels"),
+        "bytes": media_info.get("bytes"),
+        "displayCm": list(card["displayCm"]) if card.get("displayCm") else None,
+        "caption": caption,
+        "source": source,
+    }
 
 
 def _looks_like_caption(paragraph: Paragraph | None) -> str | None:
@@ -378,33 +417,23 @@ def _structure_map(document: Document, media: dict[str, dict[str, Any]]) -> dict
                     }
                 )
             element = item._element
-            has_drawing = any(
-                child.tag == qn("w:drawing") for child in element.iter(qn("w:drawing"))
-            )
-            if not has_drawing:
-                continue
+            cards: list[dict[str, Any]] = []
             for drawing in element.iter(qn("w:drawing")):
-                for card in _drawing_images(drawing, document):
-                    archive = card["archive"]
-                    media_info = media.get(archive or "", {})
-                    caption = _looks_like_caption(item) or _looks_like_caption(
-                        items[position + 1][1]
-                        if position + 1 < len(items) and items[position + 1][0] == "p"
-                        else None
-                    )
-                    if caption and caption.strip() == item.text.strip():
-                        # подпись в том же абзаце, что и картинка, — не дублируем текст
-                        pass
-                    images.append(
-                        {
-                            "paragraphIndex": paragraph_index,
-                            "archive": archive,
-                            "pixels": media_info.get("pixels"),
-                            "bytes": media_info.get("bytes"),
-                            "displayCm": list(card["displayCm"]) if card["displayCm"] else None,
-                            "caption": caption,
-                        }
-                    )
+                cards.extend(_drawing_images(drawing, document))
+            for pict in element.iter(qn("w:pict")):
+                cards.extend(_pict_images(pict, document))
+            if not cards:
+                continue
+            caption = _looks_like_caption(item) or _looks_like_caption(
+                items[position + 1][1]
+                if position + 1 < len(items) and items[position + 1][0] == "p"
+                else None
+            )
+            if caption and caption.strip() == item.text.strip():
+                # подпись в том же абзаце, что и картинка, — не дублируем текст
+                pass
+            for card in cards:
+                images.append(_image_card(paragraph_index, card, media, caption))
         else:
             table_count += 1
             try:
@@ -413,14 +442,43 @@ def _structure_map(document: Document, media: dict[str, dict[str, Any]]) -> dict
                         text_chars += len(cell.text)
             except Exception:
                 pass
+            # Картинки, вставленные внутрь ячеек таблицы, тоже попадают в карту.
+            element = item._element
+            for drawing in element.iter(qn("w:drawing")):
+                for card in _drawing_images(drawing, document):
+                    images.append(_image_card(paragraph_index, card, media, source="table"))
+            for pict in element.iter(qn("w:pict")):
+                for card in _pict_images(pict, document):
+                    images.append(_image_card(paragraph_index, card, media, source="table"))
 
     referenced = {image["archive"] for image in images if image["archive"]}
-    orphan_media = [name for name in media if name not in referenced]
+    orphan_media = [name for name in sorted(media) if name not in referenced]
+    # Гарантируем ненулевую карту картинок по word/media/*: изображения из
+    # колонтитулов/текстовых полей, не найденные в XML тела, добавляем карточками
+    # из архива (source="media") — счётчик «картинок» в паспорте не обнуляется.
+    for name in sorted(media):
+        if name in referenced:
+            continue
+        referenced.add(name)
+        images.append(
+            _image_card(
+                None,
+                {"archive": name, "displayCm": None},
+                media,
+                source="media",
+            )
+        )
+    try:
+        inline_shapes = len(document.inline_shapes)
+    except Exception:
+        inline_shapes = 0
     return {
         "paragraphCount": paragraph_index,
         "tableCount": table_count,
         "headingCount": len(headings),
         "headings": headings,
+        "imageCount": len(images),
+        "inlineShapeCount": inline_shapes,
         "images": images,
         "mediaFiles": [
             {"archive": name, "pixels": info.get("pixels"), "bytes": info.get("bytes")}
@@ -463,37 +521,67 @@ def _estimate_pages(styles: dict[str, Any], page_setup: dict[str, Any], text_cha
 
 
 def _count_with_word(path: Path) -> int | None:
-    """Точное число страниц через COM Microsoft Word (``win32com``)."""
+    """Точное число страниц через COM Microsoft Word (``win32com``).
+
+    Вызов почти всегда приходит из рабочего потока FastAPI (``asyncio.to_thread``),
+    где COM изначально не инициализирован: без ``pythoncom.CoInitialize()``
+    ``DispatchEx("Word.Application")`` падает с CO_E_NOTINITIALIZED, и
+    ``count_docx_pages`` срывается в приблизительную оценку (``estimated: true``).
+    Поэтому инициализация и ``CoUninitialize()`` строго спарены и выполнены на
+    всех путях выхода (в т. ч. при исключениях), а освобождение COM-ссылок — до
+    ``CoUninitialize``, иначе сборщик мусора дёргает мёртвое apartment.
+    """
     try:
         import pythoncom
         import win32com.client
     except Exception:
         return None
     word = None
+    doc = None
+    com_initialized = False
     try:
-        pythoncom.CoInitialize()
+        try:
+            pythoncom.CoInitialize()
+            com_initialized = True
+        except Exception:
+            # Поток уже инициализирован в другом режиме (RPC_E_CHANGED_MODE) —
+            # работаем как есть, снимать apartment в этом случае нельзя.
+            com_initialized = False
         word = win32com.client.DispatchEx("Word.Application")
-        word.Visible = False
-        for attr, value in (("DisplayAlerts", 0), ("AutomationSecurity", 3)):
+        for attr, value in (
+            ("Visible", False),
+            ("DisplayAlerts", 0),
+            ("AutomationSecurity", 3),
+        ):
             try:
                 setattr(word, attr, value)
             except Exception:
                 pass
         doc = word.Documents.Open(str(path), ReadOnly=True, AddToRecentFiles=False, Visible=False)
         try:
-            pages = int(doc.ComputeStatistics(WD_STATISTIC_PAGES))
-        finally:
-            try:
-                doc.Close(False)
-            except Exception:
-                pass
+            doc.Repaginate()  # полный перенос по страницам — ComputeStatistics точен
+        except Exception:
+            pass
+        pages = int(doc.ComputeStatistics(WD_STATISTIC_PAGES))
         return pages if pages > 0 else None
     except Exception:
         return None
     finally:
+        if doc is not None:
+            try:
+                doc.Close(False)
+            except Exception:
+                pass
+            doc = None
         if word is not None:
             try:
                 word.Quit()
+            except Exception:
+                pass
+            word = None
+        if com_initialized:
+            try:
+                pythoncom.CoUninitialize()
             except Exception:
                 pass
 
