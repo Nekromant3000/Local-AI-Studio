@@ -44,7 +44,7 @@ function PythonRunPair({ run, chatId }: { run: PythonRun; chatId?: string }) {
     run.attempt > 1 ? `попытка ${run.attempt}` : undefined;
   return (
     <>
-      <details open className="rounded-lg border border-emerald-300/15 bg-emerald-300/[0.03]">
+      <details className="rounded-lg border border-emerald-300/15 bg-emerald-300/[0.03]">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-1.5 text-[10.5px] font-medium text-ink-300 hover:text-ink-100">
           <span className="text-[12px] leading-none">🐍</span>
           Python · Код
@@ -68,10 +68,7 @@ function PythonRunPair({ run, chatId }: { run: PythonRun; chatId?: string }) {
       </details>
 
       {running ? null : (
-        <details
-          open={!run.success || Boolean(run.stdout.trim())}
-          className="rounded-lg border border-white/[0.08] bg-white/[0.015]"
-        >
+        <details className="rounded-lg border border-white/[0.08] bg-white/[0.015]">
           <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-1.5 text-[10.5px] font-medium text-ink-300 hover:text-ink-100">
             <span className="text-[12px] leading-none">📤</span>
             Результат выполнения

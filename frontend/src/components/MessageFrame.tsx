@@ -376,16 +376,18 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
       ) : null}
 
       {mainChunk?.codeExecutionResult?.output ? (
-        <div className="mt-2">
-          <div className="mb-1 flex items-center gap-2 text-[10px] uppercase tracking-wider text-ink-400">
+        <details className="mt-2 rounded-lg border border-white/[0.08] bg-white/[0.015]">
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-[10px] uppercase tracking-wider text-ink-400 hover:text-ink-200">
             <Check size={12} className="text-emerald-300" />
             Результат выполнения
             {mainChunk.codeExecutionResult.outcome ? (
               <span className="badge">{mainChunk.codeExecutionResult.outcome}</span>
             ) : null}
+          </summary>
+          <div className="border-t border-white/[0.06] p-2">
+            <CodeBlock code={mainChunk.codeExecutionResult.output} language="text" />
           </div>
-          <CodeBlock code={mainChunk.codeExecutionResult.output} language="text" />
-        </div>
+        </details>
       ) : null}
 
       {mainChunk?.errorMessage ? (
