@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -530,6 +531,16 @@ def _count_with_word(path: Path) -> int | None:
     Поэтому инициализация и ``CoUninitialize()`` строго спарены и выполнены на
     всех путях выхода (в т. ч. при исключениях), а освобождение COM-ссылок — до
     ``CoUninitialize``, иначе сборщик мусора дёргает мёртвое apartment.
+
+    ``DisplayAlerts = 0`` и ``Open(..., ReadOnly=True, AddToRecentFiles=False)``
+    гарантируют подсчёт даже когда файл уже открыт пользователем в Word
+    (замок ``~$…docx``): Word не показывает диалог блокировки и открывает
+    копию только для чтения. Если файл УДЕРЖАН живым Word-экземпляром, сначала
+    пробуем ``GetActiveObject`` + ``GetOpenDocumentByName`` — страницы берутся
+    из уже открытого документа, без повторного ``Open`` (иначе новый экземпляр
+    зависает на модальном «файл занят»). Путь сюда приходит уже абсолютным
+    (см. :func:`count_docx_pages`), т. к. относительные пути Word резолвит от
+    своего каталога; Unicode/кириллица в pywin32 передаются как есть.
     """
     try:
         import pythoncom
@@ -547,6 +558,31 @@ def _count_with_word(path: Path) -> int | None:
             # Поток уже инициализирован в другом режиме (RPC_E_CHANGED_MODE) —
             # работаем как есть, снимать apartment в этом случае нельзя.
             com_initialized = False
+        # 1) Документ УЖЕ открыт в работающем Word (пользователя или другой
+        # сессии): берём точное число страниц из ЖИВОГО документа. Новый
+        # автоматизированный экземпляр при Open занятого файла показывает
+        # модальный диалог «файл занят», который вешает Documents.Open
+        # намертво (диалог не подавляется DisplayAlerts=0). Совпаечение —
+        # перебором Documents по нормализованному FullName: GetOpenDocumentByName
+        # не всегда резолвит полный путь (папки с кириллицей/пробелами).
+        try:
+            running = win32com.client.GetActiveObject("Word.Application")
+            target = os.path.normcase(os.path.abspath(str(path)))
+            for i in range(1, int(running.Documents.Count) + 1):
+                candidate = running.Documents.Item(i)
+                try:
+                    full_name = os.path.normcase(str(candidate.FullName))
+                except Exception:
+                    continue
+                if full_name != target:
+                    continue
+                pages = int(candidate.ComputeStatistics(WD_STATISTIC_PAGES))
+                if pages > 0:
+                    return pages  # к чужому экземпляру не «прикасаемся»: без Quit/Close
+                break
+        except Exception:
+            pass  # Word не запущен или документ не открыт — открываем сами
+        # 2) Файл свободен — открываем в изолированном экземпляре только для чтения.
         word = win32com.client.DispatchEx("Word.Application")
         for attr, value in (
             ("Visible", False),
@@ -643,10 +679,19 @@ def _count_with_soffice(soffice: str, path: Path) -> int | None:
 def count_docx_pages(path: str) -> dict[str, Any]:
     """Число страниц .docx: точное через Word COM или LibreOffice, иначе —
     расчётное (``estimated: true``) по символам (~1800–2000 зн./стр. для
-    14 pt с интервалом 1.5 с поправкой на поля/шрифт/интервал)."""
-    resolved = Path(str(path)).expanduser()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"Файл не найден: {resolved}")
+    14 pt с интервалом 1.5 с поправкой на поля/шрифт/интервал).
+
+    Путь ВСЕГДА приводится к абсолютному (``os.path.abspath``): Word COM
+    резолвит относительные пути от СОБСТВЕННОГО текущего каталога, а не от
+    ``os.getcwd()`` Python-процесса, поэтому ``count_docx_pages("файл.docx")``
+    иначе падал с COM-ошибкой и срывался в ``estimated: true``. Абсолютный
+    путь + ``ReadOnly=True`` (см. :func:`_count_with_word`) корректно работают
+    и с кириллицей (``C:\\Users\\Nekromant\\Documents\\КУРСАЧ_ЕГОРА\\…``),
+    и когда файл уже открыт пользователем в Word (замок ``~$…docx``)."""
+    abs_path = os.path.abspath(os.path.expanduser(str(path)))
+    if not os.path.isfile(abs_path):
+        raise FileNotFoundError(f"Файл не найден: {abs_path}")
+    resolved = Path(abs_path)
     pages = _count_with_word(resolved)
     if pages is not None:
         return {"pages": pages, "estimated": False, "method": "word"}
