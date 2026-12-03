@@ -20,6 +20,10 @@
 папки — относительные пути указывают на реальные файлы пользователя, а перед
 каждым запуском документы папки автоматически снимаются в ``.las_backup/``
 (последние 10 снимков, откат — ``restore_workspace_backup``).
+
+Шаг 8.2: корень ``backend`` добавляется в ``PYTHONPATH`` обоих режимов запуска,
+поэтому скрипту модели доступна готовая утилита «рентгена» документов:
+``from app.docx_inspector import inspect_docx, count_docx_pages``.
 """
 
 from __future__ import annotations
@@ -40,6 +44,11 @@ from .config import DATA_DIR, WORKSPACE_META_DIR
 from .utils import InvalidNameError, atomic_write_json, chat_id_decode, is_within, utc_now_iso
 
 SANDBOX_ROOT = DATA_DIR / "sandbox"
+
+# Шаг 8.2: корень бэкенда в PYTHONPATH скриптов — в коде модели доступна
+# готовая утилита ``from app.docx_inspector import inspect_docx, count_docx_pages``
+# (структурный «рентген» .docx и точный подсчёт страниц).
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 SANDBOX_TIMEOUT_SEC = 20
 MAX_STDIO_CHARS = 20_000
@@ -518,7 +527,9 @@ def run_python_code(
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["MPLBACKEND"] = "Agg"
-    env["PYTHONPATH"] = str(sandbox) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        str(sandbox) + os.pathsep + str(BACKEND_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    )
     env["PYTHONUNBUFFERED"] = "1"
 
     out_path = sandbox / STDOUT_NAME
@@ -669,7 +680,9 @@ def _run_python_in_workspace(
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["MPLBACKEND"] = "Agg"
-    env["PYTHONPATH"] = str(run_dir) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        str(run_dir) + os.pathsep + str(BACKEND_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    )
     env["PYTHONUNBUFFERED"] = "1"
 
     out_path = run_dir / STDOUT_NAME

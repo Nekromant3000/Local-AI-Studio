@@ -476,6 +476,26 @@ def is_docx_attachment(name: str, mime: str, raw_bytes: bytes | None = None) -> 
     return bool(raw_bytes) and looks_like_docx(raw_bytes)
 
 
+def build_docx_passport(raw_bytes: bytes, *, exact_pages: bool = False) -> str:
+    """Компактный «Паспорт документа» (Шаг 8.2): поля/шрифт/отступы, число
+    таблиц/картинок и страниц из структурного «рентгена» ``app.docx_inspector``.
+
+    Только чтение байтов вложений (GAS-JSON не трогается); при любой ошибке —
+    пустая строка, извлечение текста она не ломает. ``exact_pages=True`` —
+    точный подсчёт страниц через Word COM/LibreOffice (медленнее, по умолчанию
+    выключен: используется расчётная оценка ``estimated: true``).
+    """
+    if not raw_bytes or not looks_like_docx(raw_bytes):
+        return ""
+    try:
+        from .docx_inspector import format_docx_passport, inspect_docx_bytes
+
+        info = inspect_docx_bytes(raw_bytes, count_pages=exact_pages)
+        return format_docx_passport(info)
+    except Exception:
+        return ""
+
+
 def drive_public_url(drive_id: str, kind: str) -> str:
     if kind == "youtube":
         return f"https://www.youtube.com/watch?v={drive_id}"

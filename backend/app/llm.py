@@ -16,6 +16,7 @@ import httpx
 
 from .attachments import (
     ATTACHMENT_SLOTS,
+    build_docx_passport,
     get_attachment_bytes,
     is_docx_attachment,
     is_text_attachment,
@@ -633,10 +634,17 @@ def build_messages(
                                         extracted[:MAX_TEXT_ATTACHMENT_CHARS]
                                         + "\n\n[…файл обрезан…]"
                                     )
+                                # Шаг 8.2: компактный «Паспорт документа» (поля, шрифт,
+                                # отступы, таблицы/картинки/страницы) — перед текстом,
+                                # только в памяти запроса, GAS-JSON не трогается.
+                                passport = build_docx_passport(raw_bytes)
+                                doc_text = extracted
+                                if passport:
+                                    doc_text = f"{passport}\n\n{extracted}"
                                 parts.append(
                                     {
                                         "type": "text",
-                                        "text": f"Содержимое документа «{name}»:\n{extracted}",
+                                        "text": f"Содержимое документа «{name}»:\n{doc_text}",
                                     }
                                 )
                                 has_media = True
@@ -1118,9 +1126,18 @@ def build_python_instructions(
         "2) Графики matplotlib: импортируй matplotlib.pyplot и в конце вызови plt.show() — окно не нужен, "
         "все фигуры автоматически сохранятся в PNG и покажутся пользователю.\n"
         f"{rules_extra}"
-        "5) Если запуск вернул ошибку (stderr) — изучи её, исправь и пришли полный исправленный скрипт "
+        "5) Для анализа и вёрстки .docx не пиши «рентген» с нуля — есть готовая утилита: "
+        "`from app.docx_inspector import inspect_docx, count_docx_pages` "
+        "(inspect_docx(path) — поля в мм, шрифт/интервал/отступы, карта заголовков с индексами абзацев, "
+        "картинки word/media с размерами и подписями; count_docx_pages(path) — точное число страниц "
+        "через Word/LibreOffice либо расчётное с estimated: true). При вставке изображений в .docx: "
+        "абзацу картинки и абзацу подписи ставь `keep_with_next = True` (склейка картинки с подписью "
+        "от разрыва по страницам), а крупные изображения масштабируй по высоте "
+        "(например `height=Inches(6.5)`), оставляя ширину пропорциональной, — иначе раздутые картинки "
+        "оставляют пустые половины страниц и ломают подсчёт страниц по ГОСТу.\n"
+        "6) Если запуск вернул ошибку (stderr) — изучи её, исправь и пришли полный исправленный скрипт "
         "в <python>…</python> снова.\n"
-        "6) После удачного выполнения дай финальный ответ пользователю обычным текстом без тега <python>.\n"
+        "7) После удачного выполнения дай финальный ответ пользователю обычным текстом без тега <python>.\n"
         "</python_sandbox>"
     )
 
