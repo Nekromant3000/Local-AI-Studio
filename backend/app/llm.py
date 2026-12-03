@@ -1273,6 +1273,9 @@ async def iter_completion_with_python(
     блоков кода сохраняется из всех шагов цикла и попадает в финальный ответ, а
     если модель «обещает» выполнить код без тега (:data:`PYTHON_INTENT_RE`) —
     делается один повторный запрос с подсказкой :data:`PYTHON_MISSING_CODE_HINT`.
+    В режиме ``always`` на первом шаге цикла (пока :data:`python_runs` пуст) этот
+    повторный запрос делается БЕЗУСЛОВНО: нет тега ``<python>`` — значит код ещё
+    не выполнялся, независимо от текста ответа модели.
     События: обычные
     ``content_delta``/``reasoning_delta`` плюс ``python_ready``/``python_start``/
     ``python_result``; финальный ``final`` несёт ``pythonRuns`` и ``pythonWarning``.
@@ -1362,10 +1365,15 @@ async def iter_completion_with_python(
         if not blocks:
             # Модель явно пишет, что запускает скрипт / ждёт stdout, но не приложила
             # тег кода — один автоматический повторный запрос с подсказкой.
+            # В режиме «always» на первом шаге цикла (ни одного запуска ещё не было)
+            # пинок СТРОГИЙ: если блока <python>…</python> нет, работа кодом не
+            # выполнена независимо от текста ответа — модель может просто выдать
+            # текстовый отчёт без каких-либо слов-маркеров из PYTHON_INTENT_RE.
+            strict_nudge = mode == "always" and not runs
             if (
                 not python_nudge_sent
                 and attempts < PYTHON_MAX_ATTEMPTS
-                and PYTHON_INTENT_RE.search(clean)
+                and (strict_nudge or PYTHON_INTENT_RE.search(clean))
             ):
                 python_nudge_sent = True
                 messages.append({"role": "assistant", "content": clean or content})
