@@ -186,6 +186,11 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
 _FOLDER_PICKER_SCRIPT = """
 import sys
 try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+try:
     import tkinter as tk
     from tkinter import filedialog
 except Exception as exc:
@@ -208,17 +213,23 @@ def _open_native_folder_dialog(title: str = "Выберите папку чат�
     запускается отдельным процессом python: модальный диалог не блокирует
     event loop FastAPI, а сам subprocess выполняется в воркер-потоке.
     Возвращает выбранный путь либо "" (пользователь отменил)."""
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
         "timeout": 600,
+        "env": env,
     }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        result = subprocess.run([sys.executable, "-c", _FOLDER_PICKER_SCRIPT, title], **kwargs)
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", _FOLDER_PICKER_SCRIPT, title], **kwargs
+        )
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(504, "Окно выбора папки не дождлось ответа (таймаут 10 минут)") from exc
     except OSError as exc:
