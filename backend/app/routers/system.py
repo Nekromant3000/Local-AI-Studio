@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -27,6 +28,15 @@ from ..config import (
 )
 from ..docx import docx_bytes_to_markdown
 from ..llm import MAX_TEXT_ATTACHMENT_CHARS
+from ..python_executor import (
+    WorkspaceError,
+    _workspace_meta_file,
+    clear_workspace_meta,
+    restore_workspace_backup,
+    save_workspace_meta,
+    workspace_dir_for,
+    workspace_info,
+)
 from ..system_presets import (
     delete_preset,
     import_presets_from_chats,
@@ -185,14 +195,15 @@ root = tk.Tk()
 root.withdraw()
 root.attributes("-topmost", True)
 try:
-    path = filedialog.askdirectory(title="Выберите папку чатов Google AI Studio")
+    title = sys.argv[1] if len(sys.argv) > 1 else "Выберите папку"
+    path = filedialog.askdirectory(title=title)
 finally:
     root.destroy()
 print(path or "")
 """
 
 
-def _open_native_folder_dialog() -> str:
+def _open_native_folder_dialog(title: str = "Выберите папку чатов Google AI Studio") -> str:
     """Нативное окно выбора папки (Windows shell через tkinter.filedialog)
     запускается отдельным процессом python: модальный диалог не блокирует
     event loop FastAPI, а сам subprocess выполняется в воркер-потоке.
@@ -207,7 +218,7 @@ def _open_native_folder_dialog() -> str:
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        result = subprocess.run([sys.executable, "-c", _FOLDER_PICKER_SCRIPT], **kwargs)
+        result = subprocess.run([sys.executable, "-c", _FOLDER_PICKER_SCRIPT, title], **kwargs)
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(504, "Окно выбора папки не дождлось ответа (таймаут 10 минут)") from exc
     except OSError as exc:
@@ -246,6 +257,78 @@ async def select_chat_dir(path: str | None = None) -> dict[str, Any]:
         "chatDir": str(resolved),
         "chatDirExists": resolved.is_dir(),
     }
+
+
+class WorkspaceBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    dir: str = ""
+
+
+@router.post("/system/pick-folder")
+async def pick_folder(path: str | None = None) -> dict[str, Any]:
+    """Нативное окно выбора произвольной папки ПК (Шаг 8.1). Путь при этом
+    никуда не сохраняется — его использует вызывающий (привязка чата).
+    Если ``path`` передан явно (тесты), диалог не открывается."""
+    folder = path.strip() if path and path.strip() else await run_in_threadpool(
+        lambda: _open_native_folder_dialog("Выберите рабочую папку для Python")
+    )
+    if not folder:
+        return {"ok": False, "cancelled": True, "folder": ""}
+    try:
+        resolved = Path(folder).expanduser().resolve()
+    except OSError as exc:
+        raise HTTPException(400, f"Некорректный путь к папке: {exc}") from exc
+    if not resolved.is_dir():
+        raise HTTPException(400, f"Папка не существует: {resolved}")
+    return {"ok": True, "cancelled": False, "folder": str(resolved), "exists": True}
+
+
+def _workspace_or_404(chat_id: str) -> None:
+    """404 для чужих/кривых chat_id — все workspace-роуты чата через это."""
+    if _workspace_meta_file(chat_id) is None:
+        raise HTTPException(404, "Чат не найден")
+
+
+@router.get("/chats/{chat_id}/workspace")
+def get_chat_workspace(chat_id: str) -> dict[str, Any] | None:
+    """Привязанная рабочая папка чата (или ``null`` — если не привязана)."""
+    _workspace_or_404(chat_id)
+    return workspace_info(chat_id)
+
+
+@router.post("/chats/{chat_id}/workspace")
+def set_chat_workspace(chat_id: str, payload: WorkspaceBody) -> dict[str, Any]:
+    """Привязывает чат к рабочей папке ПК: Python-инструмент будет выполнять
+    скрипты прямо в ней, с автоматическими снимками в ``.las_backup``."""
+    _workspace_or_404(chat_id)
+    try:
+        save_workspace_meta(chat_id, payload.dir)
+    except WorkspaceError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return workspace_info(chat_id) or {}
+
+
+@router.delete("/chats/{chat_id}/workspace")
+def delete_chat_workspace(chat_id: str) -> dict[str, Any]:
+    """Снимает привязку (папка пользователя и её содержимое не трогаются)."""
+    _workspace_or_404(chat_id)
+    clear_workspace_meta(chat_id)
+    return {"ok": True}
+
+
+@router.post("/chats/{chat_id}/workspace/restore")
+async def restore_chat_workspace(chat_id: str) -> dict[str, Any]:
+    """Откат содержимого рабочей папки из последнего снимка ``.las_backup``."""
+    _workspace_or_404(chat_id)
+    workspace = workspace_dir_for(chat_id)
+    if workspace is None:
+        raise HTTPException(400, "Рабочая папка не привязана или недоступна.")
+    try:
+        backup_name, restored = await run_in_threadpool(restore_workspace_backup, workspace)
+    except WorkspaceError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "restored": restored, "backup": backup_name}
 
 
 @router.get("/system/presets")

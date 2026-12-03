@@ -30,6 +30,8 @@ ATTACHMENTS_DIR = DATA_DIR / "attachments"
 URL_CACHE_DIR = DATA_DIR / "url_cache"
 CHAT_META_DIR = DATA_DIR / "chat_meta"
 YOUTUBE_CACHE_DIR = DATA_DIR / "youtube_cache"
+# Шаг 8.1: привязки чатов к рабочим папкам ПК (Python выполняет код прямо в них).
+WORKSPACE_META_DIR = DATA_DIR / "workspaces"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
@@ -155,6 +157,7 @@ def ensure_dirs() -> None:
         URL_CACHE_DIR,
         CHAT_META_DIR,
         YOUTUBE_CACHE_DIR,
+        WORKSPACE_META_DIR,
     ):
         path.mkdir(parents=True, exist_ok=True)
 

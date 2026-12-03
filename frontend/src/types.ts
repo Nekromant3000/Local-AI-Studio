@@ -645,3 +645,13 @@ export interface StreamingState {
 }
 
 export type TraceSnapshot = { key: string; steps: TraceStep[] };
+
+/** Шаг 8.1: привязанная рабочая папка ПК для Python-инструмента (снимок из бэкенда). */
+export interface WorkspaceInfo {
+  dir: string;
+  exists: boolean;
+  fileCount: number;
+  fileNames: string[];
+  backupCount: number;
+  updatedAt: string | null;
+}

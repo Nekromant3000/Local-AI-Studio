@@ -30,6 +30,7 @@ import type {
   ThinkingLevel,
   TokenStats,
   UrlContextItem,
+  WorkspaceInfo,
   YoutubeTranscriptMode,
   YoutubeVideo,
 } from "../types";
@@ -82,6 +83,14 @@ interface AppState {
   // ── Python-песочница (Шаг 7.2) ──
   pythonMode: PythonMode;
   setPythonMode: (mode: PythonMode) => void;
+
+  // ── Рабочая папка ПК для Python (Шаг 8.1) ──
+  workspace: WorkspaceInfo | null;
+  workspaceLoading: boolean;
+  refreshWorkspace: () => Promise<void>;
+  pickWorkspace: () => Promise<void>;
+  detachWorkspace: () => Promise<void>;
+  restoreWorkspaceBackup: () => Promise<void>;
 
   bootstrap: () => Promise<void>;
   loadChats: (refresh?: boolean) => Promise<void>;
@@ -365,6 +374,77 @@ export const useAppStore = create<AppState>()((set, get) => ({
     set({ pythonMode: mode });
   },
 
+  workspace: null,
+  workspaceLoading: false,
+
+  refreshWorkspace: async () => {
+    const chatId = get().activeId;
+    if (!chatId) {
+      set({ workspace: null, workspaceLoading: false });
+      return;
+    }
+    set({ workspaceLoading: true });
+    try {
+      const workspace = await api.getChatWorkspace(chatId);
+      // чат мог смениться, пока шёл запрос
+      if (get().activeId === chatId) set({ workspace, workspaceLoading: false });
+    } catch {
+      if (get().activeId === chatId) set({ workspace: null, workspaceLoading: false });
+    }
+  },
+
+  pickWorkspace: async () => {
+    if (!get().activeId) {
+      set({ error: "Сначала откройте чат, чтобы привязать рабочую папку." });
+      return;
+    }
+    set({ workspaceLoading: true, error: null });
+    try {
+      const picked = await api.pickWorkspaceFolder();
+      if (picked.cancelled || !picked.ok) {
+        set({ workspaceLoading: false });
+        if (picked.error) set({ error: picked.error });
+        return;
+      }
+      const workspace = await api.setChatWorkspace(get().activeId!, picked.folder);
+      set({
+        workspace,
+        workspaceLoading: false,
+        notice: `Рабочая папка привязана: ${workspace.dir}`,
+      });
+    } catch (error) {
+      set({ error: errorMessage(error), workspaceLoading: false });
+    }
+  },
+
+  detachWorkspace: async () => {
+    const chatId = get().activeId;
+    const dir = get().workspace?.dir;
+    if (!chatId) return;
+    try {
+      await api.clearChatWorkspace(chatId);
+      set({ workspace: null, notice: dir ? `Рабочая папка отключена: ${dir}` : "Рабочая папка отключена" });
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  restoreWorkspaceBackup: async () => {
+    const chatId = get().activeId;
+    if (!chatId || !get().workspace) return;
+    try {
+      const result = await api.restoreChatWorkspaceBackup(chatId);
+      if (!result.ok) {
+        set({ error: result.error || "Нет доступных бэкапов для отката." });
+        return;
+      }
+      set({ notice: `Откат из ${result.backup}: восстановлено файлов — ${result.restored}` });
+      void get().refreshWorkspace();
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
   bootstrap: async () => {
     set({ loadingChats: true, error: null });
     try {
@@ -420,6 +500,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
         saveState: "idle",
         streaming: null,
         uploadQueue: [],
+        workspace: null,
         error: null,
         notice: `Папка чатов: ${response.chatDir}`,
       });
@@ -468,6 +549,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       tokenStats: null,
       compaction: null,
       urlContextItems: [],
+      workspace: null,
       draftText: "",
     });
     localStorage.setItem(LAST_CHAT_KEY, id);
@@ -478,6 +560,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       void get().refreshTokens();
       void get().refreshCompaction();
       void get().refreshUrlContext();
+      void get().refreshWorkspace();
       const local = localSettingsFor(doc, get().settings);
       if (get().modelsBaseUrl !== local.baseUrl) {
         void get().loadModels(false);
@@ -502,6 +585,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
         generating: false,
         dirty: false,
         compaction: null,
+        workspace: null,
       }));
       localStorage.setItem(LAST_CHAT_KEY, doc.id);
       void get().refreshTokens();
@@ -1304,6 +1388,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
                     : [...prev, { ...run, running: false }];
                 return { streaming: { ...state.streaming, pythonRuns } };
               });
+              // Шаг 8.1: после запуска в рабочей папке появляется новый бэкап/файлы — обновляем plate.
+              if (get().workspace) void get().refreshWorkspace();
               return;
             }
             if (event.type === "reasoning_delta") {

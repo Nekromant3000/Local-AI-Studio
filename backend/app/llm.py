@@ -28,7 +28,7 @@ from .config import (
 )
 from . import search_service
 from .docx import docx_bytes_to_markdown
-from .python_executor import collect_chat_files, run_python_code
+from .python_executor import collect_chat_files, list_workspace_files, run_python_code, workspace_dir_for
 from .tokens import (
     ANCHOR_MESSAGES,
     ARCHIVE_GUARD_TAIL_TOKENS,
@@ -1056,15 +1056,52 @@ def _strip_python_blocks(text: str) -> str:
     return PYTHON_TAG_RE.sub("", text).strip()
 
 
-def build_python_instructions(files: list[str], mode: str) -> str:
-    """Блок ``<python_sandbox>`` с правилами вызова кода и списком файлов песочницы."""
-    if files:
-        files_line = (
-            "Файлы, уже лежащие в рабочей папке (открывай напрямую по имени): "
-            + ", ".join(files)
+def build_python_instructions(
+    files: list[str],
+    mode: str,
+    workspace_dir: str | None = None,
+) -> str:
+    """Блок ``<python_sandbox>`` с правилами вызова кода и списком файлов песочницы.
+
+    Если ``workspace_dir`` задан (Шаг 8.1), рабочая папка — реальная папка ПК
+    пользователя: скрипт работает с её файлами на месте, перед каждым запуском
+    создаётся автоматический снимок в ``.las_backup/``."""
+    if workspace_dir:
+        header = (
+            "У тебя есть Python-инструмент, который выполняет скрипты ПРЯМО в рабочей папке "
+            f"на компьютере пользователя: {workspace_dir} (таймаут запуска 20 с, "
+            f"до {PYTHON_MAX_ATTEMPTS} попыток за ответ).\n"
+        )
+        if files:
+            files_line = (
+                "Файлы в этой папке (открывай напрямую по имени, она уже является рабочей "
+                "директорией процесса): " + ", ".join(files)
+            )
+        else:
+            files_line = "В этой папке пока нет файлов — создавай всё сам."
+        rules_extra = (
+            "3) Ты работаешь НА МЕСТЕ: open()/docx.Document() с относительным путём читают и "
+            "меняют реальные файлы пользователя. Перед каждым запуском папка автоматически "
+            "полностью снимается в .las_backup/ (эти изменения обратимы — не бойся править файлы).\n"
+            "4) Интернет отключён; не выходи за пределы рабочей папки (пути вида C:\\\\... не нужны — "
+            "всё уже относительно неё); таймаут 20 секунд.\n"
         )
     else:
-        files_line = "Файлов в рабочей папке нет — создавай всё сам."
+        header = (
+            "У тебя есть локальная песочница Python (рабочая папка этого чата, таймаут запуска 20 с, "
+            f"до {PYTHON_MAX_ATTEMPTS} попыток за ответ).\n"
+        )
+        if files:
+            files_line = (
+                "Файлы, уже лежащие в рабочей папке (открывай напрямую по имени): "
+                + ", ".join(files)
+            )
+        else:
+            files_line = "Файлов в рабочей папке нет — создавай всё сам."
+        rules_extra = (
+            "3) Итоговые файлы (PNG/CSV/XLSX/…) сохраняй в рабочую папку — они станут доступны для скачивания.\n"
+            "4) Интернет отключён; работай только внутри рабочей папки; таймаут 20 секунд.\n"
+        )
     obligation = (
         "Для этой задачи ты ОБЯЗАН выполнить работу кодом"
         if mode == "always"
@@ -1072,8 +1109,7 @@ def build_python_instructions(files: list[str], mode: str) -> str:
     )
     return (
         "<python_sandbox>\n"
-        "У тебя есть локальная песочница Python (рабочая папка этого чата, таймаут запуска 20 с, "
-        f"до {PYTHON_MAX_ATTEMPTS} попыток за ответ).\n"
+        f"{header}"
         f"{obligation} — оберни полный готовый скрипт в теги <python>…</python>: ровно один блок "
         "за ответ, без пояснений внутри тегов, код должен быть самодостаточным.\n"
         f"{files_line}\n"
@@ -1081,8 +1117,7 @@ def build_python_instructions(files: list[str], mode: str) -> str:
         "1) Все промежуточные результаты печатай через print() — stdout вернётся тебе следующим сообщением.\n"
         "2) Графики matplotlib: импортируй matplotlib.pyplot и в конце вызови plt.show() — окно не нужен, "
         "все фигуры автоматически сохранятся в PNG и покажутся пользователю.\n"
-        "3) Итоговые файлы (PNG/CSV/XLSX/…) сохраняй в рабочую папку — они станут доступны для скачивания.\n"
-        "4) Интернет отключён; работай только внутри рабочей папки; таймаут 20 секунд.\n"
+        f"{rules_extra}"
         "5) Если запуск вернул ошибку (stderr) — изучи её, исправь и пришли полный исправленный скрипт "
         "в <python>…</python> снова.\n"
         "6) После удачного выполнения дай финальный ответ пользователю обычным текстом без тега <python>.\n"
@@ -1107,6 +1142,12 @@ def _python_report(result: dict[str, Any], attempt: int, max_attempts: int) -> s
     files = [str(item.get("name")) for item in result.get("outputFiles") or [] if item.get("name")]
     if files:
         lines.append("Новые/изменённые файлы в рабочей папке: " + ", ".join(files))
+    edited = [str(name) for name in result.get("editedFiles") or [] if name]
+    if edited:
+        lines.append(
+            "Новые/изменённые файлы в рабочей папке пользователя: " + ", ".join(edited)
+            + (f" (снимок до запуска: .las_backup/{result.get('backup')})" if result.get("backup") else "")
+        )
     if result.get("success"):
         lines.append(
             "Опирайся на этот вывод и дай финальный ответ пользователю обычным текстом. "
@@ -1151,18 +1192,30 @@ async def iter_completion_with_python(
     """
     mode = normalize_python_mode(python_mode)
     files: list[tuple[str, bytes]] = []
-    if mode != "off" and chat_id and isinstance(chat_raw, dict):
+    workspace = workspace_dir_for(chat_id) if (mode != "off" and chat_id) else None
+    if not workspace and mode != "off" and chat_id and isinstance(chat_raw, dict):
         try:
             files = await asyncio.to_thread(collect_chat_files, chat_raw)
         except Exception:
             files = []
     python_active = mode != "off" and bool(chat_id) and (
-        mode == "always" or bool(files) or bool(PYTHON_TRIGGER_RE.search(question_text or ""))
+        mode == "always" or bool(files) or bool(workspace) or bool(PYTHON_TRIGGER_RE.search(question_text or ""))
     )
     if python_active:
-        names = [name for name, _ in files]
-        append_to_last_user(messages, build_python_instructions(names, mode))
-        yield {"type": "python_ready", "mode": mode, "files": names}
+        if workspace is not None:
+            names = await asyncio.to_thread(list_workspace_files, workspace)
+        else:
+            names = [name for name, _ in files]
+        append_to_last_user(
+            messages,
+            build_python_instructions(names, mode, str(workspace) if workspace else None),
+        )
+        yield {
+            "type": "python_ready",
+            "mode": mode,
+            "files": names,
+            "workspace": str(workspace) if workspace else None,
+        }
 
     def stream_kwargs() -> dict[str, Any]:
         return dict(
@@ -1237,6 +1290,10 @@ async def iter_completion_with_python(
                 "outputFiles": result.get("outputFiles") or [],
                 "timedOut": bool(result.get("timedOut")),
             }
+            if result.get("workspace"):
+                run_record["workspace"] = str(result.get("workspace"))
+                run_record["editedFiles"] = result.get("editedFiles") or []
+                run_record["backup"] = result.get("backup")
             runs.append(run_record)
             yield {"type": "python_result", **run_record}
             reports.append(_python_report(result, attempts, PYTHON_MAX_ATTEMPTS))

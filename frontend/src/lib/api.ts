@@ -13,6 +13,7 @@ import type {
   TokenStats,
   UploadedAsset,
   UrlContextItem,
+  WorkspaceInfo,
   YoutubeFrame,
   YoutubeMeta,
   YoutubeTranscript,
@@ -269,6 +270,43 @@ export const api = {
     chatDirExists?: boolean;
   }> {
     return request(`/system/select-chat-dir`, { method: "POST" });
+  },
+
+  // ----- Рабочая папка ПК для Python-инструмента (Шаг 8.1) -----
+  pickWorkspaceFolder(): Promise<{
+    ok: boolean;
+    cancelled?: boolean;
+    folder: string;
+    exists?: boolean;
+    error?: string;
+  }> {
+    return request(`/system/pick-folder`, { method: "POST" });
+  },
+
+  getChatWorkspace(chatId: string): Promise<WorkspaceInfo | null> {
+    return request<WorkspaceInfo | null>(`/chats/${encodeURIComponent(chatId)}/workspace`);
+  },
+
+  setChatWorkspace(chatId: string, dir: string): Promise<WorkspaceInfo> {
+    return request<WorkspaceInfo>(`/chats/${encodeURIComponent(chatId)}/workspace`, {
+      method: "POST",
+      body: JSON.stringify({ dir }),
+    });
+  },
+
+  clearChatWorkspace(chatId: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/chats/${encodeURIComponent(chatId)}/workspace`, {
+      method: "DELETE",
+    });
+  },
+
+  restoreChatWorkspaceBackup(chatId: string): Promise<{
+    ok: boolean;
+    restored: number;
+    backup?: string;
+    error?: string;
+  }> {
+    return request(`/chats/${encodeURIComponent(chatId)}/workspace/restore`, { method: "POST" });
   },
 
   getSystemPresets(): Promise<{ presets: SystemPreset[] }> {

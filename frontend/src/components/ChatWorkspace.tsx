@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   Clock,
+  FolderOpen,
   Loader2,
   MessageSquare,
   RefreshCw,
@@ -249,6 +250,7 @@ export default function ChatWorkspace() {
   const streaming = useAppStore((state) => state.streaming);
   const isHistoryOpen = useAppStore((state) => state.isHistoryOpen);
   const queueFiles = useAppStore((state) => state.queueFiles);
+  const workspace = useAppStore((state) => state.workspace);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -361,6 +363,19 @@ export default function ChatWorkspace() {
               queueFiles(event.dataTransfer.files);
             }}
           >
+            {doc && workspace && (
+              <div className="mx-auto mt-3 w-full max-w-4xl px-3 sm:px-5">
+                <div className="flex items-center gap-2 rounded-lg border border-amber-300/20 bg-amber-400/[0.06] px-3 py-1.5 text-[10.5px] text-amber-200/90">
+                  <FolderOpen size={12} className="shrink-0 text-amber-300" />
+                  <span className="truncate font-mono" title={workspace.dir}>
+                    {workspace.dir}
+                  </span>
+                  <span className="ml-auto shrink-0 text-[9.5px] text-ink-500">
+                    Python выполняет код прямо здесь
+                  </span>
+                </div>
+              </div>
+            )}
             {loadingDoc ? (
               <LoadingSkeleton />
             ) : !doc ? (

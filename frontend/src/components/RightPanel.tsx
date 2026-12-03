@@ -5,6 +5,7 @@ import {
   Coins,
   Cpu,
   Download,
+  FolderOpen,
   Gauge,
   Globe,
   Info,
@@ -16,6 +17,7 @@ import {
   PenLine,
   Pin,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Send,
@@ -155,6 +157,11 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const updateGlobalSettings = useAppStore((state) => state.updateGlobalSettings);
   const pythonMode = useAppStore((state) => state.pythonMode);
   const setPythonMode = useAppStore((state) => state.setPythonMode);
+  const workspace = useAppStore((state) => state.workspace);
+  const workspaceLoading = useAppStore((state) => state.workspaceLoading);
+  const pickWorkspace = useAppStore((state) => state.pickWorkspace);
+  const detachWorkspace = useAppStore((state) => state.detachWorkspace);
+  const restoreWorkspaceBackup = useAppStore((state) => state.restoreWorkspaceBackup);
   const compaction = useAppStore((state) => state.compaction);
   const compactionLoading = useAppStore((state) => state.compactionLoading);
   const compactNow = useAppStore((state) => state.compactNow);
@@ -1271,6 +1278,64 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                     {option.label}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            {/* Шаг 8.1: рабочая папка ПК — Python выполняет скрипты прямо в ней */}
+            <div className="rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-ink-200">
+                <FolderOpen size={11} className={workspace ? "text-amber-300" : "text-ink-500"} />
+                Рабочая папка ПК
+                {workspaceLoading && <Loader2 size={10} className="ml-auto animate-spin text-ink-500" />}
+              </div>
+              {workspace ? (
+                <>
+                  <div
+                    className="mt-1 truncate font-mono text-[9px] text-amber-200/90"
+                    title={workspace.dir}
+                  >
+                    {workspace.dir}
+                  </div>
+                  <div className="mt-0.5 text-[9px] text-ink-500">
+                    {workspace.exists
+                      ? `Файлов: ${workspace.fileCount} · бэкапов: ${workspace.backupCount} · изменения без копий`
+                      : "Папка недоступна — проверьте, что она существует"}
+                  </div>
+                </>
+              ) : (
+                <div className="mt-0.5 text-[9px] text-ink-500">
+                  Не привязана. По умолчанию код выполняется во временной песочнице чата.
+                </div>
+              )}
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  className="chip py-0.5 text-[9.5px]"
+                  onClick={pickWorkspace}
+                  disabled={workspaceLoading}
+                >
+                  Выбрать папку…
+                </button>
+                {workspace && (
+                  <>
+                    <button
+                      type="button"
+                      className="chip py-0.5 text-[9.5px]"
+                      title="Вернуть последнее содержимое из последней папки в .las_backup"
+                      onClick={restoreWorkspaceBackup}
+                    >
+                      <RotateCcw size={10} />
+                      Откатить бэкап{workspace.backupCount ? ` (${workspace.backupCount})` : ""}
+                    </button>
+                    <button
+                      type="button"
+                      className="chip py-0.5 text-[9.5px]"
+                      onClick={detachWorkspace}
+                    >
+                      Отключить
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>
