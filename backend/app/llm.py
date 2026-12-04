@@ -1032,9 +1032,10 @@ async def iter_search_events(
 
 # ---------------------------------------------------------------------------
 # Шаг 7.1 — Python-песочница: режим, промпт-инструкция и ReAct-цикл
-# «модель → <python>…</python> → выполнение → stderr обратно модели» (до 4
-# шагов). Запуск — app/python_executor.py; цикл ничего не пишет в JSON чата,
-# шаги складываются в pythonRuns метаданных ответа и в Live Trace.
+# «модель → <python>…</python> → выполнение → stdout/stderr + перехваченные
+# PNG обратно модели» (до 4 шагов). Запуск — app/python_executor.py; цикл
+# ничего не пишет в JSON чата, шаги складываются в pythonRuns метаданных
+# ответа и в Live Trace.
 # ---------------------------------------------------------------------------
 
 PYTHON_MODES = ("auto", "always", "off")
@@ -1073,6 +1074,16 @@ PYTHON_FREE_MODE_DIRECTIVE_LINE = (
     "Основная работа кодом уже выполнена. Если дополнительных вычислений не требуется — "
     "сразу дай финальный текстовый отчёт пользователю без тега <python>; новый блок "
     "<python>…</python> присылай только если действительно нужен ещё один расчёт."
+)
+# Visual Self-Correction: PNG-графики, перехваченные песочницей, возвращаются
+# мультимодальной модели в формате OpenAI Vision (не более последних
+# PYTHON_MAX_IMAGES_PER_STEP за один шаг цикла) с директивой проверить вёрстку
+# картинки и при дефектах перерисовать её на следующем шаге.
+PYTHON_MAX_IMAGES_PER_STEP = 3
+PYTHON_IMAGE_HINT = (
+    "Внимательно посмотри на прикреплённое изображение, которое сгенерировал твой "
+    "скрипт. Если текст пересекается, обрезается или выглядит неаккуратно — исправь "
+    "координаты и перерисуй на следующем шаге."
 )
 
 
@@ -1269,7 +1280,12 @@ async def iter_completion_with_python(
     прислала
     ``<python>…</python>`` — код выполняется, результат (а при ошибке — stderr
     с директивой исправить код) возвращается модели новым user-сообщением, и цикл
-    повторяется (до :data:`PYTHON_MAX_ATTEMPTS` запусков). Текст модели до и после
+    повторяется (до :data:`PYTHON_MAX_ATTEMPTS` запусков). Если запуск перехватил
+    PNG-графики, ответ шага формируется в мультимодальном формате OpenAI Vision
+    (``content`` — список text/image_url с последними
+    :data:`PYTHON_MAX_IMAGES_PER_STEP` картинками) и дополняется подсказкой
+    :data:`PYTHON_IMAGE_HINT` — Visual Self-Correction: модель видит нарисованные
+    ею диаграммы и при дефектах вёрстки перерисовывает их на следующем шаге. Текст модели до и после
     блоков кода сохраняется из всех шагов цикла и попадает в финальный ответ, а
     если модель «обещает» выполнить код без тега (:data:`PYTHON_INTENT_RE`) —
     делается один повторный запрос с подсказкой :data:`PYTHON_MISSING_CODE_HINT`.
@@ -1388,6 +1404,7 @@ async def iter_completion_with_python(
             break
 
         reports: list[str] = []
+        image_parts: list[dict[str, Any]] = []
         for code in blocks:
             if attempts >= PYTHON_MAX_ATTEMPTS:
                 warning = (
@@ -1420,13 +1437,37 @@ async def iter_completion_with_python(
             runs.append(run_record)
             yield {"type": "python_result", **run_record}
             reports.append(_python_report(result, attempts, PYTHON_MAX_ATTEMPTS))
+            # Visual Self-Correction: перехваченные PNG (raw base64 из песочницы)
+            # становятся полноценными image_url-частями следующего хода модели.
+            for image_b64 in (result.get("images") or [])[-PYTHON_MAX_IMAGES_PER_STEP:]:
+                image_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{image_b64}"},
+                    }
+                )
 
         # Код остаётся в истории запроса: блоки <python>…</python> вырезаются
         # только из финального ответа чата, а не из сообщений цикла. На 2-м и
         # 3-м витках модель видит собственный скрипт и правит его по stderr,
         # а не переписывает вслепую с нуля.
         messages.append({"role": "assistant", "content": content or "(пропуск: был только код)"})
-        messages.append({"role": "user", "content": "\n\n".join(reports)})
+        report_text = "\n\n".join(reports)
+        if image_parts:
+            # Мультимодальный ответ шага (OpenAI Vision): текст отчёта + подсказка
+            # о визуальной проверке + сами картинки, чтобы модель видела графики,
+            # которые нарисовала, и могла их перерисовать при дефектах вёрстки.
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"{report_text}\n\n{PYTHON_IMAGE_HINT}"},
+                        *image_parts,
+                    ],
+                }
+            )
+        else:
+            messages.append({"role": "user", "content": report_text})
         # Фикс зацикливания режима «always»: как только хотя бы один скрипт отработал
         # успешно, принудительная директива заменяется на свободную — следующий шаг
         # цикла пишет финальный текстовый отчёт без тега <python>.
