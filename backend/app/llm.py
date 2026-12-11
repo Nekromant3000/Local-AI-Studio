@@ -1652,13 +1652,16 @@ async def stream_completion(
     # для Qwen4 → HIGH; модели без reasoning → NONE). Правила high/xhigh
     # (фиксация temperature/max_tokens и depth-промпт) сохраняются как были.
     level = resolve_model_thinking_level(model, thinking_level)
-    thinking_on = level != "NONE"
+    # Фиксация max_tokens = 65 536 и отключение temperature/top_p — СТРОГО для
+    # глубоких уровней «high» и «xhigh». На off/low/medium в API уходят
+    # пользовательские temperature и max_output_tokens из настроек чата.
+    deep_level = level in ("HIGH", "EXTRA_HIGH")
     # Нативный xhigh (Qwen4): в OpenAI-совместимый API уходит reasoning_effort
     # "xhigh" как есть; программный xhigh остальных reasoning-моделей и дальше
     # маппится на "high" (REASONING_EFFORT_BY_LEVEL), как и раньше.
     native_xhigh = level == "EXTRA_HIGH" and model_thinking_profile(model)["nativeXhigh"]
     effort = "xhigh" if native_xhigh else REASONING_EFFORT_BY_LEVEL.get(level, "none")
-    effective_max = THINKING_MAX_OUTPUT_TOKENS if thinking_on else max(1, int(max_output_tokens))
+    effective_max = THINKING_MAX_OUTPUT_TOKENS if deep_level else max(1, int(max_output_tokens))
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -1666,7 +1669,7 @@ async def stream_completion(
         "max_tokens": effective_max,
         "reasoning_effort": effort,
     }
-    if not thinking_on:
+    if not deep_level:
         payload["temperature"] = float(temperature)
         payload["top_p"] = float(top_p)
 

@@ -69,10 +69,10 @@ const THINKING_OPTIONS: Array<{
   hint: string;
 }> = [
   { value: "NONE", apiName: "off", label: "Off", hint: "Без размышлений: Temperature и Top P доступны, reasoning_effort=none" },
-  { value: "LOW", apiName: "low", label: "Low", hint: "reasoning_effort=low, Max Output Tokens = 65 536" },
-  { value: "MEDIUM", apiName: "medium", label: "Medium", hint: "reasoning_effort=medium, Max Output Tokens = 65 536" },
-  { value: "HIGH", apiName: "high", label: "High", hint: "reasoning_effort=high + глубокий разбор сценариев (depth prompting)" },
-  { value: "EXTRA_HIGH", apiName: "xhigh", label: "XHigh", hint: "Максимально глубокий пошаговый разбор, reasoning_effort=high" },
+  { value: "LOW", apiName: "low", label: "Low", hint: "reasoning_effort=low; Temperature и Top P доступны для настройки" },
+  { value: "MEDIUM", apiName: "medium", label: "Medium", hint: "reasoning_effort=medium; Temperature и Top P доступны для настройки" },
+  { value: "HIGH", apiName: "high", label: "High", hint: "reasoning_effort=high + глубокий разбор сценариев (depth prompting); Temperature скрыта, Max Output Tokens = 65 536" },
+  { value: "EXTRA_HIGH", apiName: "xhigh", label: "XHigh", hint: "Максимально глубокий пошаговый разбор, reasoning_effort=high; Temperature скрыта, Max Output Tokens = 65 536" },
 ];
 
 const SEARCH_MODE_OPTIONS: Array<{ value: SearchMode; label: string; hint: string }> = [
@@ -362,11 +362,17 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   };
 
   const thinkingOn = settings.thinkingLevel !== "NONE";
+  // Скрывать Temperature и фиксировать Max Output Tokens = 65 536 СТРОГО для
+  // уровней API «high» и «xhigh» (канонические HIGH / EXTRA_HIGH). На
+  // Off/Low/Medium слайдер Temperature открыт и редактируем, а в API уходят
+  // пользовательские temperature и maxOutputTokens (как и на бэкенде).
+  const temperatureLocked =
+    settings.thinkingLevel === "HIGH" || settings.thinkingLevel === "EXTRA_HIGH";
 
   const commitMaxTokens = () => {
     const value = Math.min(262144, Math.max(1, Math.round(maxTokens || 8192)));
-    setMaxTokens(thinkingOn ? 65536 : value);
-    if (!thinkingOn && value !== settings.maxOutputTokens) {
+    setMaxTokens(temperatureLocked ? 65536 : value);
+    if (!temperatureLocked && value !== settings.maxOutputTokens) {
       updateLocalApi({ maxOutputTokens: value });
     }
   };
@@ -955,9 +961,11 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 Thinking Level
               </div>
               <div className="mt-0.5 text-[9.5px] leading-relaxed text-ink-500">
-                {thinkingOn
-                  ? "Temperature отключается, Max Output Tokens фиксируется на 65 536, в API передаётся reasoning_effort."
-                  : "Мышление выключено: Temperature и Top P доступны, в API передаётся reasoning_effort=none."}
+                {temperatureLocked
+                  ? "Глубокое размышление: Temperature скрыта и не отправляется, Max Output Tokens фиксируется на 65 536, в API передаётся reasoning_effort."
+                  : thinkingOn
+                    ? "Размышление включено: в API передаётся reasoning_effort выбранного уровня, Temperature и Top P доступны для настройки."
+                    : "Мышление выключено: Temperature и Top P доступны, в API передаётся reasoning_effort=none."}
               </div>
               <div className="mt-2 flex flex-wrap gap-1">
                 {thinkingOptions.map((option) => (
@@ -986,7 +994,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               </div>
             </div>
 
-            {thinkingOn ? (
+            {temperatureLocked ? (
               <div className="flex items-center gap-2 rounded-lg border border-violet-300/15 bg-violet-400/[0.04] px-2.5 py-2 text-[9.5px] text-violet-200/80">
                 <Lock size={11} />
                 Temperature скрыта и не отправляется. Max Output Tokens = 65 536.
@@ -1033,16 +1041,16 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               <div>
                 <label className="mb-1 flex items-center gap-1 text-[9.5px] uppercase tracking-wider text-ink-500">
                   Max Output
-                  {thinkingOn ? <Lock size={9} /> : null}
+                  {temperatureLocked ? <Lock size={9} /> : null}
                 </label>
                 <input
                   type="number"
                   className="field font-mono text-[11px] disabled:opacity-60"
-                  value={thinkingOn ? 65536 : maxTokens}
+                  value={temperatureLocked ? 65536 : maxTokens}
                   min={1}
                   max={262144}
                   step={256}
-                  disabled={thinkingOn}
+                  disabled={temperatureLocked}
                   onChange={(event) => setMaxTokens(Number(event.target.value))}
                   onBlur={commitMaxTokens}
                   onKeyDown={(event) => {
