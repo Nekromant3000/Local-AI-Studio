@@ -85,6 +85,77 @@ def _headers(api_key: str | None) -> dict[str, str]:
     return headers
 
 
+# ---------------------------------------------------------------------------
+# Динамические уровни мышления локальных моделей (Strata / LM Studio).
+# Эндпоинт /api/llm/models отдаёт для каждой модели thinkingLevels +
+# nativeXhigh; генерация безопасно маппит неподдерживаемый уровень.
+# ---------------------------------------------------------------------------
+
+# Имена уровней в API модели ("off"|"low"|"medium"|"high"|"xhigh") ↔ внутренний
+# канон config.THINKING_LEVELS (NONE|LOW|MEDIUM|HIGH|EXTRA_HIGH).
+THINKING_LEVEL_BY_API_NAME: dict[str, str] = {
+    "off": "NONE",
+    "low": "LOW",
+    "medium": "MEDIUM",
+    "high": "HIGH",
+    "xhigh": "EXTRA_HIGH",
+}
+
+# Семейство Qwen4: нативный xhigh (reasoning_effort="xhigh" принимается API
+# как есть); «medium» нативно отсутствует — только off/low/high/xhigh.
+QWEN4_THINKING_LEVELS = ["off", "low", "high", "xhigh"]
+# Qwen3 / Qwen3.x и остальные локальные reasoning-модели: xhigh включён в UI как
+# программный режим (reasoning_effort="high" + промпт глубокого разбора).
+SOFTWARE_REASONING_LEVELS = ["off", "low", "medium", "high", "xhigh"]
+
+# Остальные локальные reasoning-семейства по id: QwQ, DeepSeek-R1(-distill),
+# o-серия (o1/o3/o4), gpt-oss, GLM-Z1, Seed-OSS, Magistral, а также имена с
+# маркерами reasoning/thinking.
+_REASONING_FAMILY_RE = re.compile(
+    r"qwen3|qwq|deepseek[-.]?r\d|\br\d\b|\bo[134]\b|gpt[-.]?oss|glm[-.]?z\d|"
+    r"seed[-.]?oss|magistral|reason|think",
+    re.IGNORECASE,
+)
+
+
+def model_thinking_profile(model_id: str) -> dict[str, Any]:
+    """Поддерживаемые уровни мышления (``thinkingLevels``) и флаг нативного
+    ``xhigh`` (``nativeXhigh``) локальной модели по её id/семейству:
+
+    - ``qwen4`` / ``qwen4-35b-a3b-balanced``: ``["off", "low", "high", "xhigh"]``,
+      ``nativeXhigh=True`` — в OpenAI-совместимый API передаётся нативный
+      ``reasoning_effort`` (``"none"`` для off, далее low/high/xhigh);
+    - ``qwen3`` / ``qwen3.8`` и остальные локальные reasoning-модели:
+      ``["off", "low", "medium", "high", "xhigh"]``, ``nativeXhigh=False``
+      (xhigh — программный режим: ``reasoning_effort="high"`` + промпт глубокого
+      разбора, как и раньше);
+    - модели без поддержки reasoning: ``thinkingLevels=[]``.
+    """
+    text = str(model_id or "").strip().lower()
+    if "qwen4" in text:
+        return {"thinkingLevels": list(QWEN4_THINKING_LEVELS), "nativeXhigh": True}
+    if _REASONING_FAMILY_RE.search(text):
+        return {"thinkingLevels": list(SOFTWARE_REASONING_LEVELS), "nativeXhigh": False}
+    return {"thinkingLevels": [], "nativeXhigh": False}
+
+
+def resolve_model_thinking_level(model_id: str, thinking_level: str) -> str:
+    """Безопасно маппит запрошенный уровень мышления на поддерживаемый моделью.
+
+    Уровень, отсутствующий в ``thinkingLevels`` модели (например, ``"MEDIUM"``
+    для Qwen4) → ``"HIGH"``; модели без поддержки reasoning (пустой список) →
+    ``"NONE"``. Возвращает канонический уровень config.THINKING_LEVELS.
+    """
+    level = normalize_thinking_level(thinking_level)
+    profile = model_thinking_profile(model_id)
+    allowed = {
+        THINKING_LEVEL_BY_API_NAME[name] for name in profile["thinkingLevels"]
+    }
+    if level in allowed:
+        return level
+    return "HIGH" if allowed else "NONE"
+
+
 async def list_models(base_url: str, api_key: str | None = None) -> list[dict[str, Any]]:
     base = normalize_base_url(base_url)
     timeout = httpx.Timeout(20.0, connect=10.0)
@@ -125,12 +196,17 @@ async def list_models(base_url: str, api_key: str | None = None) -> list[dict[st
         if not model_id or model_id in seen:
             continue
         seen.add(model_id)
+        # Динамические уровни мышления + флаг нативного xhigh — по id/семейству
+        # локальной модели (Strata / LM Studio).
+        profile = model_thinking_profile(model_id)
         models.append(
             {
                 "id": model_id,
                 "name": str(extra.get("name") or model_id),
                 "ownedBy": str(extra.get("owned_by") or extra.get("ownedBy") or ""),
                 "contextLength": extra.get("context_length") or extra.get("contextLength"),
+                "thinkingLevels": profile["thinkingLevels"],
+                "nativeXhigh": profile["nativeXhigh"],
             }
         )
     models.sort(key=lambda item: item["id"].casefold())
@@ -310,8 +386,16 @@ def _attachment_text(raw_bytes: bytes, name: str) -> str | None:
 MAX_SYSTEM_REMINDER_RULES_CHARS = 1200
 
 
-def build_depth_reminder(system_text: str, thinking_level: str) -> str:
-    """Служебный блок <system_reminder> для защиты от затухания системного промпта."""
+def build_depth_reminder(
+    system_text: str, thinking_level: str, native_xhigh: bool = False
+) -> str:
+    """Служебный блок <system_reminder> для защиты от затухания системного промпта.
+
+    ``native_xhigh`` — модель нативно выполняет ``reasoning_effort="xhigh"``
+    (семейство Qwen4): текстовый костыль имитации глубоких размышлений НЕ
+    добавляется (модель и так думает нативно), но все остальные правила xhigh
+    сохраняются — фиксация temperature и директива предлагать несколько
+    вариантов решения (дерево решений), а не один."""
     level = normalize_thinking_level(thinking_level)
     parts: list[str] = []
     if system_text.strip():
@@ -331,7 +415,10 @@ def build_depth_reminder(system_text: str, thinking_level: str) -> str:
             "Если упрётся в ошибку X, делай План Б → Если не сработает, План В»; для каждой "
             "ветки укажи признак/проверку, действие и ожидаемый результат."
         )
-    if level == "EXTRA_HIGH":
+    if level == "EXTRA_HIGH" and not native_xhigh:
+        # Только программный xhigh: текстовая имитация глубокого разбора. Для
+        # нативного xhigh (Qwen4) этот костыль не нужен — reasoning_effort="xhigh"
+        # модель выполняет сама.
         parts.append(
             "Дополнительно: сделай максимально глубокий пошаговый разбор — декомпозируй задачу, "
             "проверь каждую гипотезу, приведи расчёты и промежуточные проверки, зафиксируй "
@@ -344,11 +431,14 @@ def build_depth_reminder(system_text: str, thinking_level: str) -> str:
 
 
 def inject_depth_reminder(
-    messages: list[dict[str, Any]], system_text: str, thinking_level: str
+    messages: list[dict[str, Any]],
+    system_text: str,
+    thinking_level: str,
+    native_xhigh: bool = False,
 ) -> str:
     """Вставляет <system_reminder> перед последним сообщением пользователя (в памяти,
     исходный JSON чата на диске не изменяется). Возвращает вставленный текст."""
-    reminder = build_depth_reminder(system_text, thinking_level)
+    reminder = build_depth_reminder(system_text, thinking_level, native_xhigh)
     if not reminder:
         return ""
     for index in range(len(messages) - 1, -1, -1):
@@ -529,6 +619,7 @@ def build_messages(
     *,
     send_attachments: bool = True,
     thinking_level: str = "NONE",
+    native_xhigh: bool = False,
     url_context: bool = False,
     chat_name: str | None = None,
     chat_id: str | None = None,
@@ -850,7 +941,7 @@ def build_messages(
 
     if system_text.strip():
         messages.insert(0, {"role": "system", "content": system_text.strip()})
-    reminder = inject_depth_reminder(messages, system_text, thinking_level)
+    reminder = inject_depth_reminder(messages, system_text, thinking_level, native_xhigh)
 
     if debug is not None:
         url_text = "\n\n".join(text for text in url_block_texts if text)
@@ -1557,15 +1648,23 @@ async def stream_completion(
     if not model:
         raise LLMError("Выберите модель локального API", 400)
 
-    level = normalize_thinking_level(thinking_level)
+    # Безопасный маппинг уровня на поддерживаемый моделью (например, MEDIUM
+    # для Qwen4 → HIGH; модели без reasoning → NONE). Правила high/xhigh
+    # (фиксация temperature/max_tokens и depth-промпт) сохраняются как были.
+    level = resolve_model_thinking_level(model, thinking_level)
     thinking_on = level != "NONE"
+    # Нативный xhigh (Qwen4): в OpenAI-совместимый API уходит reasoning_effort
+    # "xhigh" как есть; программный xhigh остальных reasoning-моделей и дальше
+    # маппится на "high" (REASONING_EFFORT_BY_LEVEL), как и раньше.
+    native_xhigh = level == "EXTRA_HIGH" and model_thinking_profile(model)["nativeXhigh"]
+    effort = "xhigh" if native_xhigh else REASONING_EFFORT_BY_LEVEL.get(level, "none")
     effective_max = THINKING_MAX_OUTPUT_TOKENS if thinking_on else max(1, int(max_output_tokens))
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "stream": True,
         "max_tokens": effective_max,
-        "reasoning_effort": REASONING_EFFORT_BY_LEVEL.get(level, "none"),
+        "reasoning_effort": effort,
     }
     if not thinking_on:
         payload["temperature"] = float(temperature)

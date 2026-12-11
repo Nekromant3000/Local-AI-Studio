@@ -216,6 +216,34 @@ const GAS_LEVEL_ALIASES: Record<string, ThinkingLevel> = {
   THINKING_HIGH: "HIGH",
 };
 
+// thinkingLevels модели из /api/llm/models ("off"|"low"|"medium"|"high"|"xhigh")
+// → наш канон ThinkingLevel (бэкенд: llm.THINKING_LEVEL_BY_API_NAME).
+const THINKING_LEVEL_FROM_API: Record<string, ThinkingLevel> = {
+  off: "NONE",
+  low: "LOW",
+  medium: "MEDIUM",
+  high: "HIGH",
+  xhigh: "EXTRA_HIGH",
+};
+
+// При смене модели, если текущий thinkingLevel отсутствует в thinkingLevels
+// новой модели, автоматически переключается на "HIGH" (для модели без поддержки
+// reasoning — пустой массив — на "NONE"). Модель не найдена в списке (введён
+// ID вручную) — уровень не трогаем; бэкенд при генерации маппит безопасно сам.
+function thinkingLevelForModel(
+  modelId: string,
+  models: ModelInfo[],
+  current: ThinkingLevel,
+): ThinkingLevel | null {
+  const model = models.find((item) => item.id === modelId);
+  if (!model || !Array.isArray(model.thinkingLevels)) return null;
+  const allowed = model.thinkingLevels
+    .map((name) => THINKING_LEVEL_FROM_API[String(name).toLowerCase()])
+    .filter((level): level is ThinkingLevel => Boolean(level));
+  if (allowed.includes(current)) return null;
+  return allowed.length ? "HIGH" : "NONE";
+}
+
 function isThinkingLevel(value: unknown): value is ThinkingLevel {
   return THINKING_LEVEL_VALUES.includes(value as ThinkingLevel);
 }
@@ -1098,7 +1126,17 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   updateLocalApi: (partial) => {
-    const normalized = normalizeLocal(partial);
+    // Динамические уровни мышления: при смене модели автоматически подхватываем
+    // её thinkingLevels (неподдерживаемый уровень → "HIGH", модель без
+    // reasoning → "NONE").
+    let next: Partial<LocalApiSettings> = { ...partial };
+    if (next.model !== undefined) {
+      const merged = { ...get().settings, ...next };
+      const currentLevel = resolveThinkingLevel(get().doc, merged);
+      const fallback = thinkingLevelForModel(next.model, get().models, currentLevel);
+      if (fallback) next.thinkingLevel = fallback;
+    }
+    const normalized = normalizeLocal(next);
     get().updateChat((chat) => {
       const runSettings = chat.runSettings ?? {};
       const local = runSettings.localApi ?? {};

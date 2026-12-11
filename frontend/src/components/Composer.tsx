@@ -29,7 +29,7 @@ const THINKING_BADGE_LABEL: Record<string, string> = {
   LOW: "Low",
   MEDIUM: "Medium",
   HIGH: "High",
-  EXTRA_HIGH: "Extra High",
+  EXTRA_HIGH: "XHigh",
 };
 
 const PYTHON_BADGE_LABEL: Record<string, string> = {

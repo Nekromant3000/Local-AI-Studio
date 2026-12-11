@@ -343,6 +343,11 @@ export interface ModelInfo {
   name: string;
   ownedBy?: string;
   contextLength?: number | null;
+  /** Динамические уровни мышления модели: "off"|"low"|"medium"|"high"|"xhigh".
+   *  Пустой массив — модель без поддержки reasoning (бэкенд model_thinking_profile). */
+  thinkingLevels?: string[];
+  /** Нативная поддержка reasoning_effort="xhigh" (семейство Qwen4). */
+  nativeXhigh?: boolean;
 }
 
 export interface TokenStats {

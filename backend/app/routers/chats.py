@@ -41,7 +41,9 @@ from ..llm import (
     iter_completion_with_python,
     iter_search_events,
     make_generated_chunks,
+    model_thinking_profile,
     prepare_truncation,
+    resolve_model_thinking_level,
 )
 from ..search_service import SearchError, build_search_block
 from ..tokens import count_tokens
@@ -398,6 +400,17 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             400,
             "Модель не выбрана. Укажите модель локального API в правой панели.",
         )
+    # Динамические уровни мышления: безопасно маппим уровень на поддерживаемый
+    # моделью (например, "MEDIUM" для Qwen4 → "HIGH"; модели без reasoning →
+    # "NONE") и запоминаем флаг nativeXhigh: для нативного xhigh Qwen4 текстовый
+    # костыль «глубокого разбора» в контекст не добавляется — модель думает
+    # нативно (reasoning_effort="xhigh"), а фиксация temperature и директива
+    # предлагать несколько вариантов решения сохраняются.
+    thinking_profile = model_thinking_profile(settings.model)
+    mapped_level = resolve_model_thinking_level(settings.model, settings.thinkingLevel)
+    if mapped_level != settings.thinkingLevel:
+        settings.thinkingLevel = mapped_level
+        settings.reasoningMode = mapped_level != "NONE"
     try:
         kept, removed_count = prepare_truncation(raw, payload.startIndex)
     except LLMError as exc:
@@ -419,6 +432,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 context_raw,
                 send_attachments=settings.sendAttachments,
                 thinking_level=settings.thinkingLevel,
+                native_xhigh=bool(thinking_profile.get("nativeXhigh")),
                 url_context=settings.urlContext,
                 chat_name=chat_name,
                 chat_id=chat_id,

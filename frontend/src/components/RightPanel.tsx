@@ -57,12 +57,22 @@ function normalizeUrlForCompare(value: string): string {
     .replace("//127.0.0.1", "//localhost");
 }
 
-const THINKING_OPTIONS: Array<{ value: ThinkingLevel; label: string; hint: string }> = [
-  { value: "NONE", label: "Off", hint: "Без размышлений: Temperature и Top P доступны, reasoning_effort=none" },
-  { value: "LOW", label: "Low", hint: "reasoning_effort=low, Max Output Tokens = 65 536" },
-  { value: "MEDIUM", label: "Medium", hint: "reasoning_effort=medium, Max Output Tokens = 65 536" },
-  { value: "HIGH", label: "High", hint: "reasoning_effort=high + глубокной разбор сценариев (depth prompting)" },
-  { value: "EXTRA_HIGH", label: "Extra High", hint: "Максимально глубокий пошаговый разбор, reasoning_effort=high" },
+// Каталог уровней мышления. Кнопки в «Параметрах генерации» рисуются
+// динамически из thinkingLevels выбранной модели (см. /api/llm/models и
+// backend/app/llm.py::model_thinking_profile): у qwen4-35b-a3b-balanced это
+// Off/Low/High/XHigh (нативный xhigh), у остальных reasoning-моделей —
+// Off/Low/Medium/High/XHigh (программный xhigh).
+const THINKING_OPTIONS: Array<{
+  value: ThinkingLevel;
+  apiName: string;
+  label: string;
+  hint: string;
+}> = [
+  { value: "NONE", apiName: "off", label: "Off", hint: "Без размышлений: Temperature и Top P доступны, reasoning_effort=none" },
+  { value: "LOW", apiName: "low", label: "Low", hint: "reasoning_effort=low, Max Output Tokens = 65 536" },
+  { value: "MEDIUM", apiName: "medium", label: "Medium", hint: "reasoning_effort=medium, Max Output Tokens = 65 536" },
+  { value: "HIGH", apiName: "high", label: "High", hint: "reasoning_effort=high + глубокий разбор сценариев (depth prompting)" },
+  { value: "EXTRA_HIGH", apiName: "xhigh", label: "XHigh", hint: "Максимально глубокий пошаговый разбор, reasoning_effort=high" },
 ];
 
 const SEARCH_MODE_OPTIONS: Array<{ value: SearchMode; label: string; hint: string }> = [
@@ -298,6 +308,17 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     () => models.find((item) => item.id === settings.model),
     [models, settings.model],
   );
+
+  // Динамический набор кнопок Thinking Level: из thinkingLevels выбранной
+  // модели. Модель не найдена в списке (ID введён вручную) — показываем полный
+  // стандартный набор; бэкенд при генерации маппит неподдерживаемый уровень
+  // безопасно (resolve_model_thinking_level).
+  const thinkingOptions = useMemo(() => {
+    const levels = currentModel?.thinkingLevels;
+    if (!Array.isArray(levels)) return THINKING_OPTIONS;
+    const allowed = new Set(levels.map((name) => String(name).toLowerCase()));
+    return THINKING_OPTIONS.filter((option) => allowed.has(option.apiName));
+  }, [currentModel]);
 
   const total = tokenStats?.total ?? 0;
   const context = Math.max(2048, settings.contextWindow || 131072);
@@ -939,11 +960,15 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   : "Мышление выключено: Temperature и Top P доступны, в API передаётся reasoning_effort=none."}
               </div>
               <div className="mt-2 flex flex-wrap gap-1">
-                {THINKING_OPTIONS.map((option) => (
+                {thinkingOptions.map((option) => (
                   <button
                     key={option.value}
                     type="button"
-                    title={option.hint}
+                    title={
+                      option.value === "EXTRA_HIGH" && currentModel?.nativeXhigh
+                        ? "Нативный reasoning_effort=xhigh (Qwen4): модель глубоко рассуждает сама, без текстового костыля; фиксация temperature и правило «несколько вариантов решения» сохраняются"
+                        : option.hint
+                    }
                     className={clsx("chip py-0.5 text-[9.5px]", {
                       "border-violet-300/45 bg-violet-400/15 text-violet-100":
                         settings.thinkingLevel === option.value,
@@ -953,6 +978,11 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                     {option.label}
                   </button>
                 ))}
+                {thinkingOptions.length === 0 ? (
+                  <span className="text-[9.5px] text-ink-500">
+                    Модель без поддержки reasoning — генерация с reasoning_effort=none.
+                  </span>
+                ) : null}
               </div>
             </div>
 
