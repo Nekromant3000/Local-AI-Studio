@@ -1357,9 +1357,25 @@ def _last_thought_text(chunks: list[dict[str, Any]]) -> str:
 
 
 def _find_thread_chunk(chunks: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Последний модельный чанк без isThought — носитель thinkingThread."""
+    """Последний модельный чанк без isThought — носитель thinkingThread.
+
+    Фикс паузы на фазе размышлений: если после последнего пользовательского
+    сообщения сохранена только мысль (isThought: true), а обычного модельного
+    чанка ещё нет, носителем становится сам чанк мысли — мини-обсуждение
+    работает сразу после паузы, не дожидаясь основного ответа.
+    """
     for chunk in reversed(chunks):
         if isinstance(chunk, dict) and chunk.get("role") == "model" and not chunk.get("isThought"):
+            return chunk
+    # Fallback: генерацию поставили на паузу во время размышлений — в JSON нет
+    # ни одного модельного чанка без isThought. Ищем последний чанк мысли после
+    # последнего пользовательского сообщения и используем его как носитель.
+    last_user = -1
+    for index, chunk in enumerate(chunks):
+        if isinstance(chunk, dict) and chunk.get("role") == "user":
+            last_user = index
+    for chunk in reversed(chunks[last_user + 1:]):
+        if isinstance(chunk, dict) and chunk.get("role") == "model" and chunk.get("isThought"):
             return chunk
     return None
 
