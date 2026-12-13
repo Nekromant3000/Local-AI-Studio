@@ -38,11 +38,33 @@ const PYTHON_BADGE_LABEL: Record<string, string> = {
   off: "Выкл",
 };
 
+// Чипы мягкого прерывания (steering, Шаг 9): клик по одному из них сохраняет
+// частичный результат (think + Python-шаги), дописывает компактную инструкцию
+// коррекции и сразу возобновляет генерацию с учётом накопленного прогресса.
+const STEER_CHIPS: Array<{ label: string; text: string; hint: string }> = [
+  {
+    label: "⚡ Хватит думать, отвечай",
+    text: "Хватит думать — отвечай сразу.",
+    hint: "Мягко прервать поток: частичный think и Python-шаги сохраняются, генерация сразу продолжается прямым ответом",
+  },
+  {
+    label: "🐍 Проверь через Python",
+    text: "Проверь ответ через Python: прогони ключевые вычисления в песочнице.",
+    hint: "Прервать генерацию и добавить инструкцию проверить результат кодом",
+  },
+  {
+    label: "✂️ Короче, без воды",
+    text: "Короче, без воды: перепиши ответ компактно.",
+    hint: "Прервать генерацию и добавить инструкцию ответить кратко, без вступлений и пересказов",
+  },
+];
+
 export default function Composer({ onOpenSettings }: ComposerProps) {
   const draftText = useAppStore((state) => state.draftText);
   const setDraftText = useAppStore((state) => state.setDraftText);
   const sendMessage = useAppStore((state) => state.sendMessage);
   const stopGeneration = useAppStore((state) => state.stopGeneration);
+  const steerGeneration = useAppStore((state) => state.steerGeneration);
   const generating = useAppStore((state) => state.generating);
   const activeId = useAppStore((state) => state.activeId);
   const tokenStats = useAppStore((state) => state.tokenStats);
@@ -58,6 +80,8 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   const [expanded, setExpanded] = useState(false);
   // Шаг 6.4: одноразовый глобальный RAG-поиск по памяти других чатов.
   const [recallMemory, setRecallMemory] = useState(false);
+  // Защита от повторного steering, пока первый запрос /steer ещё в полёте.
+  const [steering, setSteering] = useState(false);
   const dragCounter = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -165,6 +189,19 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
 
   const canSend = Boolean(draftText.trim() || attachments.length) && !generating;
 
+  // Мягкое прерывание генерации: инструкция уходит бэкенду, частичный результат
+  // сохраняется, затем генерация автоматически продолжается с коррекцией.
+  const steer = async (text: string) => {
+    const instruction = text.trim();
+    if (!instruction || steering || !generating) return;
+    setSteering(true);
+    try {
+      await steerGeneration(instruction);
+    } finally {
+      setSteering(false);
+    }
+  };
+
   return (
     <div className="relative flex-none px-3 pb-3 pt-1.5 sm:px-5 sm:pb-4">
       <div className="mx-auto w-full max-w-4xl">
@@ -263,13 +300,33 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
             </div>
           ) : null}
 
+          {generating ? (
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.06] px-2.5 pb-2 pt-2.5">
+              <span className="mr-0.5 self-center text-[9.5px] text-ink-500">
+                Мягкая коррекция — прогресс сохранится:
+              </span>
+              {STEER_CHIPS.map((chip) => (
+                <button
+                  key={chip.label}
+                  type="button"
+                  className="chip py-0.5 text-[10px]"
+                  disabled={steering}
+                  title={chip.hint}
+                  onClick={() => void steer(chip.text)}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
           <div className="relative">
             <textarea
               ref={textareaRef}
               className="block max-h-[220px] min-h-[48px] w-full resize-none overflow-y-auto bg-transparent px-3.5 pb-1 pr-11 pt-3 text-[13.5px] leading-relaxed text-ink-100 outline-none placeholder:text-ink-500"
               placeholder={
                 generating
-                  ? "Модель отвечает… дождитесь завершения или остановите генерацию"
+                  ? "Модель отвечает… Enter — мягко остановить и скорректировать (нужен текст)"
                   : "Спросите модель…  Enter — отправить, Shift+Enter — новая строка"
               }
               value={draftText}
@@ -277,6 +334,11 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
+                  if (generating) {
+                    // Мягкое прерывание: текст в поле = инструкция коррекции.
+                    if (draftText.trim()) void steer(draftText);
+                    return;
+                  }
                   if (canSend) submit(true);
                 }
               }}

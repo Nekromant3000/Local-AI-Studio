@@ -167,6 +167,8 @@ interface AppState {
   ) => Promise<void>;
   regenerateFrom: (startIndex: number, options?: { useGlobalMemory?: boolean }) => Promise<void>;
   stopGeneration: () => void;
+  /** Мягкое прерывание генерации (steering): сохранить частичный результат, добавить инструкцию и продолжить. */
+  steerGeneration: (text: string) => Promise<void>;
   refreshActive: () => Promise<void>;
 }
 
@@ -178,6 +180,9 @@ let saveQueued = false;
 let tokenRequestSeq = 0;
 let activeAbort: AbortController | null = null;
 let tokenAbort: AbortController | null = null;
+// Счётчик потоков генерации: steerGeneration инкрементит его, чтобы отменить
+// коллбэки старого SSE-потока (данные/finally больше не применяются к store).
+let streamSeq = 0;
 
 const defaultSettings: AppSettings = {
   baseUrl: "http://localhost:1234/v1",
@@ -195,6 +200,7 @@ const defaultSettings: AppSettings = {
   searchProvider: "ddgs",
   searxngUrl: "",
   hasApiKey: false,
+  responseVerbosity: "concise",
 };
 
 const THINKING_LEVEL_VALUES: ThinkingLevel[] = ["NONE", "LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"];
@@ -316,6 +322,7 @@ function localSettingsFor(doc: ChatDocument | null, settings: AppSettings): Loca
         ? local.searchEnabled
         : settings.searchEnabled ?? false,
     searchMode: local?.searchMode ?? settings.searchMode ?? "auto",
+    responseVerbosity: local?.responseVerbosity ?? settings.responseVerbosity ?? "concise",
   };
 }
 
@@ -1283,7 +1290,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
       saveTimer = null;
     }
     if (activeAbort) activeAbort.abort();
-    activeAbort = new AbortController();
+    const controller = new AbortController();
+    activeAbort = controller;
+    // seq: если пользователь прервал генерацию (steer) и запустил новую —
+    // коллбэки этого потока игнорируются.
+    const seq = ++streamSeq;
     const chatId = get().doc!.id;
     set({
       generating: true,
@@ -1312,6 +1323,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
         },
         {
           onEvent: (event: GenerateEvent) => {
+            if (seq !== streamSeq) return;
             if (event.type === "start") {
               set((state) => ({
                 streaming: state.streaming
@@ -1446,6 +1458,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
               }));
               return;
             }
+            if (event.type === "steered") {
+              // Бэкенд прервал поток по запросу steer и сохранил частичный результат.
+              set({ generating: false, streaming: null });
+              return;
+            }
             if (event.type === "error") {
               set({ generating: false, streaming: null });
               void get()
@@ -1472,9 +1489,10 @@ export const useAppStore = create<AppState>()((set, get) => ({
             }
           },
         },
-        activeAbort.signal,
+        controller.signal,
       );
     } catch (error) {
+      if (seq !== streamSeq) return;
       if ((error as DOMException)?.name === "AbortError") {
         set({ generating: false, streaming: null, notice: "Генерация остановлена" });
       } else {
@@ -1485,11 +1503,12 @@ export const useAppStore = create<AppState>()((set, get) => ({
           .then(() => set({ error: message }));
       }
     } finally {
-      activeAbort = null;
+      if (activeAbort === controller) activeAbort = null;
     }
   },
 
   stopGeneration: () => {
+    streamSeq += 1;
     if (activeAbort) {
       activeAbort.abort();
       activeAbort = null;
@@ -1501,6 +1520,44 @@ export const useAppStore = create<AppState>()((set, get) => ({
         if (!get().generating) void get().openChat(chatId);
       }, 500);
     }
+  },
+
+  steerGeneration: async (text) => {
+    const instruction = (text ?? "").trim();
+    if (!instruction) return;
+    const chatId = get().activeId;
+    if (!chatId || !get().generating) return;
+    try {
+      // Бэкенд прерывает активный SSE-поток, сохраняет частичный <think> + Python-шаги
+      // и дописывает инструкцию коррекции как пользовательское сообщение.
+      await api.steerChat(chatId, instruction);
+    } catch (error) {
+      set({ error: `Не удалось прервать генерацию: ${errorMessage(error)}` });
+      return;
+    }
+    // Инвалидируем старый поток: его коллбэки больше не применяются к store.
+    streamSeq += 1;
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    set({ generating: false, streaming: null, draftText: "", error: null, notice: null });
+    try {
+      await get().openChat(chatId);
+    } catch {
+      // Перечитать чат не удалось — продолжаем по последним данным в store.
+    }
+    const chunks = get().doc?.chat.chunkedPrompt?.chunks ?? [];
+    const lastUser = findLastUserIndex(chunks);
+    if (lastUser === null) {
+      set({ notice: "Генерация прервана, но инструкция пользователя не найдена" });
+      return;
+    }
+    await get().regenerateFrom(lastUser);
   },
 
   refreshActive: async () => {

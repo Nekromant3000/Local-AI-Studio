@@ -156,6 +156,42 @@ def resolve_model_thinking_level(model_id: str, thinking_level: str) -> str:
     return "HIGH" if allowed else "NONE"
 
 
+# ---------------------------------------------------------------------------
+# Плотность ответа (verbosity): «concise» (по умолчанию, «По делу»),
+# «brief» («1–3 фразы», жёсткий лимит max_tokens = BRIEF_MAX_OUTPUT_TOKENS)
+# и «detailed» (стандартный развёрнутый ответ). Директива уходит в системный
+# промпт запроса; JSON чата на диске не меняется.
+# ---------------------------------------------------------------------------
+
+VERBOSITY_MODES = ("concise", "brief", "detailed")
+DEFAULT_VERBOSITY = "concise"
+BRIEF_MAX_OUTPUT_TOKENS = 350
+
+VERBOSITY_DIRECTIVES: dict[str, str] = {
+    "concise": (
+        "Стиль ответа — «по делу». Никаких вступлений, извинений, мета-комментариев "
+        "о том, что ты сейчас сделаешь, и пересказов вопроса. Только конкретика: "
+        "факты, числа, действия, команды и код. Без воды и повторений."
+    ),
+    "brief": (
+        "Стиль ответа — максимально короткий: РОВНО 1–3 предложения на весь ответ, "
+        "без вступлений, списков-простыней и выводов-итогов. Только суть и готовый "
+        "код/команды, если они нужны."
+    ),
+    "detailed": "",  # стандартное поведение — директива не добавляется
+}
+
+
+def normalize_verbosity(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in VERBOSITY_MODES else DEFAULT_VERBOSITY
+
+
+def build_verbosity_directive(verbosity: str) -> str:
+    """Системная директива плотности ответа (``detailed`` — пустая строка)."""
+    return VERBOSITY_DIRECTIVES.get(normalize_verbosity(verbosity), "")
+
+
 async def list_models(base_url: str, api_key: str | None = None) -> list[dict[str, Any]]:
     base = normalize_base_url(base_url)
     timeout = httpx.Timeout(20.0, connect=10.0)
@@ -624,6 +660,7 @@ def build_messages(
     chat_name: str | None = None,
     chat_id: str | None = None,
     debug: dict[str, Any] | None = None,
+    verbosity: str = DEFAULT_VERBOSITY,
 ) -> list[dict[str, Any]]:
     chunks = raw.get("chunkedPrompt", {}).get("chunks", [])
     system = raw.get("systemInstruction", {})
@@ -942,6 +979,17 @@ def build_messages(
     if system_text.strip():
         messages.insert(0, {"role": "system", "content": system_text.strip()})
     reminder = inject_depth_reminder(messages, system_text, thinking_level, native_xhigh)
+
+    # Плотность ответа: директиваverbosity уходит системным сообщением сразу
+    # после основного системного промпта (только в памяти запроса).
+    verb_directive = build_verbosity_directive(verbosity)
+    if verb_directive:
+        if messages and messages[0].get("role") == "system":
+            first_content = messages[0].get("content")
+            if isinstance(first_content, str):
+                messages[0]["content"] = f"{first_content}\n\n{verb_directive}"
+        else:
+            messages.insert(0, {"role": "system", "content": verb_directive})
 
     if debug is not None:
         url_text = "\n\n".join(text for text in url_block_texts if text)
@@ -1356,6 +1404,7 @@ async def iter_completion_with_python(
     chat_id: str | None = None,
     question_text: str = "",
     chat_raw: dict[str, Any] | None = None,
+    verbosity: str = DEFAULT_VERBOSITY,
 ) -> AsyncIterator[dict[str, Any]]:
     """Стриминг генерации с ReAct-циклом Python-песочницы.
 
@@ -1431,6 +1480,7 @@ async def iter_completion_with_python(
             temperature=temperature,
             top_p=top_p,
             max_output_tokens=max_output_tokens,
+            verbosity=verbosity,
         )
 
     runs: list[dict[str, Any]] = []
@@ -1643,6 +1693,7 @@ async def stream_completion(
     temperature: float,
     top_p: float,
     max_output_tokens: int,
+    verbosity: str = DEFAULT_VERBOSITY,
 ) -> AsyncIterator[dict[str, Any]]:
     base = normalize_base_url(base_url)
     if not model:
@@ -1662,6 +1713,9 @@ async def stream_completion(
     native_xhigh = level == "EXTRA_HIGH" and model_thinking_profile(model)["nativeXhigh"]
     effort = "xhigh" if native_xhigh else REASONING_EFFORT_BY_LEVEL.get(level, "none")
     effective_max = THINKING_MAX_OUTPUT_TOKENS if deep_level else max(1, int(max_output_tokens))
+    # «1–3 фразы»: жёсткий потолок max_tokens (пересекается и с 65 536 deep-level).
+    if normalize_verbosity(verbosity) == "brief":
+        effective_max = min(effective_max, BRIEF_MAX_OUTPUT_TOKENS)
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,

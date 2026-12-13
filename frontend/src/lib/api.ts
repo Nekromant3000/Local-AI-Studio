@@ -177,6 +177,14 @@ export const api = {
     });
   },
 
+  /** Мягкое прерывание генерации: сохранить частичный результат + инструкция коррекции. */
+  steerChat(id: string, text: string): Promise<{ ok: boolean; id: string; title: string; revision: string }> {
+    return request(`/chats/${encodeURIComponent(id)}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    });
+  },
+
   // Память чата (компактинг): summary + договорённости + стиль, закреплённые сообщения
   getCompaction(id: string): Promise<{ compaction: CompactionRecord }> {
     return request<{ compaction: CompactionRecord }>(
@@ -628,7 +636,7 @@ export async function streamGenerate(
       return;
     }
     callbacks.onEvent(event);
-    if (event.type === "done" || event.type === "error") finished = true;
+    if (event.type === "done" || event.type === "error" || event.type === "steered") finished = true;
   };
 
   try {

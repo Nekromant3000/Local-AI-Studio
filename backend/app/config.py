@@ -129,6 +129,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tavilyApiKey": "",
     "searchEnabled": False,
     "searchMode": DEFAULT_SEARCH_MODE,
+    "responseVerbosity": "concise",
     "chatDir": str(DEFAULT_CHAT_DIR),
 }
 

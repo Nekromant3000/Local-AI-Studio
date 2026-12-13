@@ -29,6 +29,7 @@ from ..config import (
 )
 from ..llm import (
     DEFAULT_PYTHON_MODE,
+    DEFAULT_VERBOSITY,
     LLMError,
     append_to_last_user,
     build_global_memory_block,
@@ -42,8 +43,10 @@ from ..llm import (
     iter_search_events,
     make_generated_chunks,
     model_thinking_profile,
+    normalize_verbosity,
     prepare_truncation,
     resolve_model_thinking_level,
+    _strip_python_blocks,
 )
 from ..search_service import SearchError, build_search_block
 from ..tokens import count_tokens
@@ -92,6 +95,33 @@ class LocalApiSettings(BaseModel):
     urlContext: bool = True
     searchEnabled: bool = False
     searchMode: str = DEFAULT_SEARCH_MODE
+    # Плотность ответа: concise («по делу», по умолчанию) | brief («1–3 фразы»)
+    # | detailed («Подробно»). Хранится в runSettings.localApi JSON чата.
+    responseVerbosity: str = DEFAULT_VERBOSITY
+
+
+class SteerBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    text: str
+
+
+class _ActiveStream:
+    """Активная генерация чата для мягкого прерывания («steering», Шаг 9).
+
+    ``cancel`` выставляет POST /api/chats/{id}/steer: цикл SSE в generate()
+    замечает флаг на следующем событии потока, сохраняет частичные <think> и
+    выполненные Python-шаги в JSON чата и ставит ``partial_done``.
+    """
+
+    def __init__(self) -> None:
+        self.cancel = False
+        self.correction = ""
+        self.partial_done = asyncio.Event()
+
+
+# Реестр активных генераций по chat_id (в памяти процесса).
+_ACTIVE_STREAMS: dict[str, _ActiveStream] = {}
 
 
 class GenerateBody(BaseModel):
@@ -125,6 +155,9 @@ def _merged_settings(raw: dict[str, Any], body: GenerateBody | None = None) -> L
         "urlContext": bool(global_settings.get("urlContext", True)),
         "searchEnabled": bool(global_settings.get("searchEnabled", False)),
         "searchMode": str(global_settings.get("searchMode") or DEFAULT_SEARCH_MODE),
+        "responseVerbosity": str(
+            global_settings.get("responseVerbosity") or DEFAULT_VERBOSITY
+        ),
     }
     run_settings = raw.get("runSettings") if isinstance(raw.get("runSettings"), dict) else {}
     local = run_settings.get("localApi") if isinstance(run_settings.get("localApi"), dict) else {}
@@ -150,6 +183,7 @@ def _merged_settings(raw: dict[str, Any], body: GenerateBody | None = None) -> L
     values["reasoningMode"] = values["thinkingLevel"] != "NONE"
     mode = str(values.get("searchMode") or "").strip().lower()
     values["searchMode"] = mode if mode in SEARCH_MODES else DEFAULT_SEARCH_MODE
+    values["responseVerbosity"] = normalize_verbosity(values["responseVerbosity"])
     values["temperature"] = min(2.0, max(0.0, float(values["temperature"])))
     values["topP"] = min(1.0, max(0.0, float(values["topP"])))
     values["maxOutputTokens"] = min(262144, max(1, int(values["maxOutputTokens"])))
@@ -437,6 +471,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 chat_name=chat_name,
                 chat_id=chat_id,
                 debug=context_debug,
+                verbosity=settings.responseVerbosity,
             )
         )
     except LLMError as exc:
@@ -445,6 +480,12 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
         raise HTTPException(500, f"Не удалось собрать контекст: {exc}") from exc
 
     api_key = str(load_settings().get("apiKey") or "")
+
+    # Мягкое прерывание генерации (steering): реестр активных потоков по chat_id.
+    active_stream = _ACTIVE_STREAMS.get(chat_id)
+    if active_stream is None:
+        active_stream = _ActiveStream()
+        _ACTIVE_STREAMS[chat_id] = active_stream
 
     async def event_stream():
         started_at = utc_now_iso()
@@ -863,6 +904,12 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
         )
 
         final: dict[str, Any] | None = None
+        steered = False
+        # Накопление частичного ответа для steering: обрываем поток по флагу
+        # cancel и сохраняем уже сгенерированные <think> + выполненные Python-шаги.
+        steer_reasoning_parts: list[str] = []
+        steer_content_parts: list[str] = []
+        steer_runs: list[dict[str, Any]] = []
         try:
             async for event in iter_completion_with_python(
                 base_url=settings.baseUrl,
@@ -877,8 +924,24 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 chat_id=chat_id,
                 question_text=last_question,
                 chat_raw=context_raw,
+                verbosity=settings.responseVerbosity,
             ):
                 etype = str(event.get("type") or "")
+                if etype == "content_delta":
+                    steer_content_parts.append(str(event.get("text") or ""))
+                elif etype == "reasoning_delta":
+                    steer_reasoning_parts.append(str(event.get("text") or ""))
+                elif etype == "python_result":
+                    steer_runs.append(
+                        {
+                            key: value
+                            for key, value in event.items()
+                            if key != "type"
+                        }
+                    )
+                if active_stream.cancel:
+                    steered = True
+                    break
                 if etype == "final":
                     final = event
                     continue
@@ -939,6 +1002,38 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             return
         except Exception as exc:
             yield _sse({"type": "error", "message": f"Ошибка генерации: {exc}"})
+            return
+
+        # --- Мягкое прерывание (steering): сохраняем частичный результат ---
+        if steered:
+            steer_reasoning = "".join(steer_reasoning_parts).strip()
+            steer_content = _strip_python_blocks("".join(steer_content_parts))
+            saved_partial = False
+            if steer_reasoning or steer_content:
+                try:
+                    partial_chunks = make_generated_chunks(
+                        steer_reasoning,
+                        steer_content,
+                        started_at=started_at,
+                        finished_at=utc_now_iso(),
+                        finish_reason="STOP",
+                        python_runs=steer_runs or None,
+                    )
+                    raw["chunkedPrompt"]["chunks"] = kept + partial_chunks
+                    run_settings = (
+                        raw.get("runSettings")
+                        if isinstance(raw.get("runSettings"), dict)
+                        else {}
+                    )
+                    run_settings["localApi"] = settings.model_dump()
+                    raw["runSettings"] = run_settings
+                    await run_in_threadpool(gas_store.save_document, chat_id, raw)
+                    saved_partial = True
+                except Exception:
+                    # Инструкцию пользователя всё равно добавит POST /steer.
+                    pass
+            active_stream.partial_done.set()
+            yield _sse({"type": "steered", "saved": saved_partial})
             return
 
         if final is None:
@@ -1077,8 +1172,16 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             }
         )
 
+    async def tracked_event_stream():
+        try:
+            async for chunk in event_stream():
+                yield chunk
+        finally:
+            if _ACTIVE_STREAMS.get(chat_id) is active_stream:
+                del _ACTIVE_STREAMS[chat_id]
+
     return StreamingResponse(
-        event_stream(),
+        tracked_event_stream(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -1086,3 +1189,53 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             "Connection": "keep-alive",
         },
     )
+
+
+@router.post("/{chat_id}/steer")
+async def steer_chat(chat_id: str, payload: SteerBody) -> dict[str, Any]:
+    """Мягкое прерывание генерации (Шаг 9, 1 шаг steering).
+
+    Выставляет cancel-флаг активной генерации, ждёт сохранения частичных
+    <think>/Python-шагов в JSON чата, затем добавляет компактную инструкцию
+    пользователя и сохраняет документ. Фронтенд сразу возобновляет генерацию
+    от последнего пользовательского сообщения (накопленный прогресс виден
+    модели в истории чата).
+    """
+    active = _ACTIVE_STREAMS.get(chat_id)
+    if active is None:
+        raise HTTPException(409, "В этом чате сейчас нет активной генерации")
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(400, "Пустая инструкция для steering")
+    active.cancel = True
+    active.correction = text
+    try:
+        await asyncio.wait_for(active.partial_done.wait(), timeout=30)
+    except (asyncio.TimeoutError, TimeoutError):
+        # Поток не успел сохраниться (например, прерван на этапе веб-поиска) —
+        # инструкцию всё равно добавляем к текущему состоянию чата.
+        pass
+    try:
+        raw = await run_in_threadpool(gas_store.load_raw, chat_id)
+        chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
+        chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
+        now = utc_now_iso()
+        chunks.append(
+            {
+                "role": "user",
+                "text": text,
+                "createTime": now,
+                "tokenCount": count_tokens(text),
+            }
+        )
+        chunked["chunks"] = chunks
+        raw["chunkedPrompt"] = chunked
+        doc = await run_in_threadpool(gas_store.save_document, chat_id, raw)
+    except Exception as exc:
+        raise HTTPException(500, f"Не удалось сохранить инструкцию: {exc}") from exc
+    return {
+        "ok": True,
+        "id": doc["id"],
+        "title": doc["title"],
+        "revision": doc["revision"],
+    }

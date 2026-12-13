@@ -14,6 +14,7 @@ import {
   Loader2,
   Lock,
   Maximize2,
+  MessageSquare,
   PenLine,
   Pin,
   RefreshCw,
@@ -30,7 +31,7 @@ import clsx from "clsx";
 import { api, extractErrorMessage } from "../lib/api";
 import { useAppStore, useLocalSettings } from "../store/useAppStore";
 import { formatNumber } from "../lib/format";
-import type { PythonMode, SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
+import type { PythonMode, ResponseVerbosity, SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
 import CompactionModal from "./CompactionModal";
 import Modal from "./Modal";
 
@@ -83,6 +84,13 @@ const SEARCH_MODE_OPTIONS: Array<{ value: SearchMode; label: string; hint: strin
     label: "Deep Research",
     hint: "Адаптивная проверка фактов: раунд широких запросов, уточнения по найденному и третий раунд при противоречиях",
   },
+];
+
+// Стильverbosity ответа: жёсткая директива в системном промпте (backend/app/llm.py).
+const RESPONSE_VERBOSITY_OPTIONS: Array<{ value: ResponseVerbosity; label: string; hint: string }> = [
+  { value: "concise", label: "По делу", hint: "Без вступлений, воды и пересказов: только результат и суть (по умолчанию)" },
+  { value: "brief", label: "1–3 фразы", hint: "Максимум 1–3 предложения; лимит вывода урезается до 350 токенов" },
+  { value: "detailed", label: "Подробно", hint: "Стандартное поведение: полные ответы без ограничений стиля" },
 ];
 
 const PYTHON_MODE_OPTIONS: Array<{ value: PythonMode; label: string; hint: string }> = [
@@ -991,6 +999,37 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                     Модель без поддержки reasoning — генерация с reasoning_effort=none.
                   </span>
                 ) : null}
+              </div>
+            </div>
+
+            {/* Стиль ответа:verbosity-директива в системном промпте (+ капы max_tokens). */}
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-2.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-100">
+                <MessageSquare size={12} className="text-cyan-300" />
+                Стиль ответа
+              </div>
+              <div className="mt-0.5 text-[9.5px] leading-relaxed text-ink-500">
+                {settings.responseVerbosity === "brief"
+                  ? "Максимум 1–3 предложения, лимит вывода 350 токенов."
+                  : settings.responseVerbosity === "detailed"
+                    ? "Стандартное поведение: полные ответы без ограничений."
+                    : "Без воды и вступлений: только результат и суть."}
+              </div>
+              <div className="mt-2 flex flex-wrap gap-1">
+                {RESPONSE_VERBOSITY_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    title={option.hint}
+                    className={clsx("chip py-0.5 text-[9.5px]", {
+                      "border-cyan-300/45 bg-cyan-400/15 text-cyan-100":
+                        settings.responseVerbosity === option.value,
+                    })}
+                    onClick={() => updateLocalApi({ responseVerbosity: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                ))}
               </div>
             </div>
 

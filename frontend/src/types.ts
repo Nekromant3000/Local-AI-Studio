@@ -305,6 +305,9 @@ export interface PythonRun {
 
 export type SearchProvider = "ddgs" | "searxng" | "brave" | "tavily";
 
+/** Стильverbosity ответа модели («По делу» / «1–3 фразы» / «Подробно»). */
+export type ResponseVerbosity = "concise" | "brief" | "detailed";
+
 export interface LocalApiSettings {
   baseUrl: string;
   model: string;
@@ -318,6 +321,7 @@ export interface LocalApiSettings {
   urlContext: boolean;
   searchEnabled: boolean;
   searchMode: SearchMode;
+  responseVerbosity: ResponseVerbosity;
 }
 
 export interface AppSettings extends LocalApiSettings {
@@ -586,11 +590,18 @@ export interface GenerateErrorEvent {
   message: string;
 }
 
+/** Мягкое прерывание (steering): частичный результат сохранён, поток закрыт. */
+export interface GenerateSteeredEvent {
+  type: "steered";
+  saved: boolean;
+}
+
 export type GenerateEvent =
   | GenerateStartEvent
   | GenerateDeltaEvent
   | GenerateDoneEvent
   | GenerateErrorEvent
+  | GenerateSteeredEvent
   | SearchStartEvent
   | SearchRoundEvent
   | SearchDoneEvent

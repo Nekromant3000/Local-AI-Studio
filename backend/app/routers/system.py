@@ -27,7 +27,7 @@ from ..config import (
     set_chat_dir,
 )
 from ..docx import docx_bytes_to_markdown
-from ..llm import MAX_TEXT_ATTACHMENT_CHARS
+from ..llm import MAX_TEXT_ATTACHMENT_CHARS, normalize_verbosity
 from ..python_executor import (
     WorkspaceError,
     _workspace_meta_file,
@@ -78,6 +78,7 @@ class SettingsUpdate(BaseModel):
     urlContext: bool | None = None
     searchEnabled: bool | None = None
     searchMode: str | None = None
+    responseVerbosity: str | None = None
     searchProvider: str | None = None
     searxngUrl: str | None = None
     braveApiKey: str | None = None
@@ -167,11 +168,12 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
         if clear_flag:
             current[key] = ""
 
-    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext", "searchEnabled", "searchMode", "searchProvider", "searxngUrl"):
+    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext", "searchEnabled", "searchMode", "responseVerbosity", "searchProvider", "searxngUrl"):
         if key in changed and changed[key] is not None:
             current[key] = changed[key]
 
     current["thinkingLevel"] = normalize_thinking_level(current.get("thinkingLevel"))
+    current["responseVerbosity"] = normalize_verbosity(current.get("responseVerbosity"))
     current["reasoningMode"] = current["thinkingLevel"] != "NONE"
 
     current["temperature"] = min(2.0, max(0.0, float(current.get("temperature", 1.0))))
