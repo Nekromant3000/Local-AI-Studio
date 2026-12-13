@@ -219,7 +219,7 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   };
 
   return (
-    <div className="relative flex-none px-3 pb-3 pt-1.5 sm:px-5 sm:pb-4">
+    <div className="relative flex-none px-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-1.5 sm:px-5 sm:pb-4">
       <div className="mx-auto w-full max-w-4xl">
         {!settings.model ? (
           <button

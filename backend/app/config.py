@@ -135,6 +135,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Сетевой доступ (Tailscale / LAN): хост биндинга и PIN для внешних клиентов.
     "networkAccessEnabled": True,
     "networkPin": "",
+    # Доверенные устройства: id из localStorage клиента (X-Device-Id). Только
+    # локальный ПК или доверенное устройство может менять networkPin.
+    "trustedDeviceIds": [],
+    # Версия сессии: при смене/сбросе PIN увеличивается, и все старые cookie
+    # las_session (подписанные HMAC от прежней версии) мгновенно недействительны.
+    "pinEpoch": 1,
+    # Журнал устройств, входивших по PIN: {deviceId, ip, userAgent, name,
+    # lastLogin, trusted, isLocal}. Обновляется при каждом /api/auth/verify.
+    "devices": [],
 }
 
 DEFAULT_CHAT_RUN_SETTINGS: dict[str, Any] = {

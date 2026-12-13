@@ -4,6 +4,7 @@ import type {
   ChatDocument,
   ChatListResponse,
   CompactionRecord,
+  DeviceRecord,
   GenerateEvent,
   LocalApiSettings,
   ModelInfo,
@@ -22,12 +23,33 @@ import type {
   YoutubeVideo,
 } from "../types";
 
+/** Запись веб-проводника (GET /api/fs/browse). */
+export interface FsEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+}
+
+export interface FsBrowseResult {
+  path: string;
+  parent: string | null;
+  isRoot: boolean;
+  entries: FsEntry[];
+}
+
+export interface FsUploadResult {
+  ok: boolean;
+  dir: string;
+  saved: Array<{ name: string; path: string; size: number }>;
+}
+
 const API_BASE = "/api";
 
 // ─── PIN сетевого доступа (Tailscale / LAN) ────────────────────────────────
 // PIN хранится в localStorage и передаётся заголовком X-Access-Pin во всех
 // fetch-запросах; бэкенд также ставит HttpOnly cookie las_session после verify.
 const PIN_STORAGE_KEY = "las_access_pin";
+const DEVICE_ID_STORAGE_KEY = "las_device_id";
 
 export function getAccessPin(): string {
   try {
@@ -43,6 +65,24 @@ export function setAccessPin(pin: string): void {
     else localStorage.removeItem(PIN_STORAGE_KEY);
   } catch {
     /* localStorage недоступен — PIN не сохранится */
+  }
+}
+
+/** Стабильный id устройства (localStorage): бэкенд ведёт по нему журнал
+ *  доверенных устройств и мгновенный сброс сессий при смене PIN. */
+export function getDeviceId(): string {
+  try {
+    let id = localStorage.getItem(DEVICE_ID_STORAGE_KEY) ?? "";
+    if (!id) {
+      id =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem(DEVICE_ID_STORAGE_KEY, id);
+    }
+    return id;
+  } catch {
+    return "";
   }
 }
 
@@ -166,6 +206,8 @@ function requestHeaders(init?: RequestInit): Record<string, string> {
   }
   const pin = getAccessPin();
   if (pin) headers["X-Access-Pin"] = pin;
+  const deviceId = getDeviceId();
+  if (deviceId) headers["X-Device-Id"] = deviceId;
   return headers;
 }
 
@@ -175,10 +217,10 @@ export const api = {
     return request<AuthStatus>(`/auth/status`);
   },
 
-  verifyPin(pin: string): Promise<{ ok: boolean }> {
-    return request<{ ok: boolean }>(`/auth/verify`, {
+  verifyPin(pin: string): Promise<{ ok: boolean; pinEpoch?: number }> {
+    return request<{ ok: boolean; pinEpoch?: number }>(`/auth/verify`, {
       method: "POST",
-      body: JSON.stringify({ pin }),
+      body: JSON.stringify({ pin, deviceId: getDeviceId() }),
     });
   },
 
@@ -186,10 +228,41 @@ export const api = {
     networkAccessEnabled?: boolean;
     networkPin?: string;
     clearPin?: boolean;
-  }): Promise<{ ok: boolean; networkAccessEnabled: boolean; hasPin: boolean }> {
+  }): Promise<{ ok: boolean; networkAccessEnabled: boolean; hasPin: boolean; pinEpoch?: number }> {
     return request(`/auth/pin`, {
       method: "POST",
       body: JSON.stringify(payload),
+    });
+  },
+
+  // ─── Доверенные устройства (смена PIN + сброс сессий через pinEpoch) ──────
+  listDevices(): Promise<{ devices: DeviceRecord[]; trustedDeviceIds: string[] }> {
+    return request(`/auth/devices`);
+  },
+
+  trustDevice(deviceId: string, trusted = true): Promise<{ ok: boolean; deviceId: string; trusted: boolean }> {
+    return request(`/auth/devices/trust`, {
+      method: "POST",
+      body: JSON.stringify({ deviceId, trusted }),
+    });
+  },
+
+  // ─── Веб-проводник по папкам ПК и загрузка файлов с устройства ────────────
+  browseFs(path?: string | null): Promise<FsBrowseResult> {
+    const params = new URLSearchParams();
+    if (path) params.set("path", path);
+    return request(`/fs/browse?${params.toString()}`);
+  },
+
+  uploadFsFiles(files: File[], dir?: string | null): Promise<FsUploadResult> {
+    const form = new FormData();
+    for (const file of files) form.append("files", file);
+    const params = new URLSearchParams();
+    if (dir) params.set("dir", dir);
+    return request(`/fs/upload?${params.toString()}`, {
+      method: "POST",
+      body: form,
+      headers: {},
     });
   },
 

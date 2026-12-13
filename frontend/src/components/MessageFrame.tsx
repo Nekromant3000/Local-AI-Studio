@@ -201,7 +201,7 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
   const laterChunks = Math.max(0, totalChunks - (runIndex + 1));
 
   const header = (
-    <div className="mb-1.5 flex items-center gap-2">
+    <div className="mb-1.5 flex flex-wrap items-center gap-2">
       <div
         className={clsx(
           "flex h-6 w-6 flex-none items-center justify-center rounded-lg border",

@@ -26,14 +26,16 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import clsx from "clsx";
 import { api, extractErrorMessage } from "../lib/api";
 import { useAppStore, useLocalSettings } from "../store/useAppStore";
 import { formatNumber } from "../lib/format";
-import type { PythonMode, ResponseVerbosity, SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
+import type { AuthStatus, DeviceRecord, PythonMode, ResponseVerbosity, SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
 import CompactionModal from "./CompactionModal";
+import FolderBrowserModal from "./FolderBrowserModal";
 import Modal from "./Modal";
 
 interface RightPanelProps {
@@ -176,9 +178,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const updateGlobalSettings = useAppStore((state) => state.updateGlobalSettings);
   const pythonMode = useAppStore((state) => state.pythonMode);
   const setPythonMode = useAppStore((state) => state.setPythonMode);
+  const activeId = useAppStore((state) => state.activeId);
   const workspace = useAppStore((state) => state.workspace);
   const workspaceLoading = useAppStore((state) => state.workspaceLoading);
-  const pickWorkspace = useAppStore((state) => state.pickWorkspace);
+  const refreshWorkspace = useAppStore((state) => state.refreshWorkspace);
   const detachWorkspace = useAppStore((state) => state.detachWorkspace);
   const restoreWorkspaceBackup = useAppStore((state) => state.restoreWorkspaceBackup);
   const compaction = useAppStore((state) => state.compaction);
@@ -221,6 +224,82 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [networkSaving, setNetworkSaving] = useState(false);
   const [pinDraft, setPinDraft] = useState("");
   const [pinSaving, setPinSaving] = useState(false);
+
+  // Веб-проводник по папкам ПК + загрузка файлов с телефона (замена tkinter).
+  const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Доверенные устройства: журнал + статус текущего клиента (isLocal/isTrusted).
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [devices, setDevices] = useState<DeviceRecord[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [deviceActionId, setDeviceActionId] = useState<string | null>(null);
+
+  const canManageDevices = Boolean(authStatus?.isLocal || authStatus?.isTrusted);
+
+  const refreshDevices = async () => {
+    setDevicesLoading(true);
+    try {
+      const [status, list] = await Promise.all([api.getAuthStatus(), api.listDevices()]);
+      setAuthStatus(status);
+      setDevices(list.devices);
+    } catch {
+      // Панель настроек не должна падать из-за журнала устройств.
+    } finally {
+      setDevicesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshDevices();
+  }, []);
+
+  const applyWorkspaceDir = async (dir: string) => {
+    if (!activeId) return;
+    setFolderBrowserOpen(false);
+    try {
+      await api.setChatWorkspace(activeId, dir);
+      await refreshWorkspace();
+      setNotice(`Рабочая папка привязана: ${dir}`);
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    }
+  };
+
+  const handleUploadFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || uploadingFiles) return;
+    setUploadingFiles(true);
+    try {
+      const result = await api.uploadFsFiles(Array.from(fileList), workspace?.dir ?? null);
+      setNotice(
+        `Загружено файлов: ${result.saved.length} → ${result.dir}`,
+      );
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setUploadingFiles(false);
+      if (uploadInputRef.current) uploadInputRef.current.value = "";
+    }
+  };
+
+  const toggleDeviceTrust = async (device: DeviceRecord) => {
+    if (deviceActionId) return;
+    setDeviceActionId(device.deviceId);
+    try {
+      await api.trustDevice(device.deviceId, !device.trusted);
+      await refreshDevices();
+      setNotice(
+        device.trusted
+          ? `Устройство «${device.name}» удалено из доверенных`
+          : `Устройство «${device.name}» теперь доверенное: может менять PIN`,
+      );
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setDeviceActionId(null);
+    }
+  };
 
   const toggleNetworkAccess = async () => {
     const next = !networkEnabled;
@@ -606,7 +685,12 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   };
 
   return (
-    <aside className="flex h-full w-[352px] flex-none flex-col border-l border-white/[0.07] bg-[#080d19]/85 backdrop-blur-xl">
+    <aside
+      className={clsx(
+        "flex h-full flex-none flex-col border-l border-white/[0.07] bg-[#080d19]/85 backdrop-blur-xl",
+        overlay ? "w-full max-w-[100vw]" : "w-[352px]",
+      )}
+    >
       <div className="flex flex-none items-center gap-2 border-b border-white/[0.06] px-3.5 py-3">
         <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.035]">
           <Gauge size={14} className="text-ink-300" />
@@ -1452,11 +1536,36 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 <button
                   type="button"
                   className="chip py-0.5 text-[9.5px]"
-                  onClick={pickWorkspace}
+                  onClick={() => setFolderBrowserOpen(true)}
                   disabled={workspaceLoading}
                 >
                   Выбрать папку…
                 </button>
+                <button
+                  type="button"
+                  className="chip py-0.5 text-[9.5px]"
+                  title={
+                    workspace?.exists
+                      ? `Загрузить в ${workspace.dir}`
+                      : "Загрузить во временную папку сессии (рабочая папка не привязана)"
+                  }
+                  onClick={() => uploadInputRef.current?.click()}
+                  disabled={uploadingFiles}
+                >
+                  {uploadingFiles ? (
+                    <Loader2 size={10} className="spin" />
+                  ) : (
+                    <Upload size={10} />
+                  )}
+                  Загрузить файлы с устройства
+                </button>
+                <input
+                  ref={uploadInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(event) => void handleUploadFiles(event.target.files)}
+                />
                 {workspace && (
                   <>
                     <button
@@ -1553,8 +1662,91 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               </div>
               <div className="mt-1 text-[9px] text-ink-600">
                 Внешние устройства введут PIN на экране входа; локальный ПК (127.0.0.1)
-                работает без него.
+                работает без него. Смена PIN сбрасывает сессии всех устройств (pinEpoch).
               </div>
+            </div>
+
+            {/* Журнал устройств: доверять можно только с локального ПК или
+                доверенного устройства (иначе любой гость мог бы снять доверие). */}
+            <div>
+              <div className="mb-1 flex items-center gap-1 text-[9.5px] uppercase tracking-wider text-ink-500">
+                <Network size={10} />
+                Устройства
+                {devicesLoading ? <Loader2 size={10} className="ml-auto animate-spin text-ink-500" /> : null}
+                {canManageDevices ? (
+                  <button
+                    type="button"
+                    className="icon-btn ml-auto h-5 w-5"
+                    onClick={() => void refreshDevices()}
+                    disabled={devicesLoading}
+                    title="Обновить список устройств"
+                  >
+                    <RefreshCw size={10} className={devicesLoading ? "spin" : undefined} />
+                  </button>
+                ) : null}
+              </div>
+              {devices.length === 0 ? (
+                <div className="rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2 text-[9px] text-ink-500">
+                  Устройства появятся здесь после первого входа по сети.
+                </div>
+              ) : (
+                <ul className="space-y-1">
+                  {devices.map((device) => (
+                    <li
+                      key={device.deviceId}
+                      className="flex items-center gap-2 rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-1.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 text-[10px] text-ink-200">
+                          <span className="truncate" title={device.userAgent}>
+                            {device.name}
+                          </span>
+                          {device.trusted ? (
+                            <span className="flex-none rounded bg-emerald-400/10 px-1 text-[8.5px] text-emerald-300/90">
+                              доверенное
+                            </span>
+                          ) : null}
+                          {device.isLocal ? (
+                            <span className="flex-none rounded bg-accent-400/10 px-1 text-[8.5px] text-accent-300/90">
+                              этот ПК
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[8.5px] text-ink-600" title={`${device.ip} · ${device.userAgent}`}>
+                          {device.ip} · вход {new Date(device.lastLogin).toLocaleString("ru-RU")}
+                        </div>
+                      </div>
+                      {canManageDevices && !device.isLocal ? (
+                        <button
+                          type="button"
+                          className={clsx("chip flex-none py-0.5 text-[9px]", {
+                            "border-emerald-300/40 bg-emerald-400/10 text-emerald-200": device.trusted,
+                          })}
+                          onClick={() => void toggleDeviceTrust(device)}
+                          disabled={deviceActionId === device.deviceId}
+                          title={
+                            device.trusted
+                              ? "Забрать доверие: устройство больше не сможет менять PIN"
+                              : "Доверять: разрешить смену PIN и сброс сессий"
+                          }
+                        >
+                          {deviceActionId === device.deviceId ? (
+                            <Loader2 size={9} className="spin" />
+                          ) : (
+                            <KeyRound size={9} />
+                          )}
+                          {device.trusted ? "Отозвать" : "Доверять"}
+                        </button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {!canManageDevices ? (
+                <div className="mt-1 text-[9px] text-ink-600">
+                  Доверять устройства можно только с локального ПК или доверенного устройства.
+                </div>
+              ) : null}
             </div>
           </div>
         </Section>
@@ -1684,6 +1876,13 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       <CompactionModal
         open={compactionModalOpen}
         onClose={() => setCompactionModalOpen(false)}
+      />
+
+      <FolderBrowserModal
+        open={folderBrowserOpen}
+        onClose={() => setFolderBrowserOpen(false)}
+        onSelect={(dir) => void applyWorkspaceDir(dir)}
+        initialPath={workspace?.dir ?? null}
       />
     </aside>
   );

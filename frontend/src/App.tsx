@@ -110,7 +110,7 @@ function PinGate({ onAuthenticated }: { onAuthenticated: () => void }) {
   };
 
   return (
-    <div className="app-bg flex h-screen w-screen items-center justify-center overflow-hidden bg-[#070b14] text-ink-100">
+    <div className="app-bg flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-[#070b14] text-ink-100">
       <div className="w-[min(360px,calc(100vw-2rem))] rounded-2xl border border-white/[0.07] bg-white/[0.02] p-6 shadow-2xl">
         <div className="flex flex-col items-center gap-3 text-center">
           <div className="relative">
@@ -256,14 +256,14 @@ export default function App() {
 
   if (authBlocked === null) {
     return (
-      <div className="app-bg flex h-screen w-screen items-center justify-center bg-[#070b14] text-ink-100">
+      <div className="app-bg flex h-[100dvh] w-screen items-center justify-center bg-[#070b14] text-ink-100">
         <Loader2 size={22} className="spin text-accent-300" />
       </div>
     );
   }
 
   return (
-    <div className="app-bg flex h-screen w-screen overflow-hidden bg-[#070b14] text-ink-100">
+    <div className="app-bg flex h-[100dvh] w-screen overflow-hidden bg-[#070b14] text-ink-100">
       {isDesktop ? (
         <div
           ref={sidebarShellRef}
@@ -304,29 +304,39 @@ export default function App() {
         <RightPanel onClose={() => setDesktopRight(false)} />
       ) : null}
 
-      {!isDesktop && mobileSidebar ? (
-        <div className="fixed inset-0 z-[60]">
-          <div
-            className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setMobileSidebar(false)}
-          />
-          <div className="panel-slide-left relative h-full w-[310px] max-w-[88vw] shadow-2xl">
-            <Sidebar overlay onClose={() => setMobileSidebar(false)} />
-          </div>
+      {/* Мобильные панели: смонтированы всегда и скользят аппаратным
+          transform: translateX(...) — без backdrop-blur и без рефлоу чата. */}
+      <div className="pointer-events-none fixed inset-0 z-[60]">
+        <div
+          className={`absolute inset-0 bg-black/50 transition-opacity duration-200 ${
+            mobileSidebar ? "pointer-events-auto opacity-100" : "opacity-0"
+          }`}
+          onClick={() => setMobileSidebar(false)}
+        />
+        <div
+          className="absolute inset-y-0 left-0 w-[310px] max-w-[88vw] shadow-2xl transition-transform duration-200 ease-out will-change-transform"
+          style={{ transform: mobileSidebar ? "translateX(0)" : "translateX(-104%)" }}
+          aria-hidden={!mobileSidebar}
+        >
+          {!isDesktop ? <Sidebar overlay onClose={() => setMobileSidebar(false)} /> : null}
         </div>
-      ) : null}
+      </div>
 
-      {!isDesktop && mobileRight ? (
-        <div className="fixed inset-0 z-[60]">
-          <div
-            className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setMobileRight(false)}
-          />
-          <div className="panel-slide-right absolute right-0 top-0 h-full w-[360px] max-w-[92vw] shadow-2xl">
-            <RightPanel overlay onClose={() => setMobileRight(false)} />
-          </div>
+      <div className="pointer-events-none fixed inset-0 z-[60]">
+        <div
+          className={`absolute inset-0 bg-black/50 transition-opacity duration-200 ${
+            mobileRight ? "pointer-events-auto opacity-100" : "opacity-0"
+          }`}
+          onClick={() => setMobileRight(false)}
+        />
+        <div
+          className="absolute inset-y-0 right-0 w-full max-w-[100vw] shadow-2xl transition-transform duration-200 ease-out will-change-transform sm:w-[360px] sm:max-w-[92vw]"
+          style={{ transform: mobileRight ? "translateX(0)" : "translateX(104%)" }}
+          aria-hidden={!mobileRight}
+        >
+          {!isDesktop ? <RightPanel overlay onClose={() => setMobileRight(false)} /> : null}
         </div>
-      ) : null}
+      </div>
 
       <Toasts />
     </div>

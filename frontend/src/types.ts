@@ -372,6 +372,23 @@ export interface AuthStatus {
   authenticated: boolean;
   networkAccessEnabled: boolean;
   hasPin: boolean;
+  /** Локальный ПК всегда доверенный; устройство — если его deviceId в списке. */
+  isTrusted: boolean;
+  /** Версия сессии: растёт при смене PIN (старые cookie недействительны). */
+  pinEpoch: number;
+  /** deviceId клиента (localStorage, заголовок X-Device-Id). */
+  deviceId?: string;
+}
+
+/** Запись журнала устройств (GET /api/auth/devices). */
+export interface DeviceRecord {
+  deviceId: string;
+  ip: string;
+  userAgent: string;
+  name: string;
+  lastLogin: string;
+  trusted: boolean;
+  isLocal: boolean;
 }
 
 export interface SystemPreset {

@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from .attachments import AttachmentError
 from .config import CHAT_DIR, FRONTEND_DIST, THUMB_DIR, UPLOAD_DIR, ensure_dirs, load_settings
 from .gas_store import ChatNotFoundError, ChatValidationError
-from .routers import assets, auth, chats, llm, memory, system, trash, youtube
+from .routers import assets, auth, chats, fs, llm, memory, system, trash, youtube
 from .routers.auth import request_pin_ok
 from .utils import InvalidNameError
 
@@ -101,7 +101,10 @@ async def pin_guard(request: Request, call_next):
     pin = str(settings.get("networkPin") or "").strip()
     if not pin:
         return await call_next(request)
-    if request_pin_ok(request, pin):
+    # Cookie las_session подписана текущим pinEpoch: после смены PIN старые
+    # сессии на других устройствах мгновенно получают 401 PIN_REQUIRED.
+    epoch = int(settings.get("pinEpoch") or 1)
+    if request_pin_ok(request, pin, epoch):
         return await call_next(request)
     return JSONResponse(status_code=401, content={"detail": "PIN_REQUIRED"})
 
@@ -134,6 +137,7 @@ app.include_router(llm.router)
 app.include_router(youtube.router)
 app.include_router(memory.router)
 app.include_router(trash.router)
+app.include_router(fs.router)
 
 
 @app.get("/health")
