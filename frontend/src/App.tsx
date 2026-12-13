@@ -275,7 +275,17 @@ export default function App() {
         </div>
       ) : null}
 
-      <main className="relative flex min-w-0 flex-1 flex-col">
+      {/* Слабый смартфон: пока открыта мобильная шторка, центральный чат
+          полностью убирается из layout (display:none) — браузер не тратит
+          кадры на перерисовку тяжёлой ленты при скролле панели. При закрытии
+          возвращается мгновенно (flex). */}
+      <main
+        className={
+          !isDesktop && (mobileSidebar || mobileRight)
+            ? "relative hidden min-w-0 flex-1 flex-col"
+            : "relative flex min-w-0 flex-1 flex-col"
+        }
+      >
         <ChatHeader
           onToggleSidebar={toggleSidebar}
           onToggleRight={toggleRight}
@@ -306,10 +316,12 @@ export default function App() {
 
       {/* Мобильные панели: закрытый ящик НЕ смонтирован в DOM — без
           will-change: transform и без анимаций сдвига слоёв, чтобы слабый
-          смартфон не перерисовывал тяжёлые слои при каждом открытии меню. */}
+          смартфон не перерисовывал тяжёлые слои при каждом открытии меню.
+          Фон непрозрачный (без backdrop-blur поверх чата): чат под шторкой
+          скрыт (display:none), полупрозрачные наложения не нужны. */}
       {!isDesktop && mobileSidebar ? (
-        <div className="fixed inset-0 z-[60]">
-          <div className="absolute inset-0 bg-black/50" onClick={() => setMobileSidebar(false)} />
+        <div className="fixed inset-0 z-[60] bg-[#0d1117]">
+          <div className="absolute inset-0" onClick={() => setMobileSidebar(false)} />
           <div className="absolute inset-y-0 left-0 w-[310px] max-w-[88vw] shadow-2xl">
             <Sidebar overlay onClose={() => setMobileSidebar(false)} />
           </div>
@@ -317,8 +329,8 @@ export default function App() {
       ) : null}
 
       {!isDesktop && mobileRight ? (
-        <div className="fixed inset-0 z-[60]">
-          <div className="absolute inset-0 bg-black/50" onClick={() => setMobileRight(false)} />
+        <div className="fixed inset-0 z-[60] bg-[#0d1117]">
+          <div className="absolute inset-0" onClick={() => setMobileRight(false)} />
           <div className="absolute inset-y-0 right-0 w-full max-w-[100vw] shadow-2xl sm:w-[360px] sm:max-w-[92vw]">
             <RightPanel overlay onClose={() => setMobileRight(false)} />
           </div>

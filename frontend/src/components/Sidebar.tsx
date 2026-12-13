@@ -313,7 +313,14 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
   };
 
   return (
-    <aside className="flex h-full w-[302px] flex-none flex-col border-r border-white/[0.07] bg-[#080d19]/80 backdrop-blur-xl">
+    <aside
+      className={clsx(
+        "flex h-full w-[302px] flex-none flex-col border-r border-white/[0.07]",
+        // В мобильной шторке фон полностью непрозрачный: без backdrop-blur
+        // поверх чата (слабый смартфон не должен композитить слои).
+        overlay ? "bg-[#0d1117]" : "bg-[#080d19]/80 backdrop-blur-xl",
+      )}
+    >
       <div className="flex items-center gap-2.5 px-3.5 pb-3 pt-4">
         <div className="flex h-8 w-8 flex-none items-center justify-center rounded-xl border border-accent-300/20 bg-gradient-to-br from-[#26336b] to-[#121a31] shadow-glow">
           <Sparkles size={16} className="text-accent-300" />

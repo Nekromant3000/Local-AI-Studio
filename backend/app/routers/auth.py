@@ -71,19 +71,30 @@ def get_device_id(request: Request) -> str:
 
 
 def device_name(user_agent: str) -> str:
-    """Человекочитаемое имя устройства из User-Agent (Redmi 14C, Windows и т.п.)."""
+    """Человекочитаемое имя устройства из User-Agent (Redmi 14C, Windows и т.п.).
+
+    Chrome на Android с User-Agent Reduction присылает «Android 10; K» —
+    модель сводится к «K». В этом случае (или если модель пуста) возвращаем
+    понятное имя вида «Android (Chrome)» / «Android Смартфон», а не «K».
+    """
     ua = user_agent or ""
     # Модель телефона: скобки после "Android" или "iPhone", например
     # "... Android 14; 2409BRN2CA) ..." → ищем модель в первых скобках.
     match = re.search(r"Android[^);]*;\s*([^);]+?)\s*(?:Build|\))", ua)
-    if match:
-        return match.group(1).strip()[:48]
+    model = (match.group(1).strip() if match else "")
+    if "Android" in ua:
+        # «K» — заглушка User-Agent Reduction, а не модель устройства.
+        if model and model.upper() != "K":
+            return model[:48]
+        if "Chrome" in ua or "CriOS" in ua:
+            return "Android (Chrome)"
+        return "Android Смартфон"
     if "iPhone" in ua:
         return "iPhone"
     if "iPad" in ua:
         return "iPad"
     if "Windows" in ua:
-        return "Windows ПК"
+        return "Windows ПК (Браузер)"
     if "Mac OS X" in ua or "Macintosh" in ua:
         return "Mac"
     if "Linux" in ua:
@@ -345,3 +356,35 @@ def trust_device(payload: TrustBody, request: Request) -> dict[str, Any]:
     settings["devices"] = devices
     save_settings(settings)
     return {"ok": True, "deviceId": device_id, "trusted": bool(payload.trusted)}
+
+
+@router.delete("/devices/{device_id}")
+def delete_device(device_id: str, request: Request) -> dict[str, Any]:
+    """Удаляет запись устройства из журнала (чистка старых дублей). Только
+    локальный ПК или доверенное устройство; текущее активное устройство
+    удалить нельзя — иначе оно тут же пересоздалось бы при следующем входе."""
+    settings = load_settings()
+    state = auth_state(request)
+    if not (state["isLocal"] or state["isTrusted"]):
+        raise HTTPException(
+            403,
+            "Удалять устройства могут только локальный ПК или доверенные устройства",
+        )
+    target = str(device_id or "").strip()[:64]
+    if not target:
+        raise HTTPException(400, "Не указан deviceId устройства")
+    current = str(state["deviceId"] or "").strip()
+    # Текущее активное устройство (в т.ч. локальный ПК «local-pc») не удаляем.
+    if target == current or (state["isLocal"] and target in ("local-pc", current)):
+        raise HTTPException(400, "Нельзя удалить текущее активное устройство")
+    devices = [
+        item
+        for item in settings.get("devices", [])
+        if isinstance(item, dict) and str(item.get("deviceId") or "") != target
+    ]
+    settings["devices"] = devices
+    settings["trustedDeviceIds"] = [
+        item for item in _trusted_ids(settings) if item != target
+    ]
+    save_settings(settings)
+    return {"ok": True, "deviceId": target}

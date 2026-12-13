@@ -247,6 +247,12 @@ export const api = {
     });
   },
 
+  deleteDevice(deviceId: string): Promise<{ ok: boolean; deviceId: string }> {
+    return request(`/auth/devices/${encodeURIComponent(deviceId)}`, {
+      method: "DELETE",
+    });
+  },
+
   // ─── Веб-проводник по папкам ПК и загрузка файлов с устройства ────────────
   browseFs(path?: string | null): Promise<FsBrowseResult> {
     const params = new URLSearchParams();

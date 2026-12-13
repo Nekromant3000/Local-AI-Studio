@@ -154,6 +154,24 @@ function StatRow({ label, value, hint }: { label: string; value: React.ReactNode
   );
 }
 
+// Имя устройства для списка: старые записи могли сохраниться как «K»
+// (User-Agent Reduction в Chrome на Android) — пересобираем понятное имя
+// из User-Agent, чтобы в журнале не было бессмысленных букв.
+function friendlyDeviceName(device: DeviceRecord): string {
+  const name = (device.name || "").trim();
+  if (name && name.toUpperCase() !== "K") return name;
+  const ua = device.userAgent || "";
+  if (/Android/i.test(ua)) {
+    return /Chrome|CriOS/i.test(ua) ? "Android (Chrome)" : "Android Смартфон";
+  }
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua)) return "iPad";
+  if (/Windows/i.test(ua)) return "Windows ПК (Браузер)";
+  if (/Mac OS X|Macintosh/i.test(ua)) return "Mac";
+  if (/Linux/i.test(ua)) return "Linux";
+  return "Устройство";
+}
+
 export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const doc = useAppStore((state) => state.doc);
   const tokenStats = useAppStore((state) => state.tokenStats);
@@ -289,11 +307,34 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     try {
       await api.trustDevice(device.deviceId, !device.trusted);
       await refreshDevices();
+      const name = friendlyDeviceName(device);
       setNotice(
         device.trusted
-          ? `Устройство «${device.name}» удалено из доверенных`
-          : `Устройство «${device.name}» теперь доверенное: может менять PIN`,
+          ? `Устройство «${name}» удалено из доверенных`
+          : `Устройство «${name}» теперь доверенное: может менять PIN`,
       );
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setDeviceActionId(null);
+    }
+  };
+
+  const deleteDevice = async (device: DeviceRecord) => {
+    if (deviceActionId) return;
+    const name = friendlyDeviceName(device);
+    if (
+      !window.confirm(
+        `Удалить запись устройства «${name}» из журнала? само устройство не заблокируется.`,
+      )
+    ) {
+      return;
+    }
+    setDeviceActionId(device.deviceId);
+    try {
+      await api.deleteDevice(device.deviceId);
+      await refreshDevices();
+      setNotice(`Устройство «${name}» удалено из журнала`);
     } catch (error) {
       setError(extractErrorMessage(error));
     } finally {
@@ -687,7 +728,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   return (
     <aside
       className={clsx(
-        "flex h-full flex-none flex-col border-l border-white/[0.07] bg-[#080d19]/85 backdrop-blur-xl",
+        "flex h-full flex-none flex-col border-l border-white/[0.07]",
+        // В мобильной шторке фон полностью непрозрачный: без backdrop-blur
+        // поверх чата (слабый смартфон не должен композитить слои).
+        overlay ? "bg-[#0d1117]" : "bg-[#080d19]/85 backdrop-blur-xl",
         overlay ? "w-full max-w-[100vw]" : "w-[352px]",
       )}
     >
@@ -1699,7 +1743,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 text-[10px] text-ink-200">
                           <span className="truncate" title={device.userAgent}>
-                            {device.name}
+                            {friendlyDeviceName(device)}
                           </span>
                           {device.trusted ? (
                             <span className="flex-none rounded bg-emerald-400/10 px-1 text-[8.5px] text-emerald-300/90">
@@ -1736,6 +1780,21 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                             <KeyRound size={9} />
                           )}
                           {device.trusted ? "Отозвать" : "Доверять"}
+                        </button>
+                      ) : null}
+                      {canManageDevices && !device.isLocal ? (
+                        <button
+                          type="button"
+                          className="icon-btn h-6 w-6 flex-none text-ink-500 hover:!text-rose-300"
+                          onClick={() => void deleteDevice(device)}
+                          disabled={deviceActionId === device.deviceId}
+                          title="Удалить запись из журнала (старые дубли)"
+                        >
+                          {deviceActionId === device.deviceId ? (
+                            <Loader2 size={11} className="spin" />
+                          ) : (
+                            <Trash2 size={11} />
+                          )}
                         </button>
                       ) : null}
                     </li>
