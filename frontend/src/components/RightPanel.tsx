@@ -259,9 +259,16 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const refreshDevices = async () => {
     setDevicesLoading(true);
     try {
-      const [status, list] = await Promise.all([api.getAuthStatus(), api.listDevices()]);
+      const status = await api.getAuthStatus();
       setAuthStatus(status);
-      setDevices(list.devices);
+      // Гость (не локальный ПК и не доверенное устройство) список устройств
+      // не запрашивает: бэкенд вернёт 403 TRUSTED_ONLY, UI-карточка скрыта.
+      if (status.isLocal || status.isTrusted) {
+        const list = await api.listDevices();
+        setDevices(list.devices);
+      } else {
+        setDevices([]);
+      }
     } catch {
       // Панель настроек не должна падать из-за журнала устройств.
     } finally {
@@ -1635,6 +1642,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
           </div>
         </Section>
 
+        {/* Карточка «Сетевой доступ» видна ТОЛЬКО локальному ПК или
+            доверенному устройству: гость (вошёл по PIN) не видит ни тумблер
+            сети, ни смену PIN, ни список устройств. */}
+        {canManageDevices ? (
         <Section title="Сетевой доступ (Tailscale / LAN)" icon={<Network size={12} />}>
           <div className="space-y-2.5">
             <div className="flex items-center gap-3 rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2">
@@ -1809,6 +1820,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
             </div>
           </div>
         </Section>
+        ) : null}
 
         <div className="px-3.5 py-3 text-[9px] leading-relaxed text-ink-600">
           Настройки применяются к текущему чату, сохраняются в{" "}

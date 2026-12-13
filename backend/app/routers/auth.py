@@ -207,6 +207,14 @@ def auth_status(request: Request) -> dict[str, Any]:
             changed = True
     if changed:
         save_settings(settings)
+    # Гость (не локальный ПК и не доверенное устройство) не должен видеть
+    # список домашних устройств и их IP — возвращаем пустой массив.
+    if not (state["isLocal"] or state["isTrusted"]):
+        state["devices"] = []
+    else:
+        state["devices"] = [
+            item for item in settings.get("devices", []) if isinstance(item, dict)
+        ]
     return state
 
 
@@ -268,12 +276,17 @@ class NetworkBody(BaseModel):
 
 @router.post("/pin")
 def save_network_settings(payload: NetworkBody, request: Request) -> dict[str, Any]:
-    """Сохраняет networkAccessEnabled / networkPin. Менять PIN могут только
-    локальный ПК или доверенные устройства (isTrusted == true). При каждой
+    """Сохраняет networkAccessEnabled / networkPin. Менять настройки могут
+    ТОЛЬКО локальный ПК или доверенные устройства (isLocal or isTrusted);
+    гость (вошёл по PIN, но не доверен) получает 403 TRUSTED_ONLY. При каждой
     смене или сбросе PIN увеличивается pinEpoch — старые сессии на других
     устройствах мгновенно становятся недействительными."""
     settings = load_settings()
     state = auth_state(request)
+    # Строгая проверка: ни смена PIN, ни тумблер networkAccessEnabled гостю
+    # недоступны — иначе гость мог бы отключить защиту или сменить PIN.
+    if not (state["isLocal"] or state["isTrusted"]):
+        raise HTTPException(403, "TRUSTED_ONLY")
     pin_changed = False
     if payload.clearPin:
         pin_changed = bool(str(settings.get("networkPin") or "").strip())
@@ -282,12 +295,6 @@ def save_network_settings(payload: NetworkBody, request: Request) -> dict[str, A
         if pin and not (4 <= len(pin) <= 8):
             raise HTTPException(400, "PIN-код должен содержать 4–8 символов")
         pin_changed = pin != str(settings.get("networkPin") or "").strip()
-
-    if pin_changed and not (state["isLocal"] or state["isTrusted"]):
-        raise HTTPException(
-            403,
-            "Менять PIN-код могут только локальный ПК или доверенные устройства",
-        )
 
     if payload.networkAccessEnabled is not None:
         settings["networkAccessEnabled"] = bool(payload.networkAccessEnabled)
@@ -312,11 +319,12 @@ def save_network_settings(payload: NetworkBody, request: Request) -> dict[str, A
 
 @router.get("/devices")
 def list_devices(request: Request) -> dict[str, Any]:
-    """Журнал устройств, входивших по PIN (локальный ПК видит всегда)."""
+    """Журнал устройств, входивших по PIN. Только локальный ПК или доверенное
+    устройство: гость (не доверен) список домашних устройств и их IP не видит."""
     settings = load_settings()
     state = auth_state(request)
-    if not (state["isLocal"] or state["authenticated"]):
-        raise HTTPException(401, "PIN_REQUIRED")
+    if not (state["isLocal"] or state["isTrusted"]):
+        raise HTTPException(403, "TRUSTED_ONLY")
     devices = [item for item in settings.get("devices", []) if isinstance(item, dict)]
     trusted_ids = set(_trusted_ids(settings))
     for item in devices:
