@@ -304,39 +304,26 @@ export default function App() {
         <RightPanel onClose={() => setDesktopRight(false)} />
       ) : null}
 
-      {/* Мобильные панели: смонтированы всегда и скользят аппаратным
-          transform: translateX(...) — без backdrop-blur и без рефлоу чата. */}
-      <div className="pointer-events-none fixed inset-0 z-[60]">
-        <div
-          className={`absolute inset-0 bg-black/50 transition-opacity duration-200 ${
-            mobileSidebar ? "pointer-events-auto opacity-100" : "opacity-0"
-          }`}
-          onClick={() => setMobileSidebar(false)}
-        />
-        <div
-          className="absolute inset-y-0 left-0 w-[310px] max-w-[88vw] shadow-2xl transition-transform duration-200 ease-out will-change-transform"
-          style={{ transform: mobileSidebar ? "translateX(0)" : "translateX(-104%)" }}
-          aria-hidden={!mobileSidebar}
-        >
-          {!isDesktop ? <Sidebar overlay onClose={() => setMobileSidebar(false)} /> : null}
+      {/* Мобильные панели: закрытый ящик НЕ смонтирован в DOM — без
+          will-change: transform и без анимаций сдвига слоёв, чтобы слабый
+          смартфон не перерисовывал тяжёлые слои при каждом открытии меню. */}
+      {!isDesktop && mobileSidebar ? (
+        <div className="fixed inset-0 z-[60]">
+          <div className="absolute inset-0 bg-black/50" onClick={() => setMobileSidebar(false)} />
+          <div className="absolute inset-y-0 left-0 w-[310px] max-w-[88vw] shadow-2xl">
+            <Sidebar overlay onClose={() => setMobileSidebar(false)} />
+          </div>
         </div>
-      </div>
+      ) : null}
 
-      <div className="pointer-events-none fixed inset-0 z-[60]">
-        <div
-          className={`absolute inset-0 bg-black/50 transition-opacity duration-200 ${
-            mobileRight ? "pointer-events-auto opacity-100" : "opacity-0"
-          }`}
-          onClick={() => setMobileRight(false)}
-        />
-        <div
-          className="absolute inset-y-0 right-0 w-full max-w-[100vw] shadow-2xl transition-transform duration-200 ease-out will-change-transform sm:w-[360px] sm:max-w-[92vw]"
-          style={{ transform: mobileRight ? "translateX(0)" : "translateX(104%)" }}
-          aria-hidden={!mobileRight}
-        >
-          {!isDesktop ? <RightPanel overlay onClose={() => setMobileRight(false)} /> : null}
+      {!isDesktop && mobileRight ? (
+        <div className="fixed inset-0 z-[60]">
+          <div className="absolute inset-0 bg-black/50" onClick={() => setMobileRight(false)} />
+          <div className="absolute inset-y-0 right-0 w-full max-w-[100vw] shadow-2xl sm:w-[360px] sm:max-w-[92vw]">
+            <RightPanel overlay onClose={() => setMobileRight(false)} />
+          </div>
         </div>
-      </div>
+      ) : null}
 
       <Toasts />
     </div>

@@ -30,6 +30,10 @@ interface SidebarProps {
   overlay?: boolean;
 }
 
+/** Сколько чатов рендерить сразу при пустом поиске: сотни DOM-узлов
+ *  тормозят открытие мобильного меню на слабых смартфонах. */
+const CHAT_PAGE_SIZE = 35;
+
 function ChatRow({
   chat,
   active,
@@ -211,6 +215,7 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
   const setHistoryOpen = useAppStore((state) => state.setHistoryOpen);
 
   const [query, setQuery] = useState("");
+  const [visibleCount, setVisibleCount] = useState(CHAT_PAGE_SIZE);
   const [newOpen, setNewOpen] = useState(false);
   const [newTitle, setNewTitle] = useState("Новый чат");
   const [creating, setCreating] = useState(false);
@@ -240,6 +245,17 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
     if (!needle) return chats;
     return chats.filter((chat) => chat.title.toLocaleLowerCase("ru").includes(needle));
   }, [chats, query]);
+
+  // При пустом поиске рендерим только первую пачку чатов — мобильный браузер
+  // не отрисовывает сотни DOM-узлов при каждом открытии меню. При активном
+  // поиске показываем все совпадения (их обычно немного).
+  const hasQuery = Boolean(query.trim());
+  const visibleChats = hasQuery ? filtered : filtered.slice(0, visibleCount);
+  const hiddenCount = filtered.length - visibleChats.length;
+
+  useEffect(() => {
+    setVisibleCount(CHAT_PAGE_SIZE);
+  }, [query]);
 
   useEffect(() => {
     if (!newOpen) return;
@@ -433,7 +449,7 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
           </div>
         ) : filtered.length ? (
           <div className="space-y-0.5">
-            {filtered.map((chat) => (
+            {visibleChats.map((chat) => (
               <ChatRow
                 key={chat.id}
                 chat={chat}
@@ -445,6 +461,15 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
                 onDelete={() => setDeleting(chat)}
               />
             ))}
+            {!hasQuery && hiddenCount > 0 ? (
+              <button
+                type="button"
+                className="btn btn-ghost mt-1 w-full !py-2 text-[10.5px]"
+                onClick={() => setVisibleCount((count) => count + CHAT_PAGE_SIZE)}
+              >
+                Показать остальные ({hiddenCount})
+              </button>
+            ) : null}
           </div>
         ) : (
           <div className="px-4 py-14 text-center">

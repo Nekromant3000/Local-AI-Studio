@@ -8,6 +8,8 @@ cookie ``las_session`` (HMAC-SHA256 от PIN + pinEpoch — валидна, по
 Доверенные устройства: клиент хранит deviceId в localStorage и шлёт его
 заголовком X-Device-Id. Локальный ПК всегда доверенный; доверенное
 устройство может менять PIN и помечать новые устройства доверенными.
+Новые внешние устройства НИКОГДА не получают доверие автоматически —
+только явным нажатием «Доверять» с локального ПК / доверенного устройства.
 При каждой смене/сбросе PIN увеличивается pinEpoch — все старые сессии
 на других устройствах мгновенно становятся недействительными.
 """
@@ -118,6 +120,10 @@ def upsert_device(
     trusted_ids = _trusted_ids(settings)
     local = is_local_request(request)
     if trusted is None:
+        # Новое внешнее устройство НИКОГДА не получает доверие автоматически
+        # (даже при пустом trustedDeviceIds): доверие выдаётся только явным
+        # POST /devices/trust с локального ПК или уже доверенного устройства.
+        # Уже доверенное внешнее устройство сохраняет ранее выданный статус.
         trusted = local or (bool(device_id) and device_id in trusted_ids)
     record = {
         "deviceId": device_id or ("local" if local else ""),
@@ -165,14 +171,31 @@ def auth_state(request: Request) -> dict[str, Any]:
 @router.get("/status")
 def auth_status(request: Request) -> dict[str, Any]:
     """Состояние доступа для фронтенда: нужен ли PIN и авторизован ли клиент.
-    Локальный ПК дополнительно регистрируется в журнале устройств."""
+    Локальный ПК регистрируется в журнале устройств как доверенный; внешнее
+    устройство регистрируется строго с trusted=False (авто-доверия нет)."""
     state = auth_state(request)
+    settings = load_settings()
+    changed = False
     if state["isLocal"]:
-        settings = load_settings()
         device_id = state["deviceId"] or "local-pc"
         upsert_device(settings, request, device_id, trusted=True)
-        save_settings(settings)
         state["deviceId"] = device_id
+        changed = True
+    else:
+        # Новое внешнее устройство всегда создаётся с trusted=False: доверие
+        # выдаётся только явной кнопкой «Доверять» с локального ПК или уже
+        # доверенного устройства. Уже доверенное сохраняет статус.
+        device_id = state["deviceId"]
+        if device_id:
+            upsert_device(
+                settings,
+                request,
+                device_id,
+                trusted=bool(device_id) and device_id in _trusted_ids(settings),
+            )
+            changed = True
+    if changed:
+        save_settings(settings)
     return state
 
 
@@ -197,7 +220,13 @@ def verify_pin(payload: VerifyBody, request: Request, response: Response) -> dic
     if not hmac.compare_digest(str(payload.pin or "").strip(), pin):
         raise HTTPException(401, "Неверный PIN-код")
     device_id = get_device_id(request) or str(payload.deviceId or "").strip()[:64]
-    record = upsert_device(settings, request, device_id)
+    # Новое внешнее устройство всегда создаётся с trusted=False — доверие
+    # выдаётся только явной кнопкой «Доверять» (POST /devices/trust) с
+    # локального ПК или уже доверенного устройства. Уже доверенное внешнее
+    # устройство сохраняет ранее выданный статус.
+    local = is_local_request(request)
+    trusted = True if local else (bool(device_id) and device_id in _trusted_ids(settings))
+    record = upsert_device(settings, request, device_id, trusted=trusted)
     save_settings(settings)
     response.set_cookie(
         SESSION_COOKIE,
