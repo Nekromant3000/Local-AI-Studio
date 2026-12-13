@@ -1820,7 +1820,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                               доверенное
                             </span>
                           ) : null}
-                          {device.isLocal ? (
+                          {device.isCurrent ? (
                             <span className="flex-none rounded bg-accent-400/10 px-1 text-[8.5px] text-accent-300/90">
                               этот ПК
                             </span>
@@ -1852,7 +1852,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                           {device.trusted ? "Отозвать" : "Доверять"}
                         </button>
                       ) : null}
-                      {canManageDevices && !device.isLocal ? (
+                      {/* Удаление: строго не текущее устройство (по deviceId),
+                          а не «не локальный» — старые дубли 127.0.0.1 с другим
+                          deviceId получают isCurrent=false и удаляются корзиной. */}
+                      {canManageDevices && !device.isCurrent ? (
                         <button
                           type="button"
                           className="icon-btn h-6 w-6 flex-none text-ink-500 hover:!text-rose-300"

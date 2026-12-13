@@ -13,6 +13,7 @@ import { formatTimecode, youtubeWatchUrl } from "../lib/youtube";
 import type {
   AppSettings,
   AttachmentSlot,
+  AuthStatus,
   ChatDocument,
   ChatSummary,
   Chunk,
@@ -20,6 +21,7 @@ import type {
   GenerateDoneEvent,
   GenerateEvent,
   GasChat,
+  HarnessRun,
   LocalApiSettings,
   ModelInfo,
   PendingAttachment,
@@ -38,10 +40,17 @@ import type {
 const LAST_CHAT_KEY = "local-ai-studio:last-chat";
 // Шаг 7.2: режим Python-песочницы — локальное предпочтение UI (по умолчанию «auto»).
 const PYTHON_MODE_KEY = "local-ai-studio:python-mode";
+// CLI-агент (Харнес): флаг «Авто/Выкл» из Composer — локальное предпочтение UI
+// (по умолчанию включён; работает только на локальном ПК/доверенном устройстве).
+const HARNESS_ENABLED_KEY = "local-ai-studio:harness-enabled";
 
 function readPythonMode(): PythonMode {
   const value = localStorage.getItem(PYTHON_MODE_KEY);
   return value === "always" || value === "off" ? value : "auto";
+}
+
+function readHarnessEnabled(): boolean {
+  return localStorage.getItem(HARNESS_ENABLED_KEY) !== "off";
 }
 
 type SaveState = "idle" | "saving" | "saved" | "error";
@@ -83,6 +92,15 @@ interface AppState {
   // ── Python-песочница (Шаг 7.2) ──
   pythonMode: PythonMode;
   setPythonMode: (mode: PythonMode) => void;
+
+  // ── CLI-агент (Харнес) ──
+  /** Эфемерный флаг «Авто/Выкл» (localStorage, по образцу pythonMode). */
+  harnessEnabled: boolean;
+  setHarnessEnabled: (enabled: boolean) => void;
+  /** Состояние PIN-доступа (GET /api/auth/status): isLocal/isTrusted для UI. */
+  authStatus: AuthStatus | null;
+  /** Пресет CLI-агента из /api/settings/harness (null — гость/не загружено). */
+  harnessPreset: string | null;
 
   // ── Рабочая папка ПК для Python (Шаг 8.1) ──
   workspace: WorkspaceInfo | null;
@@ -416,6 +434,14 @@ export const useAppStore = create<AppState>()((set, get) => ({
     set({ pythonMode: mode });
   },
 
+  harnessEnabled: readHarnessEnabled(),
+  setHarnessEnabled: (enabled) => {
+    localStorage.setItem(HARNESS_ENABLED_KEY, enabled ? "on" : "off");
+    set({ harnessEnabled: enabled });
+  },
+  authStatus: null,
+  harnessPreset: null,
+
   workspace: null,
   workspaceLoading: false,
 
@@ -501,6 +527,16 @@ export const useAppStore = create<AppState>()((set, get) => ({
         folder: chatList.folder,
         loadingChats: false,
       });
+      // CLI-агент (Харнес): состояние доступа и пресет подгружаются отдельно —
+      // гость получает 403 на /settings/harness, это не ошибка bootstrap.
+      void api
+        .getAuthStatus()
+        .then((status) => set({ authStatus: status }))
+        .catch(() => undefined);
+      void api
+        .getHarnessSettings()
+        .then((harness) => set({ harnessPreset: harness.harnessPreset }))
+        .catch(() => undefined);
       const lastId = localStorage.getItem(LAST_CHAT_KEY);
       const chosen = chatList.chats.find((chat) => chat.id === lastId) ?? chatList.chats[0];
       if (chosen) {
@@ -1316,6 +1352,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
         removedCount: 0,
         search: null,
         pythonRuns: [],
+        harnessRuns: [],
         searchEnabled: false,
       },
     });
@@ -1328,6 +1365,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
           settings,
           useGlobalMemory: Boolean(options?.useGlobalMemory),
           pythonMode: get().pythonMode,
+          harnessEnabled: get().harnessEnabled,
         },
         {
           onEvent: (event: GenerateEvent) => {
@@ -1449,6 +1487,56 @@ export const useAppStore = create<AppState>()((set, get) => ({
                 return { streaming: { ...state.streaming, pythonRuns } };
               });
               // Шаг 8.1: после запуска в рабочей папке появляется новый бэкап/файлы — обновляем plate.
+              if (get().workspace) void get().refreshWorkspace();
+              return;
+            }
+            // ── CLI-агент (Харнес): живая карточка запуска в StreamingMessage ──
+            if (event.type === "harness_start") {
+              set((state) => {
+                if (!state.streaming) return {};
+                const run: HarnessRun = {
+                  attempt: event.attempt,
+                  preset: event.preset,
+                  workspace: event.workspace,
+                  prompt: event.prompt,
+                  success: false,
+                  error: "",
+                  output: "",
+                  durationMs: 0,
+                  running: true,
+                };
+                return {
+                  streaming: { ...state.streaming, harnessRuns: [...state.streaming.harnessRuns, run] },
+                };
+              });
+              return;
+            }
+            if (event.type === "harness_log") {
+              set((state) => {
+                if (!state.streaming) return {};
+                const prev = state.streaming.harnessRuns;
+                const idx = prev.findIndex((r) => r.attempt === event.attempt);
+                if (idx < 0) return {};
+                const harnessRuns = prev.map((r, i) =>
+                  i === idx ? { ...r, output: `${r.output}${r.output ? "\n" : ""}${event.line}` } : r,
+                );
+                return { streaming: { ...state.streaming, harnessRuns } };
+              });
+              return;
+            }
+            if (event.type === "harness_result") {
+              set((state) => {
+                if (!state.streaming) return {};
+                const { type, ...run } = event;
+                const prev = state.streaming.harnessRuns;
+                const idx = prev.findIndex((r) => r.attempt === run.attempt);
+                const harnessRuns =
+                  idx >= 0
+                    ? prev.map((r, i) => (i === idx ? { ...r, ...run, running: false } : r))
+                    : [...prev, { ...run, running: false }];
+                return { streaming: { ...state.streaming, harnessRuns } };
+              });
+              // Агент работал в реальной папке — обновляем plate рабочей папки.
               if (get().workspace) void get().refreshWorkspace();
               return;
             }

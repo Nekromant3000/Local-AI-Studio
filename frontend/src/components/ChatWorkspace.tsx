@@ -288,7 +288,14 @@ export default function ChatWorkspace() {
       const frame = requestAnimationFrame(() => scrollToBottom());
       return () => cancelAnimationFrame(frame);
     }
-  }, [streaming?.content.length, streaming?.reasoning.length, streaming?.pythonRuns.length]);
+  }, [
+    streaming?.content.length,
+    streaming?.reasoning.length,
+    streaming?.pythonRuns.length,
+    // CLI-агент (Харнес): живой лог тоже прокручивает ленту к низу.
+    streaming?.harnessRuns.length,
+    streaming?.harnessRuns[streaming.harnessRuns.length - 1]?.output.length,
+  ]);
 
   useEffect(() => {
     if (loadingDoc) stickRef.current = true;

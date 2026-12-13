@@ -14,6 +14,7 @@ import { useAppStore } from "../store/useAppStore";
 import type { SearchProgress } from "../types";
 import MarkdownView from "./MarkdownView";
 import PythonRunFrames from "./PythonRunFrames";
+import HarnessRunFrames from "./HarnessRunFrames";
 
 function searchStatusLabel(search: SearchProgress): string {
   const deep = search.mode === "deep";
@@ -147,6 +148,11 @@ export default function StreamingMessage() {
         {/* Шаг 7.2: живые запуски Python — строго до текста ответа модели */}
         {streaming.pythonRuns.length ? (
           <PythonRunFrames runs={streaming.pythonRuns} chatId={activeId ?? undefined} />
+        ) : null}
+
+        {/* CLI-агент (Харнес): живые запуски внешнего агента — до текста ответа */}
+        {streaming.harnessRuns.length ? (
+          <HarnessRunFrames runs={streaming.harnessRuns} />
         ) : null}
 
         {hasContent ? (

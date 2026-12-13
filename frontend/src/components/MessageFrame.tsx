@@ -27,6 +27,7 @@ import ConfirmDialog from "./ConfirmDialog";
 import CopyButton from "./CopyButton";
 import MarkdownView, { type CitationSource } from "./MarkdownView";
 import PythonRunFrames from "./PythonRunFrames";
+import HarnessRunFrames from "./HarnessRunFrames";
 import RequestInspectorModal from "./RequestInspectorModal";
 import ThinkingBlock from "./ThinkingBlock";
 import UrlContextChips from "./UrlContextChips";
@@ -369,6 +370,11 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
         <PythonRunFrames runs={mainChunk.pythonRuns} chatId={chatId} />
       ) : null}
 
+      {/* CLI-агент (Харнес): сохранённые запуски внешнего агента этого ответа */}
+      {mainChunk?.harnessRuns?.length ? (
+        <HarnessRunFrames runs={mainChunk.harnessRuns} />
+      ) : null}
+
       {mainChunk?.executableCode?.code ? (
         <CodeBlock
           code={mainChunk.executableCode.code}
@@ -387,6 +393,7 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
         // Python-шагов и признака перебивания (steer).
         !turn.thoughtIndices.length &&
         !mainChunk?.pythonRuns?.length &&
+        !mainChunk?.harnessRuns?.length &&
         !steered ? (
         <div className="py-1 text-[12.5px] italic text-ink-500">Пустой фрейм</div>
       ) : null}

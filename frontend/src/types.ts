@@ -105,6 +105,8 @@ export interface Chunk {
   citations?: unknown[];
   /** Шаг 7.2: запуски Python-песочницы этого ответа (пишет бэкенд, см. make_generated_chunks). */
   pythonRuns?: PythonRun[];
+  /** CLI-агент (Харнес): запуски внешнего агента этого ответа (пишет бэкенд). */
+  harnessRuns?: HarnessRun[];
   /** Этап 2: чанк сохранён при мягком прерывании (steer) — бейдж «↳ Перебито». */
   steered?: boolean;
   /** Компактная управляющая плашка steering: вместо пузыря «Вы» рисуем
@@ -401,6 +403,9 @@ export interface DeviceRecord {
   lastLogin: string;
   trusted: boolean;
   isLocal: boolean;
+  /** Текущее активное устройство (строго по совпадению deviceId с запросом):
+   *  бейдж «этот ПК» и запрет удаления. Старые дубли 127.0.0.1 получают false. */
+  isCurrent?: boolean;
 }
 
 export interface SystemPreset {
@@ -628,6 +633,56 @@ export interface PythonResultEvent extends PythonRun {
   type: "python_result";
 }
 
+/** CLI-агент (Харнес): один запуск внешнего агента в рабочей папке
+ *  (События SSE harness_start/harness_log/harness_result). */
+export interface HarnessRun {
+  attempt: number;
+  preset: string;
+  workspace: string;
+  /** Подробное ТЗ, которое модель делегировала агенту. */
+  prompt: string;
+  success: boolean;
+  /** Прерван пользователем (steer). */
+  cancelled?: boolean;
+  error: string;
+  /** Хвост вывода агента (stdout+stderr). */
+  output: string;
+  durationMs: number;
+  startedAt?: string;
+  finishedAt?: string;
+  /** Живой статус генерации: true — запуск идёт, лог ещё пишется. */
+  running?: boolean;
+}
+
+/** CLI-агент готов к работе (инструкция <harness_agent> добавлена в запрос). */
+export interface HarnessReadyEvent {
+  type: "harness_ready";
+  preset: string;
+  workspace: string;
+}
+
+/** Модель прислала <harness>-блок, ТЗ отправлено CLI-агенту. */
+export interface HarnessStartEvent {
+  type: "harness_start";
+  attempt: number;
+  maxAttempts: number;
+  preset: string;
+  workspace: string;
+  prompt: string;
+}
+
+/** Строка живого вывода CLI-агента (stdout+stderr по мере появления). */
+export interface HarnessLogEvent {
+  type: "harness_log";
+  attempt: number;
+  line: string;
+}
+
+/** Завершение запуска CLI-агента — итоговый хвост вывода того же запуска. */
+export interface HarnessResultEvent extends HarnessRun {
+  type: "harness_result";
+}
+
 export interface GenerateDeltaEvent {
   type: "reasoning_delta" | "content_delta";
   text: string;
@@ -676,7 +731,11 @@ export type GenerateEvent =
   | SearchErrorEvent
   | TraceStepEvent
   | PythonStartEvent
-  | PythonResultEvent;
+  | PythonResultEvent
+  | HarnessReadyEvent
+  | HarnessStartEvent
+  | HarnessLogEvent
+  | HarnessResultEvent;
 
 export interface DisplayTurn {
   id: string;
@@ -726,6 +785,8 @@ export interface StreamingState {
   search: SearchProgress | null;
   /** Шаг 7.2: живые запуски Python-песочницы текущей генерации (python_start/python_result). */
   pythonRuns: PythonRun[];
+  /** CLI-агент (Харнес): живые запуски текущего генерирования (harness_start/harness_log/harness_result). */
+  harnessRuns: HarnessRun[];
   /** Этап 2: веб-поиск реально включён в текущем запуске (из события start). */
   searchEnabled: boolean;
 }

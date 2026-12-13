@@ -327,8 +327,14 @@ def list_devices(request: Request) -> dict[str, Any]:
         raise HTTPException(403, "TRUSTED_ONLY")
     devices = [item for item in settings.get("devices", []) if isinstance(item, dict)]
     trusted_ids = set(_trusted_ids(settings))
+    # «Текущее устройство» определяется СТРОГО по совпадению deviceId с
+    # deviceId запроса (а не по ip == 127.0.0.1): старые дубли записей
+    # локального ПК с другим deviceId получают isCurrent=false и могут быть
+    # удалены из UI корзиной.
+    current_id = str(state.get("deviceId") or "").strip()
     for item in devices:
         item["trusted"] = bool(item.get("isLocal")) or str(item.get("deviceId") or "") in trusted_ids
+        item["isCurrent"] = bool(current_id) and str(item.get("deviceId") or "") == current_id
     return {"devices": devices, "trustedDeviceIds": sorted(trusted_ids)}
 
 

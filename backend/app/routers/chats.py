@@ -9,7 +9,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
@@ -19,6 +19,7 @@ from .. import compaction_service, gas_store, memory_retriever, request_snapshot
 from ..attachments import ATTACHMENT_SLOTS, get_attachment_bytes
 from ..compaction_service import CompactionError
 from ..config import (
+    DEFAULT_HARNESS_PRESET,
     DEFAULT_SEARCH_MODE,
     DEFAULT_THINKING_LEVEL,
     GAS_THINKING_BY_LEVEL,
@@ -28,6 +29,7 @@ from ..config import (
     normalize_thinking_level,
     THINKING_MAX_OUTPUT_TOKENS,
 )
+from ..python_executor import workspace_dir_for
 from ..llm import (
     DEFAULT_PYTHON_MODE,
     DEFAULT_VERBOSITY,
@@ -52,6 +54,7 @@ from ..llm import (
 )
 from ..search_service import SearchError, build_search_block
 from ..tokens import count_tokens
+from .auth import is_local_request, is_trusted_device
 from ..url_context import (
     MAX_URLS_PER_CHAT,
     load_cached_url,
@@ -173,6 +176,9 @@ class _ActiveStream:
         self.buffer_reasoning: list[str] = []
         self.buffer_content: list[str] = []
         self.buffer_runs: list[dict[str, Any]] = []
+        # Запуски CLI-агента (Харнес): буфер для steered-partial — выполненные
+        # шаги харнеса сохраняются в чанк вместе с Python-шагами.
+        self.buffer_harness_runs: list[dict[str, Any]] = []
         # Дедупликация <think> при паузе («Обсудить в мыслях»): если pause уже
         # материализовал буфер в чанк модели, steered-ветка стрима не должна
         # перезаписывать ту же мысль вторым чанком (МЫСЛЬ 1 + МЫСЛЬ 2).
@@ -194,6 +200,9 @@ class GenerateBody(BaseModel):
     useGlobalMemory: bool = False
     # Шаг 7.1: режим Python-песочницы (auto|always|off), тоже эфемерный.
     pythonMode: str = DEFAULT_PYTHON_MODE
+    # CLI-агент (Харнес): эфемерный флаг «Авто/Выкл» из Composer; работает
+    # только на локальном ПК / доверенном устройстве с выбранной рабочей папкой.
+    harnessEnabled: bool = False
 
 
 def _sse(event: dict[str, Any]) -> str:
@@ -486,7 +495,7 @@ def _last_user_text(chunks: list[dict[str, Any]]) -> str:
 
 
 @router.post("/{chat_id}/generate")
-async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
+async def generate(chat_id: str, payload: GenerateBody, request: Request) -> StreamingResponse:
     raw = await run_in_threadpool(gas_store.load_raw, chat_id)
     settings = _merged_settings(raw, payload)
     if not settings.model.strip():
@@ -572,7 +581,17 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                     message["content"] = f"{content}\n\n{steer_hint}"
                 break
 
-    api_key = str(load_settings().get("apiKey") or "")
+    global_settings = load_settings()
+    api_key = str(global_settings.get("apiKey") or "")
+
+    # CLI-агент (Харнес): флаги безопасности и рабочая папка чата. Запуск
+    # разрешён только локальному ПК / доверенному устройству и только при
+    # выбранной рабочей папке (workspace_dir_for) — оригинальные чаты Google
+    # AI Studio защищены внутри harness_runner.validate_workspace.
+    is_local = is_local_request(request)
+    is_trusted = is_trusted_device(request, global_settings)
+    harness_workspace = workspace_dir_for(chat_id)
+    harness_preset = str(global_settings.get("harnessPreset") or DEFAULT_HARNESS_PRESET)
 
     # Мягкое прерывание генерации (steering): реестр активных потоков по chat_id.
     active_stream = _ACTIVE_STREAMS.get(chat_id)
@@ -998,6 +1017,19 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
 
         final: dict[str, Any] | None = None
         steered = False
+        # Мост отмены CLI-агента: POST /steer выставляет bool-флаг
+        # active_stream.cancel; фоновая задача превращает его в asyncio.Event,
+        # который stream_harness опрашивает и убивает процесс агента.
+        harness_cancel_event = asyncio.Event()
+
+        async def _harness_cancel_bridge() -> None:
+            while not active_stream.cancel:
+                await asyncio.sleep(0.25)
+            harness_cancel_event.set()
+
+        cancel_watcher: asyncio.Task[None] | None = (
+            asyncio.create_task(_harness_cancel_bridge()) if payload.harnessEnabled else None
+        )
         # Накопление частичного ответа для steering: обрываем поток по флагу
         # cancel и сохраняем уже сгенерированные <think> + выполненные Python-шаги.
         # Буферы живут в active_stream — их может прочитать /thinking-thread,
@@ -1017,6 +1049,13 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 question_text=last_question,
                 chat_raw=context_raw,
                 verbosity=settings.responseVerbosity,
+                harness_enabled=payload.harnessEnabled,
+                harness_workspace_dir=str(harness_workspace) if harness_workspace else None,
+                is_local=is_local,
+                is_trusted=is_trusted,
+                cancel_event=harness_cancel_event,
+                harness_settings=global_settings,
+                harness_preset=harness_preset,
             ):
                 etype = str(event.get("type") or "")
                 if etype == "content_delta":
@@ -1025,6 +1064,14 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                     active_stream.buffer_reasoning.append(str(event.get("text") or ""))
                 elif etype == "python_result":
                     active_stream.buffer_runs.append(
+                        {
+                            key: value
+                            for key, value in event.items()
+                            if key != "type"
+                        }
+                    )
+                elif etype == "harness_result":
+                    active_stream.buffer_harness_runs.append(
                         {
                             key: value
                             for key, value in event.items()
@@ -1086,6 +1133,56 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                     )
                     yield _sse(event)
                     continue
+                if etype == "harness_ready":
+                    yield _sse(
+                        {
+                            "type": "trace_step",
+                            **_trace(
+                                "harness_ready",
+                                f"CLI-агент готов ({event.get('preset')})",
+                                workspace=str(event.get("workspace") or ""),
+                            ),
+                        }
+                    )
+                    continue
+                if etype == "harness_start":
+                    yield _sse(
+                        {
+                            "type": "trace_step",
+                            **_trace(
+                                "harness_run",
+                                f"Запуск CLI-агента {event.get('preset')}"
+                                f" (попытка {event.get('attempt')}/{event.get('maxAttempts')})",
+                                prompt=str(event.get("prompt") or "")[:4000],
+                            ),
+                        }
+                    )
+                    yield _sse(event)
+                    continue
+                if etype == "harness_result":
+                    yield _sse(
+                        {
+                            "type": "trace_step",
+                            **_trace(
+                                "harness_run",
+                                f"CLI-агент {event.get('preset')}: "
+                                + (
+                                    "прерван пользователем"
+                                    if event.get("cancelled")
+                                    else "завершился"
+                                    if event.get("success")
+                                    else "завершился с ошибкой"
+                                )
+                                + f" (попытка {event.get('attempt')})",
+                                durationMs=int(event.get("durationMs") or 0),
+                                error=str(event.get("error") or ""),
+                                output=str(event.get("output") or "")[:4000],
+                            ),
+                        }
+                    )
+                    yield _sse(event)
+                    continue
+                # harness_log транслируется как есть (живой лог в карточке UI).
                 yield _sse(event)
         except asyncio.CancelledError:
             raise
@@ -1095,12 +1192,16 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
         except Exception as exc:
             yield _sse({"type": "error", "message": f"Ошибка генерации: {exc}"})
             return
+        finally:
+            if cancel_watcher is not None:
+                cancel_watcher.cancel()
 
         # --- Мягкое прерывание (steering): сохраняем частичный результат ---
         if steered:
             steer_reasoning = "".join(active_stream.buffer_reasoning).strip()
             steer_content = _strip_python_blocks("".join(active_stream.buffer_content))
             steer_runs = list(active_stream.buffer_runs)
+            steer_harness_runs = list(active_stream.buffer_harness_runs)
             saved_partial = False
             if active_stream.pause_done.is_set():
                 # Пауза («Обсудить в мыслях») уже материализовала этот буфер в
@@ -1127,8 +1228,9 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                             steer_reasoning = ""
                     except Exception:
                         pass
-                # Этап 2: сохраняем и Python-шаги, даже если текста ещё нет.
-                if steer_reasoning or steer_content or steer_runs:
+                # Этап 2: сохраняем и Python-шаги, и запуски CLI-агента,
+                # даже если текста ещё нет.
+                if steer_reasoning or steer_content or steer_runs or steer_harness_runs:
                     try:
                         partial_chunks = make_generated_chunks(
                             steer_reasoning,
@@ -1137,6 +1239,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                             finished_at=utc_now_iso(),
                             finish_reason="STOP",
                             python_runs=steer_runs or None,
+                            harness_runs=steer_harness_runs or None,
                             steered=True,
                         )
                         raw["chunkedPrompt"]["chunks"] = kept + partial_chunks
@@ -1162,9 +1265,11 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
         reasoning = str(final.get("reasoning") or "")
         content = str(final.get("content") or "")
         python_runs = list(final.get("pythonRuns") or []) or None
+        harness_runs = list(final.get("harnessRuns") or []) or None
         warning = None
         python_warning = str(final.get("pythonWarning") or "")
-        if not reasoning.strip() and not content.strip():
+        harness_warning = str(final.get("harnessWarning") or "")
+        if not reasoning.strip() and not content.strip() and not harness_runs:
             yield _sse(
                 {
                     "type": "error",
@@ -1174,8 +1279,9 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             return
         if not content.strip() and reasoning.strip():
             warning = "Модель вернула только reasoning, без финального текста."
-        if python_warning:
-            warning = f"{warning} {python_warning}".strip() if warning else python_warning
+        for extra_warning in (python_warning, harness_warning):
+            if extra_warning:
+                warning = f"{warning} {extra_warning}".strip() if warning else extra_warning
         finished_at = str(final.get("finishedAt") or utc_now_iso())
         started_at_final = str(final.get("startedAt") or started_at)
         try:
@@ -1192,6 +1298,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                 finish_reason=str(final.get("finishReason") or "STOP"),
                 grounding_metadata=grounding_metadata,
                 python_runs=python_runs,
+                harness_runs=harness_runs,
             )
             raw["chunkedPrompt"]["chunks"] = kept + new_chunks
             run_settings = raw.get("runSettings") if isinstance(raw.get("runSettings"), dict) else {}

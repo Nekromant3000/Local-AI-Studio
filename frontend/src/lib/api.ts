@@ -792,6 +792,8 @@ export async function streamGenerate(
     useGlobalMemory?: boolean;
     /** Шаг 7.2: режим Python-песочницы (auto|always|off), эфемерный, вне runSettings. */
     pythonMode?: PythonMode;
+    /** CLI-агент (Харнес): флаг «Авто/Выкл» из Composer, эфемерный. */
+    harnessEnabled?: boolean;
   },
   callbacks: StreamCallbacks,
   signal?: AbortSignal,

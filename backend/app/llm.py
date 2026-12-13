@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import re
+import time
 from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
@@ -23,12 +24,14 @@ from .attachments import (
 )
 from .config import (
     CHAT_DIR,
+    DEFAULT_HARNESS_PRESET,
     REASONING_EFFORT_BY_LEVEL,
     THINKING_MAX_OUTPUT_TOKENS,
     normalize_thinking_level,
 )
 from . import search_service
 from .docx import docx_bytes_to_markdown
+from .harness_runner import HarnessError, stream_harness
 from .python_executor import collect_chat_files, list_workspace_files, run_python_code, workspace_dir_for
 from .tokens import (
     ANCHOR_MESSAGES,
@@ -1229,6 +1232,76 @@ PYTHON_IMAGE_HINT = (
     "координаты и перерисуй на следующем шаге."
 )
 
+# ---------------------------------------------------------------------------
+# CLI-агент (Харнес): opencode / claude / gemini / custom запускаются как
+# внешний процесс в рабочей папке пользователя. Модель делегирует работу
+# блоком <harness>подробное ТЗ</harness>; лог вывода транслируется в SSE
+# (harness_start/harness_log/harness_result), шаги складываются в harnessRuns
+# метаданных ответа и в Live Trace. Работает только на локальном ПК или
+# доверенном устройстве и только при выбранной рабочей папке.
+# ---------------------------------------------------------------------------
+
+HARNESS_TAG_RE = re.compile(r"<\s*harness\s*>(.*?)<\s*/\s*harness\s*>", re.IGNORECASE | re.DOTALL)
+HARNESS_MAX_ATTEMPTS = 3
+# Хвост вывода, который показываем в карточке и возвращаем модели (строк/символов).
+HARNESS_LOG_MAX_LINES = 400
+HARNESS_OUTPUT_MAX_CHARS = 20_000
+
+
+def _strip_harness_blocks(text: str) -> str:
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = _extract_delta_text(text)
+    return HARNESS_TAG_RE.sub("", text).strip()
+
+
+def build_harness_instructions(preset: str, workspace_dir: str) -> str:
+    """Блок ``<harness_agent>`` с правилами делегирования работы CLI-агенту."""
+    return (
+        "<harness_agent>\n"
+        f"У тебя есть CLI-агент для работы с кодом и файлами (пресет: {preset}), который "
+        f"запускается КАК ВНЕШНИЙ ПРОЦЕСС в рабочей папке пользователя: {workspace_dir}.\n"
+        "Если задача требует реальной работы с файлами/кодом в этой папке (создание, "
+        "правка, рефакторинг, запуск проектов, работа с репозиториями) — делегируй её "
+        "агенту: оберни ПОДРОБНОЕ ТЕХНИЧЕСКОЕ ЗАДАНИЕ в теги <harness>…</harness>: "
+        "ровно один блок за ответ, ТЗ самодостаточное (что сделать, с какими файлами, "
+        "критерии приёмки, что вернуть в ответ).\n"
+        "Вывод агента вернётся тебе следующим сообщением — опирайся на него и дай "
+        "финальный ответ пользователю обычным текстом без тега <harness>.\n"
+        "Не делегируй агенту простые вопросы и вычисления — для кода-однострочника "
+        "и расчётов есть <python>; агент — для объёмной файловой работы.\n"
+        "</harness_agent>"
+    )
+
+
+def _harness_report(run_record: dict[str, Any], attempt: int, max_attempts: int) -> str:
+    """Ответ модели о запуске CLI-агента: статус + хвост вывода + директива."""
+    status = "успешно" if run_record.get("success") else "С ОШИБКОЙ"
+    lines = [
+        f"Результат работы CLI-агента (пресет {run_record.get('preset')}, "
+        f"попытка {attempt}/{max_attempts}): {status} за {run_record.get('durationMs')} мс."
+    ]
+    if run_record.get("cancelled"):
+        lines.append("Запуск был прерван пользователем.")
+    if run_record.get("error"):
+        lines.append("Ошибка запуска:\n```\n" + str(run_record["error"]) + "\n```")
+    output = str(run_record.get("output") or "").strip()
+    if output:
+        lines.append("Вывод агента:\n```\n" + output + "\n```")
+    if run_record.get("success") and not run_record.get("cancelled"):
+        lines.append(
+            "Опирайся на вывод агента и дай финальный ответ пользователю обычным текстом. "
+            "Снова присылай <harness>…</harness> только если нужна ещё одна порция файловой работы."
+        )
+    else:
+        left = max_attempts - attempt
+        lines.append(
+            f"Учти результат и при необходимости скорректируй ТЗ; новых запусков агента "
+            f"можно сделать ещё: {max(0, left)}."
+        )
+    return "\n\n".join(lines)
+
 
 def normalize_python_mode(value: Any) -> str:
     text = str(value or "").strip().lower()
@@ -1409,6 +1482,13 @@ async def iter_completion_with_python(
     question_text: str = "",
     chat_raw: dict[str, Any] | None = None,
     verbosity: str = DEFAULT_VERBOSITY,
+    harness_enabled: bool = False,
+    harness_workspace_dir: str | None = None,
+    is_local: bool = False,
+    is_trusted: bool = False,
+    cancel_event: asyncio.Event | None = None,
+    harness_settings: dict[str, Any] | None = None,
+    harness_preset: str = DEFAULT_HARNESS_PRESET,
 ) -> AsyncIterator[dict[str, Any]]:
     """Стриминг генерации с ReAct-циклом Python-песочницы.
 
@@ -1474,6 +1554,24 @@ async def iter_completion_with_python(
             "workspace": str(workspace) if workspace else None,
         }
 
+    # CLI-агент (Харнес): делегирование файловой работы внешнему процессу.
+    # Активен только при включённом флаге, локальном ПК/доверенном устройстве
+    # и выбранной рабочей папке — иначе модель просто не получает инструкцию.
+    harness_active = bool(
+        harness_enabled and (is_local or is_trusted) and str(harness_workspace_dir or "").strip()
+    )
+    harness_preset_name = str(harness_preset or DEFAULT_HARNESS_PRESET).strip().lower() or DEFAULT_HARNESS_PRESET
+    if harness_active:
+        append_to_last_user(
+            messages,
+            build_harness_instructions(harness_preset_name, str(harness_workspace_dir)),
+        )
+        yield {
+            "type": "harness_ready",
+            "preset": harness_preset_name,
+            "workspace": str(harness_workspace_dir),
+        }
+
     def stream_kwargs() -> dict[str, Any]:
         return dict(
             base_url=base_url,
@@ -1499,6 +1597,9 @@ async def iter_completion_with_python(
     # видимым ей в следующих сообщениях диалога.
     final_text_parts: list[str] = []
     python_nudge_sent = False
+    harness_runs: list[dict[str, Any]] = []
+    harness_attempts = 0
+    harness_warning = ""
 
     while True:
         final: dict[str, Any] | None = None
@@ -1514,9 +1615,85 @@ async def iter_completion_with_python(
         first_started = first_started or str(final.get("startedAt") or "")
         reasoning_parts.append(str(final.get("reasoning") or ""))
 
+        content = str(final.get("content") or "")
+
+        # ── Делегирование CLI-агенту: блоки <harness>…</harness> ─────────────
+        # Обрабатывается ДО проверки python_active: харнес может работать
+        # независимо от песочницы. ТЗ уходит внешнему процессу, хвост вывода
+        # возвращается модели user-сообщением, цикл повторяется.
+        if harness_active:
+            harness_blocks = [b.strip() for b in HARNESS_TAG_RE.findall(content) if b.strip()]
+            if harness_blocks:
+                harness_clean = _strip_harness_blocks(content)
+                if harness_clean:
+                    final_text_parts.append(harness_clean)
+                messages.append({"role": "assistant", "content": content})
+                harness_reports: list[str] = []
+                for harness_prompt in harness_blocks:
+                    if harness_attempts >= HARNESS_MAX_ATTEMPTS:
+                        harness_warning = (
+                            f"Лимит из {HARNESS_MAX_ATTEMPTS} запусков CLI-агента исчерпан — "
+                            "ответ дан по уже полученным результатам."
+                        )
+                        break
+                    harness_attempts += 1
+                    yield {
+                        "type": "harness_start",
+                        "attempt": harness_attempts,
+                        "maxAttempts": HARNESS_MAX_ATTEMPTS,
+                        "preset": harness_preset_name,
+                        "workspace": str(harness_workspace_dir),
+                        "prompt": harness_prompt,
+                    }
+                    started_at = utc_now_iso()
+                    t0 = time.monotonic()
+                    lines: list[str] = []
+                    harness_error = ""
+                    harness_success = True
+                    try:
+                        async for line in stream_harness(
+                            harness_prompt,
+                            str(harness_workspace_dir),
+                            is_local=is_local,
+                            is_trusted=is_trusted,
+                            cancel_event=cancel_event,
+                            settings=harness_settings,
+                        ):
+                            lines.append(line)
+                            yield {"type": "harness_log", "attempt": harness_attempts, "line": line}
+                    except HarnessError as exc:
+                        harness_success = False
+                        harness_error = str(exc)
+                    except Exception as exc:  # noqa: BLE001 — сбой процесса не роняет стрим
+                        harness_success = False
+                        harness_error = f"Сбой запуска CLI-агента: {exc}"
+                    cancelled = bool(cancel_event is not None and cancel_event.is_set())
+                    output = "\n".join(lines[-HARNESS_LOG_MAX_LINES:])
+                    if len(output) > HARNESS_OUTPUT_MAX_CHARS:
+                        output = output[-HARNESS_OUTPUT_MAX_CHARS:]
+                    run_record = {
+                        "attempt": harness_attempts,
+                        "preset": harness_preset_name,
+                        "workspace": str(harness_workspace_dir),
+                        "prompt": harness_prompt,
+                        "success": bool(harness_success and not cancelled),
+                        "cancelled": cancelled,
+                        "error": harness_error,
+                        "output": output,
+                        "durationMs": int((time.monotonic() - t0) * 1000),
+                        "startedAt": started_at,
+                        "finishedAt": utc_now_iso(),
+                    }
+                    harness_runs.append(run_record)
+                    yield {"type": "harness_result", **run_record}
+                    harness_reports.append(
+                        _harness_report(run_record, harness_attempts, HARNESS_MAX_ATTEMPTS)
+                    )
+                messages.append({"role": "user", "content": "\n\n".join(harness_reports)})
+                continue
+
         if not python_active:
             break
-        content = str(final.get("content") or "")
         blocks = [block.strip() for block in PYTHON_TAG_RE.findall(content) if block.strip()]
         # Вырезаем только сами блоки <python>…</python>: весь текст модели до тега
         # и после </python> сохраняется и в историю запроса, и в финальный ответ.
@@ -1622,12 +1799,13 @@ async def iter_completion_with_python(
     if last_final is None:
         return
     content = str(last_final.get("content") or "")
-    if python_active:
-        # Код живёт в pythonRuns; в текст ответа чата блоки <python> не пишутся,
-        # но весь текст модели ДО <python> и ПОСЛЕ </python> из всех шагов цикла
-        # объединяется в final_text — модель видит свой план в следующих ходах.
+    if python_active or harness_active:
+        # Код живёт в pythonRuns, ТЗ и вывод — в harnessRuns; в текст ответа чата
+        # блоки <python>/<harness> не пишутся, но весь текст модели ДО и ПОСЛЕ
+        # тегов из всех шагов цикла объединяется в final_text.
         merged = "\n\n".join(part for part in final_text_parts if part.strip())
-        content = merged or _strip_python_blocks(content) or content
+        stripped = _strip_harness_blocks(_strip_python_blocks(content))
+        content = merged or stripped or content
     yield {
         "type": "final",
         "content": content,
@@ -1640,6 +1818,8 @@ async def iter_completion_with_python(
         "pythonRuns": runs,
         "pythonMode": mode,
         "pythonWarning": warning,
+        "harnessRuns": harness_runs,
+        "harnessWarning": harness_warning,
     }
 
 
@@ -1652,6 +1832,7 @@ def make_generated_chunks(
     finish_reason: str = "STOP",
     grounding_metadata: dict[str, Any] | None = None,
     python_runs: list[dict[str, Any]] | None = None,
+    harness_runs: list[dict[str, Any]] | None = None,
     steered: bool = False,
 ) -> list[dict[str, Any]]:
     """Собирает GAS-чанки ответа модели.
@@ -1677,7 +1858,7 @@ def make_generated_chunks(
         if steered:
             thought_chunk["steered"] = True
         result.append(thought_chunk)
-    if content.strip() or python_runs:
+    if content.strip() or python_runs or harness_runs:
         text = content.strip()
         chunk: dict[str, Any] = {
             "text": text,
@@ -1691,6 +1872,8 @@ def make_generated_chunks(
             chunk["groundingMetadata"] = grounding_metadata
         if python_runs:
             chunk["pythonRuns"] = python_runs
+        if harness_runs:
+            chunk["harnessRuns"] = harness_runs
         if steered:
             chunk["steered"] = True
         result.append(chunk)

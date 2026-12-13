@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bot,
   Brain,
   FileText,
   Image as ImageIcon,
@@ -76,6 +77,15 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   const clearUploadQueue = useAppStore((state) => state.clearUploadQueue);
   const settings = useLocalSettings();
   const pythonMode = useAppStore((state) => state.pythonMode);
+  // CLI-агент (Харнес): переключатель виден только локальному ПК / доверенному
+  // устройству; для файловой работы чату нужна привязанная рабочая папка.
+  const authStatus = useAppStore((state) => state.authStatus);
+  const harnessEnabled = useAppStore((state) => state.harnessEnabled);
+  const setHarnessEnabled = useAppStore((state) => state.setHarnessEnabled);
+  const harnessPreset = useAppStore((state) => state.harnessPreset);
+  const workspace = useAppStore((state) => state.workspace);
+  const harnessAllowed = Boolean(authStatus && (authStatus.isLocal || authStatus.isTrusted));
+  const harnessNeedsFolder = harnessAllowed && harnessEnabled && !workspace?.exists;
 
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [uploading, setUploading] = useState(0);
@@ -415,6 +425,14 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
             </div>
           ) : null}
 
+          {harnessNeedsFolder ? (
+            <div className="flex items-center gap-1.5 px-3.5 pb-1 text-[10px] text-amber-200/90">
+              <AlertTriangle size={11} className="flex-none" />
+              CLI-агенту нужна рабочая папка: привяжите её в правой панели
+              («Рабочая папка ПК»), иначе агент не запустится.
+            </div>
+          ) : null}
+
           <div className="flex items-center gap-1 px-2 py-1.5">
             <input
               ref={fileInputRef}
@@ -479,6 +497,33 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
               <span className="hidden sm:inline">Вспомнить из чатов</span>
               <span className="sm:hidden">Память</span>
             </button>
+
+            {harnessAllowed ? (
+              <button
+                type="button"
+                className={clsx(
+                  "ml-1 inline-flex h-8 flex-none items-center gap-1.5 rounded-lg border px-2 text-[10.5px] font-medium transition-colors",
+                  harnessEnabled
+                    ? "border-sky-300/40 bg-sky-400/[0.14] text-sky-200 shadow-[0_0_0_1px_rgba(56,189,248,.14)_inset]"
+                    : "border-white/[0.09] bg-white/[0.03] text-ink-400 hover:border-white/15 hover:text-ink-100",
+                )}
+                onClick={() => setHarnessEnabled(!harnessEnabled)}
+                disabled={generating}
+                title={
+                  harnessEnabled
+                    ? "CLI-агент включён: модель может делегировать файловую работу внешнему агенту в рабочей папке чата. Нажмите, чтобы выключить"
+                    : "Включить CLI-агента: объёмная работа с файлами/кодом делегируется внешнему агенту (пресет настраивается в правой панели)"
+                }
+              >
+                <Bot
+                  size={14}
+                  className={clsx("flex-none", harnessEnabled && "text-sky-300")}
+                />
+                <span>
+                  Агент · {harnessPreset ?? "…"}: {harnessEnabled ? "Авто" : "Выкл"}
+                </span>
+              </button>
+            ) : null}
 
             <div className="ml-1 hidden items-center gap-1.5 text-[9.5px] text-ink-500 sm:flex">
               {settings.thinkingLevel !== "NONE" ? (
