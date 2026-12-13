@@ -132,6 +132,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "searchMode": DEFAULT_SEARCH_MODE,
     "responseVerbosity": "concise",
     "chatDir": str(DEFAULT_CHAT_DIR),
+    # Сетевой доступ (Tailscale / LAN): хост биндинга и PIN для внешних клиентов.
+    "networkAccessEnabled": True,
+    "networkPin": "",
 }
 
 DEFAULT_CHAT_RUN_SETTINGS: dict[str, Any] = {
@@ -210,6 +213,9 @@ def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
     for key, flag in (("braveApiKey", "hasBraveApiKey"), ("tavilyApiKey", "hasTavilyApiKey")):
         result[key] = ""
         result[flag] = bool(settings.get(key))
+    # PIN сетевого доступа наружу не отдаём — только признак «PIN задан».
+    result["networkPin"] = ""
+    result["hasNetworkPin"] = bool(str(settings.get("networkPin") or "").strip())
     return result
 
 

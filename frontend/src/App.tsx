@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, Loader2, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, Lock, X } from "lucide-react";
 import ChatHeader from "./components/ChatHeader";
 import ChatWorkspace from "./components/ChatWorkspace";
 import Composer from "./components/Composer";
 import RightPanel from "./components/RightPanel";
 import Sidebar from "./components/Sidebar";
+import { api, extractErrorMessage, setAccessPin } from "./lib/api";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useAppStore } from "./store/useAppStore";
+import type { AuthStatus } from "./types";
 
 function Toasts() {
   const error = useAppStore((state) => state.error);
@@ -85,6 +87,80 @@ function Splash() {
   );
 }
 
+/** Тёмный экран входа: PIN для доступа с телефона / ноутбука (Tailscale / LAN). */
+function PinGate({ onAuthenticated }: { onAuthenticated: () => void }) {
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  const submit = async () => {
+    const value = pin.trim();
+    if (!value || checking) return;
+    setChecking(true);
+    setError(null);
+    try {
+      await api.verifyPin(value);
+      setAccessPin(value);
+      onAuthenticated();
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <div className="app-bg flex h-screen w-screen items-center justify-center overflow-hidden bg-[#070b14] text-ink-100">
+      <div className="w-[min(360px,calc(100vw-2rem))] rounded-2xl border border-white/[0.07] bg-white/[0.02] p-6 shadow-2xl">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <div className="relative">
+            <div className="absolute inset-0 rounded-2xl bg-accent-500/25 blur-xl" />
+            <div className="relative flex h-12 w-12 items-center justify-center rounded-2xl border border-accent-300/25 bg-gradient-to-br from-[#26336b] to-[#10182f]">
+              <Lock size={20} className="text-accent-300" />
+            </div>
+          </div>
+          <div>
+            <div className="text-[14px] font-semibold text-ink-100">Вход в Local AI Studio</div>
+            <div className="mt-1 text-[10.5px] leading-relaxed text-ink-500">
+              Устройство подключено по сети (Tailscale / LAN). Введите PIN-код, заданный на
+              основном компьютере.
+            </div>
+          </div>
+        </div>
+        <input
+          className="field mt-4 text-center font-mono text-[15px] tracking-[0.35em]"
+          type="password"
+          inputMode="numeric"
+          autoComplete="off"
+          maxLength={8}
+          value={pin}
+          onChange={(event) => setPin(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              void submit();
+            }
+          }}
+          placeholder="••••"
+          autoFocus
+        />
+        {error ? (
+          <div className="mt-2 text-center text-[10.5px] text-rose-300/90">{error}</div>
+        ) : null}
+        <button
+          type="button"
+          className="btn btn-primary mt-3 w-full"
+          onClick={() => void submit()}
+          disabled={!pin.trim() || checking}
+        >
+          {checking ? <Loader2 size={13} className="spin" /> : <Lock size={13} />}
+          Войти
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const bootstrap = useAppStore((state) => state.bootstrap);
   const doc = useAppStore((state) => state.doc);
@@ -101,9 +177,30 @@ export default function App() {
   const [mobileRight, setMobileRight] = useState(false);
   const sidebarShellRef = useRef<HTMLDivElement>(null);
 
+  // PIN-гейт: при старте проверяем /api/auth/status. Внешний клиент без
+  // авторизации видит только экран входа, bootstrap не запускается.
+  const [authBlocked, setAuthBlocked] = useState<boolean | null>(null);
+
   useEffect(() => {
+    let cancelled = false;
+    api
+      .getAuthStatus()
+      .then((status: AuthStatus) => {
+        if (cancelled) return;
+        setAuthBlocked(!status.isLocal && status.pinRequired && !status.authenticated);
+      })
+      .catch(() => {
+        if (!cancelled) setAuthBlocked(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authBlocked === null || authBlocked) return;
     void bootstrap();
-  }, [bootstrap]);
+  }, [authBlocked, bootstrap]);
 
   useEffect(() => {
     const shell = sidebarShellRef.current;
@@ -152,6 +249,18 @@ export default function App() {
   };
 
   const initialLoading = loadingChats && !chats.length && !doc && !loadingDoc;
+
+  if (authBlocked) {
+    return <PinGate onAuthenticated={() => setAuthBlocked(false)} />;
+  }
+
+  if (authBlocked === null) {
+    return (
+      <div className="app-bg flex h-screen w-screen items-center justify-center bg-[#070b14] text-ink-100">
+        <Loader2 size={22} className="spin text-accent-300" />
+      </div>
+    );
+  }
 
   return (
     <div className="app-bg flex h-screen w-screen overflow-hidden bg-[#070b14] text-ink-100">

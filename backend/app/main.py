@@ -14,9 +14,10 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .attachments import AttachmentError
-from .config import CHAT_DIR, FRONTEND_DIST, THUMB_DIR, UPLOAD_DIR, ensure_dirs
+from .config import CHAT_DIR, FRONTEND_DIST, THUMB_DIR, UPLOAD_DIR, ensure_dirs, load_settings
 from .gas_store import ChatNotFoundError, ChatValidationError
-from .routers import assets, chats, llm, memory, system, trash, youtube
+from .routers import assets, auth, chats, llm, memory, system, trash, youtube
+from .routers.auth import request_pin_ok
 from .utils import InvalidNameError
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -68,10 +69,41 @@ app.add_middleware(
         "http://localhost:3000",
         "http://127.0.0.1:3000",
     ],
-    allow_credentials=False,
+    # Cookie las_session (PIN-авторизация) должна доходить до backend.
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ─── PIN-защита сетевого доступа (Tailscale / LAN) ─────────────────────────
+# Локальные запросы (127.0.0.1 / ::1 / localhost) и служебные эндпоинты
+# авторизации проходят без проверки. Внешние IP должны передать X-Access-Pin
+# или cookie las_session, иначе 401 {"detail": "PIN_REQUIRED"}.
+AUTH_EXEMPT_PATHS = {
+    "/api/health",
+    "/api/auth/status",
+    "/api/auth/verify",
+    "/api/auth/pin",
+}
+
+
+@app.middleware("http")
+async def pin_guard(request: Request, call_next):
+    path = request.url.path
+    if not path.startswith("/api/") or path in AUTH_EXEMPT_PATHS:
+        return await call_next(request)
+    host = (request.client.host if request.client else "") or ""
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return await call_next(request)
+    settings = load_settings()
+    if not bool(settings.get("networkAccessEnabled", True)):
+        return await call_next(request)
+    pin = str(settings.get("networkPin") or "").strip()
+    if not pin:
+        return await call_next(request)
+    if request_pin_ok(request, pin):
+        return await call_next(request)
+    return JSONResponse(status_code=401, content={"detail": "PIN_REQUIRED"})
 
 
 @app.exception_handler(ChatNotFoundError)
@@ -95,6 +127,7 @@ async def name_error(_: Request, exc: InvalidNameError) -> JSONResponse:
 
 
 app.include_router(system.router)
+app.include_router(auth.router)
 app.include_router(chats.router)
 app.include_router(assets.router)
 app.include_router(llm.router)

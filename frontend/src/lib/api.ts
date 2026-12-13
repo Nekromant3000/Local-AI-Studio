@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  AuthStatus,
   ChatDocument,
   ChatListResponse,
   CompactionRecord,
@@ -22,6 +23,28 @@ import type {
 } from "../types";
 
 const API_BASE = "/api";
+
+// ─── PIN сетевого доступа (Tailscale / LAN) ────────────────────────────────
+// PIN хранится в localStorage и передаётся заголовком X-Access-Pin во всех
+// fetch-запросах; бэкенд также ставит HttpOnly cookie las_session после verify.
+const PIN_STORAGE_KEY = "las_access_pin";
+
+export function getAccessPin(): string {
+  try {
+    return localStorage.getItem(PIN_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setAccessPin(pin: string): void {
+  try {
+    if (pin) localStorage.setItem(PIN_STORAGE_KEY, pin);
+    else localStorage.removeItem(PIN_STORAGE_KEY);
+  } catch {
+    /* localStorage недоступен — PIN не сохранится */
+  }
+}
 
 export class ApiError extends Error {
   status: number;
@@ -141,10 +164,35 @@ function requestHeaders(init?: RequestInit): Record<string, string> {
   if (init?.body && !(init.body instanceof FormData) && !hasContentType) {
     headers["Content-Type"] = "application/json";
   }
+  const pin = getAccessPin();
+  if (pin) headers["X-Access-Pin"] = pin;
   return headers;
 }
 
 export const api = {
+  // ─── Сетевой доступ / PIN (Tailscale / LAN) ──────────────────────────────
+  getAuthStatus(): Promise<AuthStatus> {
+    return request<AuthStatus>(`/auth/status`);
+  },
+
+  verifyPin(pin: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/auth/verify`, {
+      method: "POST",
+      body: JSON.stringify({ pin }),
+    });
+  },
+
+  saveNetworkSettings(payload: {
+    networkAccessEnabled?: boolean;
+    networkPin?: string;
+    clearPin?: boolean;
+  }): Promise<{ ok: boolean; networkAccessEnabled: boolean; hasPin: boolean }> {
+    return request(`/auth/pin`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
   listChats(query = "", refresh = false): Promise<ChatListResponse> {
     const params = new URLSearchParams();
     if (query) params.set("q", query);
@@ -654,9 +702,15 @@ export async function streamGenerate(
 ): Promise<void> {
   let response: Response;
   try {
+    const streamHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    };
+    const streamPin = getAccessPin();
+    if (streamPin) streamHeaders["X-Access-Pin"] = streamPin;
     response = await fetch(`${API_BASE}/chats/${encodeURIComponent(chatId)}/generate`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      headers: streamHeaders,
       body: JSON.stringify(payload),
       signal,
     });

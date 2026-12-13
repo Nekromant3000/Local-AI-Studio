@@ -15,6 +15,7 @@ import {
   Lock,
   Maximize2,
   MessageSquare,
+  Network,
   PenLine,
   Pin,
   RefreshCw,
@@ -212,6 +213,69 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [presetError, setPresetError] = useState<string | null>(null);
   const [importingPresets, setImportingPresets] = useState(false);
   const presetSaveSeq = useRef(0);
+
+  // Сетевой доступ (Tailscale / LAN): тумблер хоста + PIN для внешних устройств.
+  const networkAccessEnabled = useAppStore((state) => state.settings.networkAccessEnabled ?? true);
+  const hasNetworkPin = useAppStore((state) => state.settings.hasNetworkPin ?? false);
+  const [networkEnabled, setNetworkEnabled] = useState(networkAccessEnabled);
+  const [networkSaving, setNetworkSaving] = useState(false);
+  const [pinDraft, setPinDraft] = useState("");
+  const [pinSaving, setPinSaving] = useState(false);
+
+  const toggleNetworkAccess = async () => {
+    const next = !networkEnabled;
+    setNetworkSaving(true);
+    try {
+      const result = await api.saveNetworkSettings({ networkAccessEnabled: next });
+      setNetworkEnabled(result.networkAccessEnabled);
+      useAppStore.setState((state) => ({
+        settings: { ...state.settings, networkAccessEnabled: result.networkAccessEnabled },
+      }));
+      setNotice(
+        result.networkAccessEnabled
+          ? "Сетевой доступ включён (0.0.0.0:8000). Применится после перезапуска сервера."
+          : "Сетевой доступ выключен (только 127.0.0.1). Применится после перезапуска сервера.",
+      );
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setNetworkSaving(false);
+    }
+  };
+
+  const saveNetworkPin = async () => {
+    const value = pinDraft.trim();
+    if (!value || pinSaving) return;
+    setPinSaving(true);
+    try {
+      const result = await api.saveNetworkSettings({ networkPin: value });
+      setPinDraft("");
+      useAppStore.setState((state) => ({
+        settings: { ...state.settings, hasNetworkPin: result.hasPin },
+      }));
+      setNotice("PIN-код сохранён. Внешние устройства войдут с ним на экране входа.");
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setPinSaving(false);
+    }
+  };
+
+  const clearNetworkPin = async () => {
+    setPinSaving(true);
+    try {
+      const result = await api.saveNetworkSettings({ clearPin: true });
+      setPinDraft("");
+      useAppStore.setState((state) => ({
+        settings: { ...state.settings, hasNetworkPin: result.hasPin },
+      }));
+      setNotice("PIN-код удалён: внешние устройства получают свободный доступ.");
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setPinSaving(false);
+    }
+  };
 
   useEffect(() => {
     setBaseUrl(settings.baseUrl);
@@ -1413,6 +1477,83 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                     </button>
                   </>
                 )}
+              </div>
+            </div>
+          </div>
+        </Section>
+
+        <Section title="Сетевой доступ (Tailscale / LAN)" icon={<Network size={12} />}>
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-3 rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[10.5px] text-ink-200">
+                  <Network size={11} className={networkEnabled ? "text-accent-300" : "text-ink-500"} />
+                  Разрешить вход по сети (0.0.0.0:8000)
+                  {networkSaving && <Loader2 size={10} className="ml-auto animate-spin text-ink-500" />}
+                </div>
+                <div className="mt-0.5 text-[9px] text-ink-500">
+                  Вход с телефона / ноутбука по Tailscale или LAN. Изменение хоста применится
+                  после перезапуска сервера.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="toggle"
+                data-on={networkEnabled}
+                onClick={() => void toggleNetworkAccess()}
+                disabled={networkSaving}
+                role="switch"
+                aria-checked={networkEnabled}
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 flex items-center gap-1 text-[9.5px] uppercase tracking-wider text-ink-500">
+                <Lock size={10} />
+                PIN-код (4–8 символов)
+                {hasNetworkPin ? <span className="text-emerald-300/80">· задан</span> : null}
+              </label>
+              <div className="flex gap-1.5">
+                <input
+                  type="password"
+                  className="field font-mono text-[11px]"
+                  value={pinDraft}
+                  onChange={(event) => setPinDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void saveNetworkPin();
+                    }
+                  }}
+                  maxLength={8}
+                  placeholder={hasNetworkPin ? "•••••••• (заменить)" : "PIN для входа по сети"}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <button
+                  type="button"
+                  className="btn h-[34px] px-2"
+                  onClick={() => void saveNetworkPin()}
+                  disabled={!pinDraft.trim() || pinSaving}
+                  title="Сохранить PIN"
+                >
+                  {pinSaving ? <Loader2 size={12} className="spin" /> : <Save size={12} />}
+                </button>
+                {hasNetworkPin ? (
+                  <button
+                    type="button"
+                    className="btn h-[34px] px-2 text-rose-300/90"
+                    onClick={() => void clearNetworkPin()}
+                    disabled={pinSaving}
+                    title="Удалить PIN"
+                  >
+                    <X size={12} />
+                  </button>
+                ) : null}
+              </div>
+              <div className="mt-1 text-[9px] text-ink-600">
+                Внешние устройства введут PIN на экране входа; локальный ПК (127.0.0.1)
+                работает без него.
               </div>
             </div>
           </div>

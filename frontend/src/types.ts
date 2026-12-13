@@ -359,6 +359,19 @@ export interface AppSettings extends LocalApiSettings {
   tavilyApiKey?: string;
   hasBraveApiKey?: boolean;
   hasTavilyApiKey?: boolean;
+  /** Сетевой доступ: сервер слушает 0.0.0.0:8000 (применяется после перезапуска). */
+  networkAccessEnabled?: boolean;
+  /** PIN задан (сам PIN наружу не отдаётся). */
+  hasNetworkPin?: boolean;
+}
+
+/** GET /api/auth/status — состояние PIN-доступа для нелокальных клиентов. */
+export interface AuthStatus {
+  isLocal: boolean;
+  pinRequired: boolean;
+  authenticated: boolean;
+  networkAccessEnabled: boolean;
+  hasPin: boolean;
 }
 
 export interface SystemPreset {
