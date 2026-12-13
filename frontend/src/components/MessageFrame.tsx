@@ -624,6 +624,35 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
     <AttachmentGrid chatId={chatId} attachments={visibleAttachments} />
   ) : null;
 
+  // Компактные управляющие плашки steering: чанки с isSteer (чипсы и
+  // продолжение из мыслей) рендерятся НЕ громоздким пузырём «Вы», а тонкой
+  // строчной строкой-разделителем с короткой меткой. Полный текст инструкции
+  // остаётся в чанке (уходит модели), но на экране показывается только label.
+  if (isUser && mainChunk?.isSteer) {
+    const steerLabel = String(mainChunk.steerLabel || turn.text || "").trim();
+    const isResume = mainChunk.steerKind === "resume";
+    return (
+      <section className="animate-fade-up flex justify-center py-0.5">
+        <div
+          className={clsx(
+            "flex max-w-[min(820px,94%)] items-center gap-1.5 rounded-full border px-3 py-1 text-[11px]",
+            isResume
+              ? "border-emerald-300/20 bg-emerald-400/[0.06] text-emerald-200/90"
+              : "border-sky-300/20 bg-sky-400/[0.06] text-sky-200/90",
+          )}
+          title={turn.text || steerLabel}
+        >
+          <span className={clsx("flex-none", isResume ? "text-emerald-300" : "text-sky-300")}>
+            {isResume ? "▶" : "↳"}
+          </span>
+          <span className="truncate">
+            {isResume ? steerLabel : `Направление: ${steerLabel}`}
+          </span>
+        </div>
+      </section>
+    );
+  }
+
   // Сообщения пользователя: вложения — самостоятельные блоки-фреймы сверху,
   // а текст сообщения идёт отдельным фреймом-плашкой под ними.
   if (isUser) {

@@ -107,6 +107,13 @@ export interface Chunk {
   pythonRuns?: PythonRun[];
   /** Этап 2: чанк сохранён при мягком прерывании (steer) — бейдж «↳ Перебито». */
   steered?: boolean;
+  /** Компактная управляющая плашка steering: вместо пузыря «Вы» рисуем
+   *  строчную строку-разделитель «↳ Направление: {steerLabel}» / «▶ {steerLabel}». */
+  isSteer?: boolean;
+  /** Короткая метка управляющей плашки (бэкенд: steer_chat / resume). */
+  steerLabel?: string;
+  /** Тип плашки: "steer" (чипс/инструкция) | "resume" (продолжение из мыслей). */
+  steerKind?: string;
   /** Этап 2: мини-обсуждение «Обсудить в мыслях» (Thinking Thread). */
   thinkingThread?: ThinkingThread | null;
   [key: string]: unknown;

@@ -119,6 +119,40 @@ _FORCE_ANSWER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Компактные управляющие плашки (isSteer): короткая метка для чанка steering.
+_STEER_LABEL_MAX = 60
+
+# Системная подсказка хода для чипса «🐍 Проверь через Python»: модель сразу
+# вызывает песочницу вместо длинных рассуждений.
+_PYTHON_STEER_HINT = (
+    "Не пиши длинных рассуждений — сразу вызови <python>...</python> "
+    "для проверки вычислений."
+)
+
+
+def _steer_chip_profile(text: str, force_answer: bool) -> tuple[str, dict[str, Any]]:
+    """Определяет тип steering-реплики: (короткая метка, обновления чат-меты).
+
+    - «⚡ Хватит думать, отвечай» / «✂️ Короче, без воды» → принудительный
+      thinking off для следующего запуска генерации (мгновенный финальный текст);
+    - «🐍 Проверь через Python» → thinking low + системная подсказка хода;
+    - любая другая инструкция → метка из короткого текста реплики пользователя.
+    """
+    lowered = text.lower()
+    if force_answer or _FORCE_ANSWER_RE.search(text):
+        return "Хватит думать, отвечай", {"steerForceNoThinking": True}
+    if "короче" in lowered or "без воды" in lowered:
+        return "Короче, без воды", {"steerForceNoThinking": True}
+    if "python" in lowered or "песочниц" in lowered:
+        return (
+            "Проверь через Python",
+            {"steerForceThinkingLevel": "LOW", "steerHint": _PYTHON_STEER_HINT},
+        )
+    label = " ".join(text.split())
+    if len(label) > _STEER_LABEL_MAX:
+        label = label[: _STEER_LABEL_MAX - 1].rstrip() + "…"
+    return label, {}
+
 
 class _ActiveStream:
     """Активная генерация чата для мягкого прерывания («steering», Шаг 9).
@@ -477,14 +511,27 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
         raise HTTPException(exc.status_code, exc.message) from exc
 
     chat_name = _chat_name_or_none(chat_id)
-    # Этап 2: «⚡ Хватит думать, отвечай» — одноразовый флаг из чат-меты:
-    # принудительно выключаем размышления для этого запуска и сбрасываем флаг.
+    # Этап 2: одноразовые флаги steering из чат-меты:
+    # - «⚡ Хватит думать, отвечай» / «✂️ Короче, без воды» → принудительно
+    #   выключаем размышления для этого запуска (мгновенный финальный текст);
+    # - «🐍 Проверь через Python» → thinking low + системная подсказка хода.
+    steer_hint = ""
     if chat_name:
         try:
-            if load_chat_meta(chat_name).get("steerForceNoThinking"):
+            meta = load_chat_meta(chat_name)
+            if meta.get("steerForceNoThinking"):
                 settings.thinkingLevel = "NONE"
                 settings.reasoningMode = False
                 set_chat_meta_value(chat_name, "steerForceNoThinking", False)
+            forced_level = str(meta.get("steerForceThinkingLevel") or "").strip()
+            if forced_level:
+                settings.thinkingLevel = normalize_thinking_level(
+                    forced_level, settings.thinkingLevel
+                )
+                settings.reasoningMode = settings.thinkingLevel != "NONE"
+                steer_hint = str(meta.get("steerHint") or "")
+                set_chat_meta_value(chat_name, "steerForceThinkingLevel", "")
+                set_chat_meta_value(chat_name, "steerHint", "")
         except Exception:
             pass
     auto_title_pending = bool(
@@ -514,6 +561,16 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
         raise HTTPException(exc.status_code, exc.message) from exc
     except Exception as exc:
         raise HTTPException(500, f"Не удалось собрать контекст: {exc}") from exc
+
+    # Чипс «🐍 Проверь через Python»: системная подсказка хода — сразу вызывать
+    # песочницу вместо длинных рассуждений (одноразово, флаг сброшен выше).
+    if steer_hint:
+        for message in messages:
+            if isinstance(message, dict) and message.get("role") == "system":
+                content = message.get("content")
+                if isinstance(content, str):
+                    message["content"] = f"{content}\n\n{steer_hint}"
+                break
 
     api_key = str(load_settings().get("apiKey") or "")
 
@@ -1274,15 +1331,17 @@ async def steer_chat(chat_id: str, payload: SteerBody) -> dict[str, Any]:
     text = payload.text.strip()
     if not text:
         raise HTTPException(400, "Пустая инструкция для steering")
-    # Этап 2: «⚡ Хватит думать, отвечай» — помечаем чат-мету, чтобы
-    # следующий generate() форсировал thinking off (одноразово).
-    if payload.forceAnswer or _FORCE_ANSWER_RE.search(text):
-        chat_name = _chat_name_or_none(chat_id)
-        if chat_name:
-            try:
-                set_chat_meta_value(chat_name, "steerForceNoThinking", True)
-            except Exception:
-                pass
+    # Компактная плашка: короткая метка чанка (isSteer/steerLabel) + одноразовые
+    # чат-меты уровня мышления для следующего generate() («Хватит думать» /
+    # «Короче, без воды» → thinking off; «Проверь через Python» → low + хинт).
+    steer_label, steer_meta = _steer_chip_profile(text, payload.forceAnswer)
+    chat_name = _chat_name_or_none(chat_id)
+    if chat_name and steer_meta:
+        try:
+            for key, value in steer_meta.items():
+                set_chat_meta_value(chat_name, key, value)
+        except Exception:
+            pass
     active.cancel = True
     active.correction = text
     try:
@@ -1302,6 +1361,11 @@ async def steer_chat(chat_id: str, payload: SteerBody) -> dict[str, Any]:
                 "text": text,
                 "createTime": now,
                 "tokenCount": count_tokens(text),
+                # Компактная управляющая плашка: фронтенд рендерит её как
+                # строчную строку «↳ Направление: …» вместо пузыря «Вы».
+                "isSteer": True,
+                "steerLabel": steer_label,
+                "steerKind": "steer",
             }
         )
         chunked["chunks"] = chunks
@@ -1647,6 +1711,12 @@ async def resume_thinking_thread(chat_id: str) -> dict[str, Any]:
                 "text": summary,
                 "createTime": now,
                 "tokenCount": count_tokens(summary),
+                # Компактная плашка «▶ Продолжено…»: полный промпт с итогами
+                # обсуждения уходит только в запрос к модели, во фронтенде
+                # рендерится строчная строка-разделитель вместо пузыря «Вы».
+                "isSteer": True,
+                "steerLabel": "Продолжено с учётом обсуждения в мыслях",
+                "steerKind": "resume",
             }
         )
         thread["resumed"] = True
