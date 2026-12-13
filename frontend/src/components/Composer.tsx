@@ -433,7 +433,7 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
             </div>
           ) : null}
 
-          <div className="flex items-center gap-1 px-2 py-1.5">
+          <div className="flex flex-wrap items-center gap-1 px-2 py-1.5">
             <input
               ref={fileInputRef}
               type="file"

@@ -14,10 +14,17 @@
   - запрещена рабочая папка, совпадающая (или вложенная) с оригинальными
     чатами Google AI Studio (``%USERPROFILE%\\Documents\\Google AI Studio``
     или выбранный ``chatDir``) — оригиналы чатов не трогаем никогда.
+* Многострочный промпт НИКОГДА не передаётся аргументом командной строки
+  (кавычки и переносы ломают парсер PowerShell/cmd): текст пишется во
+  временный UTF-8 файл в ``tempfile.gettempdir()``, а команда читает его
+  через ``$prompt = Get-Content -Raw -Encoding UTF8 '...'; opencode run $prompt``;
+  файл удаляется в ``finally``.
 * ``harnessShowTerminal == true`` (Windows): процесс стартует в отдельном
   видимом окне PowerShell, вывод дублируется через ``Tee-Object`` во
-  временный лог-файл, а раннер параллельно читает новые строки из лога.
-* ``harnessShowTerminal == false``: запуск через ``asyncio`` shell-процесс
+  временный лог-файл, а раннер параллельно читает новые строки из лога;
+  при ненулевом коде возврата окно удерживается открытым (``Read-Host``),
+  чтобы ошибка была видна пользователю.
+* ``harnessShowTerminal == false``: запуск через ``asyncio``-процесс PowerShell
   с построчным захватом ``stdout``/``stderr`` и поддержкой отмены.
 """
 
@@ -26,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -56,9 +64,15 @@ class HarnessError(RuntimeError):
 # ─── Разрешение команды и проверка безопасности ─────────────────────────────
 
 
-def resolve_harness_command(settings: dict[str, Any], prompt: str) -> str:
+def resolve_harness_command(settings: dict[str, Any], prompt_token: str) -> str:
     """Собирает командную строку из пресета/кастомной команды, подставляя
-    ``{prompt}`` в шаблон."""
+    ``{prompt}`` в шаблон.
+
+    ``prompt_token`` — НЕ сам текст промпта, а токен-ссылка на него (например
+    переменная PowerShell ``$prompt``, содержимое которой читается из
+    временного UTF-8 файла). Прямая подстановка многострочного текста с
+    кавычками ломает парсер PowerShell/cmd, поэтому промпт передаётся файлом.
+    """
     preset = str(settings.get("harnessPreset") or DEFAULT_HARNESS_PRESET)
     preset = preset.strip().lower()
     if preset == "custom":
@@ -72,7 +86,60 @@ def resolve_harness_command(settings: dict[str, Any], prompt: str) -> str:
         )
     if not template.strip():
         raise HarnessError("Шаблон команды CLI-агента пуст.")
-    return template.replace("{prompt}", prompt)
+    return template.replace("{prompt}", prompt_token)
+
+
+def write_prompt_file(prompt_text: str) -> Path:
+    """Записывает текст промпта во временный UTF-8 файл в ``tempfile.gettempdir()``.
+
+    Возвращает путь к файлу; вызывающий обязан удалить его в ``finally``.
+    """
+    fd, path = tempfile.mkstemp(
+        prefix="las-harness-prompt-", suffix=".txt", dir=tempfile.gettempdir()
+    )
+    prompt_file = Path(path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(prompt_text)
+    except OSError:
+        with contextlib.suppress(OSError):
+            prompt_file.unlink(missing_ok=True)
+        raise
+    return prompt_file
+
+
+def _ps_quote(path: Path) -> str:
+    """Экранирует путь для одинарных кавычек PowerShell ('' — апостроф)."""
+    return str(path).replace("'", "''")
+
+
+def _powershell_argv(command: str, prompt_file: Path) -> list[str]:
+    """Полный argv запуска команды в PowerShell: промпт читается из временного
+    UTF-8 файла в переменную ``$prompt``, а не передаётся аргументом."""
+    ps_command = (
+        f"$prompt = Get-Content -Raw -Encoding UTF8 '{_ps_quote(prompt_file)}'; {command}"
+    )
+    return [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        ps_command,
+    ]
+
+
+def _sh_argv(command: str, prompt_file: Path) -> list[str]:
+    """POSIX-фолбэк: промпт читается из файла в переменную оболочки."""
+    script = f'_prompt="$(cat {shlex.quote(str(prompt_file))})"; {command}'
+    return ["/bin/sh", "-c", script]
+
+
+def _run_argv(command: str, prompt_file: Path) -> list[str]:
+    """argv запуска команды с промптом из временного файла (Windows — PowerShell)."""
+    if IS_WINDOWS:
+        return _powershell_argv(command, prompt_file)
+    return _sh_argv(command, prompt_file)
 
 
 def _protected_roots() -> list[Path]:
@@ -126,13 +193,18 @@ def validate_workspace(workspace_dir: str | Path) -> Path:
 
 async def _stream_hidden(
     command: str,
+    prompt_file: Path,
     workspace: Path,
     cancel_event: asyncio.Event | None,
 ) -> AsyncIterator[str]:
     """Запуск без видимого окна: stdout+stderr построчно, отмена через
-    cancel_event (процесс убивается, readline разблокируется)."""
-    proc = await asyncio.create_subprocess_shell(
-        command,
+    cancel_event (процесс убивается, readline разблокируется).
+
+    Команда выполняется через PowerShell (Windows), где многострочный промпт
+    читается из временного UTF-8 файла в переменную ``$prompt`` — прямой
+    аргумент командной строки с кавычками и переносами ломает парсер."""
+    proc = await asyncio.create_subprocess_exec(
+        *_run_argv(command, prompt_file),
         cwd=str(workspace),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -195,20 +267,28 @@ def _read_new_lines(log_file: Path, offset: int) -> tuple[list[str], int]:
 
 async def _stream_with_terminal(
     command: str,
+    prompt_file: Path,
     workspace: Path,
     cancel_event: asyncio.Event | None,
 ) -> AsyncIterator[str]:
     """Видимое окно PowerShell на ПК: команда выполняется в нём, вывод
     дублируется через Tee-Object во временный лог, раннер читает лог
-    построчно в реальном времени."""
+    построчно в реальном времени.
+
+    Многострочный промпт передаётся НЕ аргументом командной строки (иначе
+    PowerShell/cmd ломается на кавычках и переносах), а читается из
+    временного UTF-8 файла: ``$prompt = Get-Content -Raw -Encoding UTF8 ...``.
+    При ненулевом коде возврата окно остаётся открытым (Read-Host), чтобы
+    пользователь успел увидеть ошибку."""
     fd, log_path = tempfile.mkstemp(prefix="las-harness-", suffix=".log")
     os.close(fd)
     log_file = Path(log_path)
-    # Путь экранируем для одинарных кавычек PowerShell ('' — апостроф).
-    safe_log = str(log_file).replace("'", "''")
+    safe_log = _ps_quote(log_file)
     ps_command = (
         "$ErrorActionPreference = 'Continue'; "
-        f"& {{ {command} 2>&1 | Tee-Object -FilePath '{safe_log}' }}"
+        f"$prompt = Get-Content -Raw -Encoding UTF8 '{_ps_quote(prompt_file)}'; "
+        f"& {{ {command} 2>&1 | Tee-Object -FilePath '{safe_log}' }}; "
+        'if ($LASTEXITCODE -ne 0) { Read-Host "Ошибка. Нажмите Enter..." }'
     )
     creationflags = (
         getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010) if IS_WINDOWS else 0
@@ -275,15 +355,27 @@ async def stream_harness(
     if not prompt_text:
         raise HarnessError("Пустой промпт CLI-агента.")
     current = settings if settings is not None else load_settings()
-    command = resolve_harness_command(current, prompt_text)
     workspace = validate_workspace(workspace_dir)
     show_terminal = bool(current.get("harnessShowTerminal", False))
-    if show_terminal and IS_WINDOWS:
-        async for line in _stream_with_terminal(command, workspace, cancel_event):
-            yield line
-    else:
-        async for line in _stream_hidden(command, workspace, cancel_event):
-            yield line
+    # Промпт передаётся через временный UTF-8 файл: прямая подстановка
+    # многострочного текста с кавычками в аргумент команды ломает парсер
+    # PowerShell/cmd (окно закрывается с ошибкой почти мгновенно).
+    prompt_file = write_prompt_file(prompt_text)
+    try:
+        command = resolve_harness_command(current, "$prompt")
+        if show_terminal and IS_WINDOWS:
+            async for line in _stream_with_terminal(
+                command, prompt_file, workspace, cancel_event
+            ):
+                yield line
+        else:
+            async for line in _stream_hidden(
+                command, prompt_file, workspace, cancel_event
+            ):
+                yield line
+    finally:
+        with contextlib.suppress(OSError):
+            prompt_file.unlink(missing_ok=True)
 
 
 async def run_harness(

@@ -388,8 +388,12 @@ def delete_device(device_id: str, request: Request) -> dict[str, Any]:
     if not target:
         raise HTTPException(400, "Не указан deviceId устройства")
     current = str(state["deviceId"] or "").strip()
-    # Текущее активное устройство (в т.ч. локальный ПК «local-pc») не удаляем.
-    if target == current or (state["isLocal"] and target in ("local-pc", current)):
+    # Удаляем ТОЛЬКО текущее активное устройство клиента (совпадение deviceId
+    # с deviceId запроса). Старые дубли записей локального ПК (127.0.0.1,
+    # в т.ч. «local-pc») с ДРУГИМ deviceId — это устаревшие записи прошлых
+    # сессий/браузеров: их удаление разрешено, иначе журнал засорялся
+    # дублями и чистить его было нельзя.
+    if target == current:
         raise HTTPException(400, "Нельзя удалить текущее активное устройство")
     devices = [
         item

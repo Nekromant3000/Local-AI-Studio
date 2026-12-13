@@ -277,6 +277,13 @@ export const api = {
     return request(`/fs/browse?${params.toString()}`);
   },
 
+  mkdirFs(path: string, name: string): Promise<{ ok: boolean; path: string; name: string }> {
+    return request(`/fs/mkdir`, {
+      method: "POST",
+      body: JSON.stringify({ path, name }),
+    });
+  },
+
   uploadFsFiles(files: File[], dir?: string | null): Promise<FsUploadResult> {
     const form = new FormData();
     for (const file of files) form.append("files", file);

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Bot, Check, FolderOpen, X } from "lucide-react";
 import type { HarnessRun } from "../types";
 
@@ -31,6 +31,13 @@ export default function HarnessRunFrames({ runs }: HarnessRunFramesProps) {
 function HarnessRunCard({ run }: { run: HarnessRun }) {
   const running = Boolean(run.running);
   const logRef = useRef<HTMLPreElement>(null);
+  // Карточку можно разворачивать/сворачивать кликом ВСЕГДА: во время запуска
+  // она открыта автоматически, а после завершения остаётся открытой — статус,
+  // ошибка и исходное ТЗ видны даже при пустом stdout.
+  const [open, setOpen] = useState(running);
+  useEffect(() => {
+    if (running) setOpen(true);
+  }, [running]);
   // Живой лог: автопрокрутка к последней строке, пока запуск идёт.
   useEffect(() => {
     if (running && logRef.current) {
@@ -41,7 +48,8 @@ function HarnessRunCard({ run }: { run: HarnessRun }) {
   return (
     <details
       className="rounded-lg border border-sky-300/15 bg-sky-300/[0.03]"
-      open={running || undefined}
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-1.5 text-[10.5px] font-medium text-ink-300 hover:text-ink-100">
         <Bot size={12} className="flex-none text-sky-300" />

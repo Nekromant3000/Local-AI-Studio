@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, UploadFile
+from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
 from ..config import UPLOAD_DIR
+from ..harness_runner import is_protected_workspace
 
 router = APIRouter(prefix="/api/fs", tags=["fs"])
 
@@ -104,6 +106,54 @@ async def browse(path: str | None = Query(default=None)) -> dict[str, Any]:
     """Список дисков и подпапок: без path — корни (диски + быстрые папки),
     с path — содержимое папки."""
     return await run_in_threadpool(_browse, path)
+
+
+class MkdirBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    path: str = ""
+    name: str = ""
+
+
+def _mkdir(parent_path: str, name: str) -> dict[str, Any]:
+    """Создаёт подпапку ``name`` внутри открытой директории ``parent_path``.
+
+    Проверки: имя без путей/служебных символов, родительская папка существует
+    и не лежит в защищённых корнях (оригинальные чаты Google AI Studio не
+    трогаем никогда)."""
+    base = Path(str(parent_path or "").strip())
+    if not str(base):
+        raise HTTPException(400, "Не указана директория для создания папки")
+    try:
+        resolved_parent = base.resolve()
+    except OSError as exc:
+        raise HTTPException(400, f"Некорректный путь: {exc}") from exc
+    if not resolved_parent.is_dir():
+        raise HTTPException(404, f"Папка не существует: {resolved_parent}")
+    if is_protected_workspace(resolved_parent):
+        raise HTTPException(
+            403,
+            "Запрещено создавать папки в оригинальных чатах Google AI Studio",
+        )
+    folder = _safe_filename(name)
+    if not folder:
+        raise HTTPException(400, "Некорректное имя папки")
+    target = resolved_parent / folder
+    try:
+        target.mkdir(exist_ok=False)
+    except FileExistsError:
+        raise HTTPException(409, f"Папка «{folder}» уже существует") from None
+    except PermissionError:
+        raise HTTPException(403, f"Нет прав на создание папки: {target}") from None
+    except OSError as exc:
+        raise HTTPException(400, f"Не удалось создать папку: {exc}") from exc
+    return {"ok": True, "path": str(target), "name": target.name}
+
+
+@router.post("/mkdir")
+async def mkdir(payload: MkdirBody) -> dict[str, Any]:
+    """Создание подпапки внутри текущей открытой директории веб-проводника."""
+    return await run_in_threadpool(_mkdir, payload.path, payload.name)
 
 
 def _safe_filename(name: str) -> str:

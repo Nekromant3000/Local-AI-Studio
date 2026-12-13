@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ChevronRight, Folder, FolderOpen, HardDrive, Loader2 } from "lucide-react";
+import { ChevronRight, Folder, FolderOpen, FolderPlus, HardDrive, Loader2 } from "lucide-react";
 import clsx from "clsx";
 import { api, extractErrorMessage, type FsBrowseResult, type FsEntry } from "../lib/api";
 import Modal from "./Modal";
@@ -31,6 +31,10 @@ export default function FolderBrowserModal({
   const [current, setCurrent] = useState<FsBrowseResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Создание подпапки в текущей открытой директории (POST /api/fs/mkdir).
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [folderName, setFolderName] = useState("");
+  const [mkdirBusy, setMkdirBusy] = useState(false);
 
   const load = useCallback(async (path?: string | null) => {
     setLoading(true);
@@ -48,6 +52,8 @@ export default function FolderBrowserModal({
   useEffect(() => {
     if (!open) return;
     setCurrent(null);
+    setCreatingFolder(false);
+    setFolderName("");
     void load(initialPath ?? null);
   }, [open, initialPath, load]);
 
@@ -58,6 +64,24 @@ export default function FolderBrowserModal({
 
   const goParent = () => {
     if (current?.parent) void load(current.parent);
+  };
+
+  const createFolder = async () => {
+    if (!current || mkdirBusy) return;
+    const name = folderName.trim();
+    if (!name) return;
+    setMkdirBusy(true);
+    setError(null);
+    try {
+      await api.mkdirFs(current.path, name);
+      setCreatingFolder(false);
+      setFolderName("");
+      await load(current.path);
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    } finally {
+      setMkdirBusy(false);
+    }
   };
 
   return (
@@ -78,6 +102,20 @@ export default function FolderBrowserModal({
             disabled={!current?.parent}
           >
             Наверх
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setCreatingFolder((value) => !value);
+              setFolderName("");
+              setError(null);
+            }}
+            disabled={!current || current.isRoot}
+            title="Создать подпапку в текущей открытой директории"
+          >
+            <FolderPlus size={13} />
+            Новая папка
           </button>
           <button type="button" className="btn" onClick={onClose}>
             Отмена
@@ -102,6 +140,39 @@ export default function FolderBrowserModal({
         </div>
         {loading ? <Loader2 size={12} className="spin flex-none text-ink-500" /> : null}
       </div>
+
+      {/* Создание подпапки в текущей директории */}
+      {creatingFolder && current && !current.isRoot ? (
+        <div className="flex items-center gap-2 border-b border-white/[0.06] bg-white/[0.02] px-4 py-2">
+          <FolderPlus size={12} className="flex-none text-accent-300/80" />
+          <input
+            autoFocus
+            className="field h-7 flex-1 px-2 text-[11.5px]"
+            placeholder="Имя новой папки…"
+            value={folderName}
+            onChange={(event) => setFolderName(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void createFolder();
+              } else if (event.key === "Escape") {
+                setCreatingFolder(false);
+                setFolderName("");
+              }
+            }}
+            disabled={mkdirBusy}
+          />
+          <button
+            type="button"
+            className="btn btn-primary h-7 px-2.5 text-[10.5px]"
+            onClick={() => void createFolder()}
+            disabled={mkdirBusy || !folderName.trim()}
+          >
+            {mkdirBusy ? <Loader2 size={11} className="spin" /> : null}
+            Создать
+          </button>
+        </div>
+      ) : null}
 
       {error ? (
         <div className="px-4 py-6 text-center text-[11px] text-rose-300/90">{error}</div>
