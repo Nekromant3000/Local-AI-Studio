@@ -1648,24 +1648,32 @@ def make_generated_chunks(
     finish_reason: str = "STOP",
     grounding_metadata: dict[str, Any] | None = None,
     python_runs: list[dict[str, Any]] | None = None,
+    steered: bool = False,
 ) -> list[dict[str, Any]]:
+    """Собирает GAS-чанки ответа модели.
+
+    ``steered=True`` (мягкое прерывание, Этап 2): чанки помечаются полем
+    ``steered`` (бейдж «↳ Перебито» в UI), а выполненные Python-шаги
+    сохраняются даже при пустом финальном тексте — чтобы модель при
+    продолжении не запускала один и тот же скрипт повторно."""
     reasoning = "" if reasoning is None else (reasoning if isinstance(reasoning, str) else _extract_delta_text(reasoning))
     content = "" if content is None else (content if isinstance(content, str) else _extract_delta_text(content))
     result: list[dict[str, Any]] = []
     if reasoning.strip():
         text = reasoning.strip()
-        result.append(
-            {
-                "text": text,
-                "role": "model",
-                "tokenCount": count_tokens(text),
-                "isThought": True,
-                "thinkingBudget": -1,
-                "parts": [{"text": text, "thought": True}],
-                "createTime": started_at,
-            }
-        )
-    if content.strip():
+        thought_chunk: dict[str, Any] = {
+            "text": text,
+            "role": "model",
+            "tokenCount": count_tokens(text),
+            "isThought": True,
+            "thinkingBudget": -1,
+            "parts": [{"text": text, "thought": True}],
+            "createTime": started_at,
+        }
+        if steered:
+            thought_chunk["steered"] = True
+        result.append(thought_chunk)
+    if content.strip() or python_runs:
         text = content.strip()
         chunk: dict[str, Any] = {
             "text": text,
@@ -1679,8 +1687,76 @@ def make_generated_chunks(
             chunk["groundingMetadata"] = grounding_metadata
         if python_runs:
             chunk["pythonRuns"] = python_runs
+        if steered:
+            chunk["steered"] = True
         result.append(chunk)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Этап 2 — Thinking Thread («Обсудить в мыслях»): второй режим перебивания.
+# Ответы мини-обсуждения бэкенд всегда генерирует в Блиц-режиме:
+# thinking off, max_tokens = 250, системная директива «строго 1–2 предложения
+# по сути без вступлений и списков». Обмен хранится в необязательном поле
+# ``thinkingThread`` сообщения модели и не засоряет основную ленту чата.
+# ---------------------------------------------------------------------------
+
+THINKING_THREAD_MAX_TOKENS = 250
+
+THINKING_THREAD_DIRECTIVE = (
+    "Сейчас идёт мини-обсудение (Thinking Thread) внутри мыслей модели, а основная "
+    "генерация поставлена на паузу. Отвечай строго 1–2 предложениями по сути: без "
+    "вступлений, приветствий, списков и выводов-итогов — только прямой ответ на вопрос."
+)
+
+
+async def generate_thread_answer(
+    *,
+    base_url: str,
+    api_key: str | None,
+    model: str,
+    messages: list[dict[str, Any]],
+) -> str:
+    """Блиц-ответ для мини-обсуждения в мыслях (не стримится, пишется в JSON чата)."""
+    base = normalize_base_url(base_url)
+    if not model:
+        raise LLMError("Выберите модель локального API", 400)
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": THINKING_THREAD_DIRECTIVE},
+            *messages,
+        ],
+        "stream": False,
+        "max_tokens": THINKING_THREAD_MAX_TOKENS,
+        "temperature": 0.2,
+        "reasoning_effort": "none",
+    }
+    timeout = httpx.Timeout(120.0, connect=10.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                f"{base}/chat/completions", headers=_headers(api_key), json=payload
+            )
+    except httpx.ConnectError as exc:
+        raise LLMError(
+            f"Не удалось подключиться к {base}. Проверьте, что LM Studio / Ollama запущен.", 502
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise LLMError("Локальный API не ответил вовремя (таймаут чтения).", 504) from exc
+    except httpx.HTTPError as exc:
+        raise LLMError(f"Ошибка локального API: {exc}", 502) from exc
+    if response.status_code >= 400:
+        raise LLMError(_http_error_message(response), response.status_code)
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise LLMError("Сервер вернул не JSON в ответе мини-обсуждения", 502) from exc
+    choices = data.get("choices") if isinstance(data, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices else {}
+    message = choice.get("message") if isinstance(choice, dict) else {}
+    content = _extract_delta_text(message.get("content"))
+    return str(content or "").strip()
 
 
 async def stream_completion(

@@ -51,7 +51,10 @@ export default function StreamingMessage() {
   const searchActive = search && search.phase !== "done" && search.phase !== "error";
   // Режим «Авто»: если модель так и не выполнила ни одного поискового запроса,
   // пустая плашка «Поиск: ничего не найдено» только шумит — скрываем её.
+  // Этап 2: при выключенном веб-поиске плашка не показывается вовсе
+  // (trace_step создаёт дефолтный SearchProgress даже без поиска).
   const searchPlateVisible =
+    streaming.searchEnabled &&
     !!search &&
     !(
       search.mode === "auto" &&

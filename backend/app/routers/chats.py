@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -38,6 +39,7 @@ from ..llm import (
     build_messages,
     fallback_title,
     generate_chat_title,
+    generate_thread_answer,
     insert_near_session_summary,
     iter_completion_with_python,
     iter_search_events,
@@ -104,6 +106,18 @@ class SteerBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     text: str
+    # Этап 2: чипс «⚡ Хватит думать, отвечай» — принудительный thinking off
+    # для следующего запуска генерации (флаг одноразовый, хранится в чат-мете).
+    forceAnswer: bool = False
+
+
+# Этап 2: детект просьбы «отвечай сразу» в тексте steering-инструкции —
+# даже без явного forceAnswer гасим размышления на следующий запуск.
+_FORCE_ANSWER_RE = re.compile(
+    r"хватит\s+думать|отвечай\s+сразу|отвечай\s+сейчас|просто\s+ответ|"
+    r"без\s+размышлени|не\s+нужно\s+думать|сразу\s+ответ|без\s+мыслей",
+    re.IGNORECASE,
+)
 
 
 class _ActiveStream:
@@ -451,6 +465,16 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
         raise HTTPException(exc.status_code, exc.message) from exc
 
     chat_name = _chat_name_or_none(chat_id)
+    # Этап 2: «⚡ Хватит думать, отвечай» — одноразовый флаг из чат-меты:
+    # принудительно выключаем размышления для этого запуска и сбрасываем флаг.
+    if chat_name:
+        try:
+            if load_chat_meta(chat_name).get("steerForceNoThinking"):
+                settings.thinkingLevel = "NONE"
+                settings.reasoningMode = False
+                set_chat_meta_value(chat_name, "steerForceNoThinking", False)
+        except Exception:
+            pass
     auto_title_pending = bool(
         load_chat_meta(chat_name).get("autoTitlePending") if chat_name else False
     )
@@ -1009,7 +1033,8 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             steer_reasoning = "".join(steer_reasoning_parts).strip()
             steer_content = _strip_python_blocks("".join(steer_content_parts))
             saved_partial = False
-            if steer_reasoning or steer_content:
+            # Этап 2: сохраняем и Python-шаги, даже если текста ещё нет.
+            if steer_reasoning or steer_content or steer_runs:
                 try:
                     partial_chunks = make_generated_chunks(
                         steer_reasoning,
@@ -1018,6 +1043,7 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
                         finished_at=utc_now_iso(),
                         finish_reason="STOP",
                         python_runs=steer_runs or None,
+                        steered=True,
                     )
                     raw["chunkedPrompt"]["chunks"] = kept + partial_chunks
                     run_settings = (
@@ -1207,6 +1233,15 @@ async def steer_chat(chat_id: str, payload: SteerBody) -> dict[str, Any]:
     text = payload.text.strip()
     if not text:
         raise HTTPException(400, "Пустая инструкция для steering")
+    # Этап 2: «⚡ Хватит думать, отвечай» — помечаем чат-мету, чтобы
+    # следующий generate() форсировал thinking off (одноразово).
+    if payload.forceAnswer or _FORCE_ANSWER_RE.search(text):
+        chat_name = _chat_name_or_none(chat_id)
+        if chat_name:
+            try:
+                set_chat_meta_value(chat_name, "steerForceNoThinking", True)
+            except Exception:
+                pass
     active.cancel = True
     active.correction = text
     try:
@@ -1238,4 +1273,168 @@ async def steer_chat(chat_id: str, payload: SteerBody) -> dict[str, Any]:
         "id": doc["id"],
         "title": doc["title"],
         "revision": doc["revision"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Этап 2 — Thinking Thread («Обсудить в мыслях»): второй режим перебивания.
+# Мини-диалог живёт в необязательном поле ``thinkingThread`` последнего
+# модельного чанка и не засоряет основную ленту чата. Ответы модели всегда
+# в Блиц-режиме (см. generate_thread_answer в llm.py).
+# ---------------------------------------------------------------------------
+
+
+class ThinkingThreadBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    text: str
+
+
+def _find_thread_chunk(chunks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Последний модельный чанк без isThought — носитель thinkingThread."""
+    for chunk in reversed(chunks):
+        if isinstance(chunk, dict) and chunk.get("role") == "model" and not chunk.get("isThought"):
+            return chunk
+    return None
+
+
+@router.post("/{chat_id}/thinking-thread")
+async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str, Any]:
+    """Пауза основной генерации + блиц-ответ на вопрос мини-обсуждения.
+
+    Если генерация активна — выставляет cancel-флаг и ждёт сохранения
+    частичных мыслей/Python-шагов (как steer), затем генерирует ответ
+    в Блиц-режиме и дописывает обмен в ``thinkingThread`` чанка.
+    """
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(400, "Пустой вопрос для мини-обсуждения")
+    active = _ACTIVE_STREAMS.get(chat_id)
+    if active is not None:
+        active.cancel = True
+        try:
+            await asyncio.wait_for(active.partial_done.wait(), timeout=30)
+        except (asyncio.TimeoutError, TimeoutError):
+            # Поток не успел сохраниться — обсуждаем текущее состояние чата.
+            pass
+    try:
+        raw = await run_in_threadpool(gas_store.load_raw, chat_id)
+        chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
+        chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
+        target = _find_thread_chunk(chunks)
+        if target is None:
+            raise HTTPException(409, "Пока нечего обсуждать: в чате нет ответа модели")
+        settings = _merged_settings(raw)
+        if not settings.model.strip():
+            raise HTTPException(
+                400, "Модель не выбрана. Укажите модель локального API в правой панели."
+            )
+        chat_name = _chat_name_or_none(chat_id)
+        api_key = str(load_settings().get("apiKey") or "")
+        # Контекст — полная история чата (включая частичный ответ модели);
+        # вложения и URL-контекст в мини-обсуждение не тянем.
+        context_raw = copy.copy(raw)
+        messages = await run_in_threadpool(
+            lambda: build_messages(
+                context_raw,
+                send_attachments=False,
+                thinking_level="NONE",
+                native_xhigh=False,
+                url_context=False,
+                chat_name=chat_name,
+                chat_id=chat_id,
+                debug={},
+                verbosity=settings.responseVerbosity,
+            )
+        )
+        messages.append({"role": "user", "content": text})
+        answer = await generate_thread_answer(
+            base_url=settings.baseUrl,
+            api_key=api_key,
+            model=settings.model,
+            messages=messages,
+        )
+        now = utc_now_iso()
+        thread = target.get("thinkingThread")
+        if not isinstance(thread, dict):
+            thread = {"messages": []}
+            target["thinkingThread"] = thread
+        thread_messages = (
+            thread.get("messages") if isinstance(thread.get("messages"), list) else []
+        )
+        thread_messages.append({"role": "user", "text": text, "createTime": now})
+        thread_messages.append(
+            {"role": "model", "text": answer, "createTime": utc_now_iso()}
+        )
+        thread["messages"] = thread_messages
+        thread["updatedAt"] = utc_now_iso()
+        thread["resumed"] = False
+        chunked["chunks"] = chunks
+        raw["chunkedPrompt"] = chunked
+        doc = await run_in_threadpool(gas_store.save_document, chat_id, raw)
+    except HTTPException:
+        raise
+    except LLMError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except Exception as exc:
+        raise HTTPException(500, f"Не удалось сохранить мини-обсуждение: {exc}") from exc
+    return {
+        "ok": True,
+        "id": doc["id"],
+        "revision": doc["revision"],
+        "thread": thread,
+    }
+
+
+@router.post("/{chat_id}/thinking-thread/resume")
+async def resume_thinking_thread(chat_id: str) -> dict[str, Any]:
+    """«▶ Продолжить основную задачу»: итог мини-обсуждения → user-чанк.
+
+    Фронтенд затем возобновляет генерацию от последнего пользовательского
+    сообщения (тот же путь, что и после steer): модель видит краткое резюме
+    обсуждения и завершает исходный ответ.
+    """
+    try:
+        raw = await run_in_threadpool(gas_store.load_raw, chat_id)
+        chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
+        chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
+        target = _find_thread_chunk(chunks)
+        thread = target.get("thinkingThread") if isinstance(target, dict) else None
+        if not isinstance(thread, dict) or not thread.get("messages"):
+            raise HTTPException(409, "Нет мини-обсуждения, которое можно продолжить")
+        lines: list[str] = []
+        for item in thread["messages"]:
+            if not isinstance(item, dict):
+                continue
+            role = "Пользователь" if item.get("role") == "user" else "Модель"
+            item_text = str(item.get("text") or "").strip()
+            if item_text:
+                lines.append(f"{role}: {item_text}")
+        summary = (
+            "Продолжи основную задачу, учитывая итоги мини-обсуждения в мыслях:\n"
+            + "\n".join(lines)
+        )
+        now = utc_now_iso()
+        chunks.append(
+            {
+                "role": "user",
+                "text": summary,
+                "createTime": now,
+                "tokenCount": count_tokens(summary),
+            }
+        )
+        thread["resumed"] = True
+        thread["updatedAt"] = now
+        chunked["chunks"] = chunks
+        raw["chunkedPrompt"] = chunked
+        doc = await run_in_threadpool(gas_store.save_document, chat_id, raw)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, f"Не удалось продолжить основную задачу: {exc}") from exc
+    return {
+        "ok": True,
+        "id": doc["id"],
+        "revision": doc["revision"],
+        "startIndex": len(chunks),
     }

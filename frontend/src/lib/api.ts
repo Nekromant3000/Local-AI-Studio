@@ -178,10 +178,30 @@ export const api = {
   },
 
   /** Мягкое прерывание генерации: сохранить частичный результат + инструкция коррекции. */
-  steerChat(id: string, text: string): Promise<{ ok: boolean; id: string; title: string; revision: string }> {
+  steerChat(id: string, text: string, forceAnswer = false): Promise<{ ok: boolean; id: string; title: string; revision: string }> {
     return request(`/chats/${encodeURIComponent(id)}/steer`, {
       method: "POST",
+      body: JSON.stringify({ text, forceAnswer }),
+    });
+  },
+
+  /** Этап 2: мини-обсуждение в мыслях (Thinking Thread) — блиц-ответ модели. */
+  thinkingThread(
+    id: string,
+    text: string,
+  ): Promise<{ ok: boolean; id: string; revision: string; thread: import("../types").ThinkingThread }> {
+    return request(`/chats/${encodeURIComponent(id)}/thinking-thread`, {
+      method: "POST",
       body: JSON.stringify({ text }),
+    });
+  },
+
+  /** Этап 2: «▶ Продолжить основную задачу» — итог обсуждения уходит user-чанком. */
+  resumeThinkingThread(
+    id: string,
+  ): Promise<{ ok: boolean; id: string; revision: string; startIndex: number }> {
+    return request(`/chats/${encodeURIComponent(id)}/thinking-thread/resume`, {
+      method: "POST",
     });
   },
 

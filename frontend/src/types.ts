@@ -105,7 +105,26 @@ export interface Chunk {
   citations?: unknown[];
   /** Шаг 7.2: запуски Python-песочницы этого ответа (пишет бэкенд, см. make_generated_chunks). */
   pythonRuns?: PythonRun[];
+  /** Этап 2: чанк сохранён при мягком прерывании (steer) — бейдж «↳ Перебито». */
+  steered?: boolean;
+  /** Этап 2: мини-обсуждение «Обсудить в мыслях» (Thinking Thread). */
+  thinkingThread?: ThinkingThread | null;
   [key: string]: unknown;
+}
+
+/** Этап 2: сообщение мини-обсуждения внутри блока мыслей. */
+export interface ThinkingThreadMessage {
+  role: "user" | "model";
+  text: string;
+  createTime?: string;
+}
+
+/** Этап 2: трейл мини-обсуждения в мыслях (необязательное поле модельного чанка). */
+export interface ThinkingThread {
+  messages: ThinkingThreadMessage[];
+  updatedAt?: string;
+  /** Пользователь нажал «▶ Продолжить основную задачу». */
+  resumed?: boolean;
 }
 
 export interface RunSettings {
@@ -658,6 +677,8 @@ export interface StreamingState {
   search: SearchProgress | null;
   /** Шаг 7.2: живые запуски Python-песочницы текущей генерации (python_start/python_result). */
   pythonRuns: PythonRun[];
+  /** Этап 2: веб-поиск реально включён в текущем запуске (из события start). */
+  searchEnabled: boolean;
 }
 
 export type TraceSnapshot = { key: string; steps: TraceStep[] };

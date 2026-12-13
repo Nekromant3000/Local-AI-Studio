@@ -124,6 +124,9 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
   };
 
   const mainChunk = turn.chunks.find((entry) => entry.index === turn.mainIndex)?.chunk;
+  // Этап 2: чанк, сохранённый при мягком прерывании (steer) — бейдж «↳ Перебито»
+  // в шапке и защита от заглушки «Пустой фрейм» (в чанке есть мысли/Python-шаги).
+  const steered = !isUser && Boolean(mainChunk?.steered || mainChunk?.interrupted);
   // YouTube-видео сообщения считаем один раз: по ним рисуются карточки, а
   // серые заглушки вложений тех же роликов скрываются в блоке вложений.
   const youtubeIds = useMemo(() => (isUser ? collectVideoIds(turn) : []), [isUser, turn]);
@@ -218,6 +221,14 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
       {mainChunk?.finishReason === "MAX_TOKENS" ? (
         <span className="badge border-amber-300/20 bg-amber-300/[0.07] text-amber-200">
           лимит токенов
+        </span>
+      ) : null}
+      {steered ? (
+        <span
+          className="badge border-sky-300/20 bg-sky-400/[0.07] text-sky-200"
+          title="Ответ прерван мягкой инструкцией (steer): частичные мысли и Python-шаги сохранены"
+        >
+          ↳ Перебито
         </span>
       ) : null}
       {typeof mainChunk?.tokenCount === "number" && mainChunk.tokenCount > 0 ? (
@@ -371,7 +382,12 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
         </MarkdownView>
       ) : !turn.attachments.length &&
         !mainChunk?.executableCode?.code &&
-        !mainChunk?.codeExecutionResult?.output ? (
+        !mainChunk?.codeExecutionResult?.output &&
+        // Этап 2: «Пустой фрейм» только если реально пусто — без мыслей,
+        // Python-шагов и признака перебивания (steer).
+        !turn.thoughtIndices.length &&
+        !mainChunk?.pythonRuns?.length &&
+        !steered ? (
         <div className="py-1 text-[12.5px] italic text-ink-500">Пустой фрейм</div>
       ) : null}
 
@@ -635,7 +651,7 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
       <div className="min-w-0 w-full px-0.5">
         {header}
 
-        <ThinkingBlock turn={turn} />
+        <ThinkingBlock turn={turn} chatId={chatId} />
 
         {editing ? (
           editingBlock

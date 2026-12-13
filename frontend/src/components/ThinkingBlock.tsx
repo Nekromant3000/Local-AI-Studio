@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Brain, ChevronDown, ChevronRight, Timer, Trash2 } from "lucide-react";
+import { Brain, ChevronDown, ChevronRight, MessageSquarePlus, Play, Send, Timer, Trash2 } from "lucide-react";
 import clsx from "clsx";
 import type { Chunk, DisplayTurn } from "../types";
 import { thoughtDuration } from "../lib/frames";
@@ -19,9 +19,133 @@ function thoughtText(chunk: Chunk): string {
 
 interface ThinkingBlockProps {
   turn: DisplayTurn;
+  chatId: string;
 }
 
-export default function ThinkingBlock({ turn }: ThinkingBlockProps) {
+/**
+ * Этап 2 — Thinking Thread («Обсудить в мыслях»): мини-диалог внутри блока мыслей.
+ * Обмен хранится в необязательном поле ``thinkingThread`` модельного чанка;
+ * ответы модели бэкенд всегда генерирует в Блиц-режиме (1–2 предложения).
+ */
+function ThinkingThreadPanel({
+  chunk,
+  chatId,
+}: {
+  chunk: Chunk | undefined;
+  chatId: string;
+}) {
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const generating = useAppStore((state) => state.generating);
+  const sendThinkingThread = useAppStore((state) => state.sendThinkingThread);
+  const resumeThinkingThread = useAppStore((state) => state.resumeThinkingThread);
+
+  const thread = chunk?.thinkingThread;
+  const messages = Array.isArray(thread?.messages) ? thread!.messages : [];
+  const resumed = Boolean(thread?.resumed);
+  const hasModelAnswer = messages.some((item) => item.role === "model");
+
+  const submit = async () => {
+    const text = draft.trim();
+    if (!text || busy) return;
+    setBusy(true);
+    try {
+      await sendThinkingThread(text);
+      setDraft("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-3 rounded-xl border border-sky-300/15 bg-sky-400/[0.04] px-3 py-2.5">
+      <div className="mb-2 flex items-center gap-2">
+        <MessageSquarePlus size={13} className="flex-none text-sky-300" />
+        <span className="text-[11px] font-medium text-sky-100">Обсудить в мыслях</span>
+        <span className="badge border-sky-300/15 bg-sky-300/[0.06] text-sky-200/70">
+          блиц · 1–2 предложения
+        </span>
+      </div>
+
+      {messages.length ? (
+        <div className="mb-2 space-y-2">
+          {messages.map((item, index) => (
+            <div
+              key={index}
+              className={clsx(
+                "rounded-lg border px-2.5 py-1.5 text-[12px] leading-relaxed",
+                item.role === "user"
+                  ? "ml-6 border-[#293b63]/70 bg-[#101a31]/70 text-ink-200"
+                  : "mr-6 border-violet-300/15 bg-violet-400/[0.05] text-ink-300/90",
+              )}
+            >
+              <div className="mb-0.5 text-[9px] uppercase tracking-wider text-ink-500">
+                {item.role === "user" ? "Вы" : "Модель"}
+                {item.createTime ? ` · ${formatDateTime(item.createTime)}` : ""}
+              </div>
+              {item.role === "model" ? (
+                <MarkdownView compact>{item.text}</MarkdownView>
+              ) : (
+                <span className="whitespace-pre-wrap">{item.text}</span>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="mb-2 text-[10.5px] leading-relaxed text-ink-500">
+          Задайте уточняющий вопрос — модель ответит кратко, не прерывая основную задачу.
+          Трейл обсуждения не засоряет ленту чата.
+        </div>
+      )}
+
+      <div className="flex items-center gap-2">
+        <input
+          className="field h-8 flex-1 px-2.5 py-1 text-[12px]"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              void submit();
+            }
+          }}
+          placeholder="Вопрос в мыслях…"
+          disabled={busy}
+        />
+        <button
+          type="button"
+          className="btn h-8 px-2.5 text-[11px]"
+          onClick={() => void submit()}
+          disabled={busy || !draft.trim()}
+          title="Спросить в мыслях (блиц-ответ модели)"
+        >
+          {busy ? <span className="typing-dot" /> : <Send size={12} />}
+          Спросить
+        </button>
+      </div>
+
+      {hasModelAnswer && !resumed ? (
+        <button
+          type="button"
+          className="btn btn-primary mt-2 h-8 w-full text-[11.5px]"
+          onClick={() => void resumeThinkingThread()}
+          disabled={generating || busy}
+          title="Итоги мини-обсуждения уйдут модели, и она завершит основную задачу"
+        >
+          <Play size={12} />
+          Продолжить основную задачу
+        </button>
+      ) : null}
+      {resumed ? (
+        <div className="mt-2 text-[10px] text-ink-500">
+          Обсуждение учтено — основная задача продолжена.
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export default function ThinkingBlock({ turn, chatId }: ThinkingBlockProps) {
   const [open, setOpen] = useState(false);
   const [deleting, setDeleting] = useState<number | null>(null);
   const deleteFrames = useAppStore((state) => state.deleteFrames);
@@ -108,6 +232,11 @@ export default function ThinkingBlock({ turn }: ThinkingBlockProps) {
           <div className="mt-3 text-[10px] leading-relaxed text-ink-500">
             Мысли не отправляются в контекст локальной модели.
           </div>
+          {/* Этап 2: мини-обсуждение в мыслях (Thinking Thread) */}
+          <ThinkingThreadPanel
+            chunk={turn.chunks.find((entry) => entry.index === turn.mainIndex)?.chunk}
+            chatId={chatId}
+          />
         </div>
       ) : null}
 

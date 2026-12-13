@@ -168,7 +168,11 @@ interface AppState {
   regenerateFrom: (startIndex: number, options?: { useGlobalMemory?: boolean }) => Promise<void>;
   stopGeneration: () => void;
   /** Мягкое прерывание генерации (steering): сохранить частичный результат, добавить инструкцию и продолжить. */
-  steerGeneration: (text: string) => Promise<void>;
+  steerGeneration: (text: string, forceAnswer?: boolean) => Promise<void>;
+  /** Этап 2: мини-обсуждение в мыслях (Thinking Thread) — блиц-вопрос без продолжения основной генерации. */
+  sendThinkingThread: (text: string) => Promise<void>;
+  /** Этап 2: «▶ Продолжить основную задачу» после мини-обсуждения. */
+  resumeThinkingThread: () => Promise<void>;
   refreshActive: () => Promise<void>;
 }
 
@@ -1309,6 +1313,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
         removedCount: 0,
         search: null,
         pythonRuns: [],
+        searchEnabled: false,
       },
     });
 
@@ -1332,6 +1337,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
                       model: event.model,
                       removedCount: event.removedCount,
                       startedAt: Date.parse(event.startedAt) || state.streaming.startedAt,
+                      // Этап 2: плашка «Ищу в сети…» только если поиск реально включён.
+                      searchEnabled: Boolean(event.searchEnabled),
                     }
                   : null,
               }));
@@ -1522,7 +1529,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
   },
 
-  steerGeneration: async (text) => {
+  steerGeneration: async (text, forceAnswer = false) => {
     const instruction = (text ?? "").trim();
     if (!instruction) return;
     const chatId = get().activeId;
@@ -1530,7 +1537,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
     try {
       // Бэкенд прерывает активный SSE-поток, сохраняет частичный <think> + Python-шаги
       // и дописывает инструкцию коррекции как пользовательское сообщение.
-      await api.steerChat(chatId, instruction);
+      // forceAnswer (чипс «⚡ Хватит думать…»): следующий запуск — без размышлений.
+      await api.steerChat(chatId, instruction, forceAnswer);
     } catch (error) {
       set({ error: `Не удалось прервать генерацию: ${errorMessage(error)}` });
       return;
@@ -1555,6 +1563,64 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const lastUser = findLastUserIndex(chunks);
     if (lastUser === null) {
       set({ notice: "Генерация прервана, но инструкция пользователя не найдена" });
+      return;
+    }
+    await get().regenerateFrom(lastUser);
+  },
+
+  sendThinkingThread: async (text) => {
+    const question = (text ?? "").trim();
+    if (!question) return;
+    const chatId = get().activeId;
+    if (!chatId) return;
+    const wasGenerating = get().generating;
+    try {
+      // Бэкенд ставит активную генерацию на паузу (частичные мысли + Python-шаги
+      // сохраняются), генерирует блиц-ответ и пишет обмен в thinkingThread чанка.
+      await api.thinkingThread(chatId, question);
+    } catch (error) {
+      set({ error: `Не удалось обсудить в мыслях: ${errorMessage(error)}` });
+      return;
+    }
+    if (wasGenerating) {
+      // Инвалидируем приостановленный поток: его коллбэки больше не применяются.
+      streamSeq += 1;
+      if (activeAbort) {
+        activeAbort.abort();
+        activeAbort = null;
+      }
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      set({ generating: false, streaming: null, error: null, notice: null });
+    }
+    try {
+      await get().openChat(chatId);
+    } catch {
+      // Перечитать чат не удалось — продолжаем по последним данным в store.
+    }
+  },
+
+  resumeThinkingThread: async () => {
+    const chatId = get().activeId;
+    if (!chatId || get().generating) return;
+    try {
+      // Итог мини-обсуждения уходит user-чанком; продолжаем от него, как после steer.
+      await api.resumeThinkingThread(chatId);
+    } catch (error) {
+      set({ error: `Не удалось продолжить задачу: ${errorMessage(error)}` });
+      return;
+    }
+    try {
+      await get().openChat(chatId);
+    } catch {
+      // Перечитать чат не удалось — продолжаем по последним данным в store.
+    }
+    const chunks = get().doc?.chat.chunkedPrompt?.chunks ?? [];
+    const lastUser = findLastUserIndex(chunks);
+    if (lastUser === null) {
+      set({ notice: "Не найдено сообщение для продолжения основной задачи" });
       return;
     }
     await get().regenerateFrom(lastUser);

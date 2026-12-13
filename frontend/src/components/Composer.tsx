@@ -41,11 +41,13 @@ const PYTHON_BADGE_LABEL: Record<string, string> = {
 // Чипы мягкого прерывания (steering, Шаг 9): клик по одному из них сохраняет
 // частичный результат (think + Python-шаги), дописывает компактную инструкцию
 // коррекции и сразу возобновляет генерацию с учётом накопленного прогресса.
-const STEER_CHIPS: Array<{ label: string; text: string; hint: string }> = [
+// Этап 2: forceAnswer — чипс «Хватит думать…» гасит размышления на следующий запуск.
+const STEER_CHIPS: Array<{ label: string; text: string; hint: string; forceAnswer?: boolean }> = [
   {
     label: "⚡ Хватит думать, отвечай",
     text: "Хватит думать — отвечай сразу.",
-    hint: "Мягко прервать поток: частичный think и Python-шаги сохраняются, генерация сразу продолжается прямым ответом",
+    hint: "Мягко прервать поток: частичный think и Python-шаги сохраняются, генерация сразу продолжается прямым ответом (размышления выключаются)",
+    forceAnswer: true,
   },
   {
     label: "🐍 Проверь через Python",
@@ -65,6 +67,7 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   const sendMessage = useAppStore((state) => state.sendMessage);
   const stopGeneration = useAppStore((state) => state.stopGeneration);
   const steerGeneration = useAppStore((state) => state.steerGeneration);
+  const sendThinkingThread = useAppStore((state) => state.sendThinkingThread);
   const generating = useAppStore((state) => state.generating);
   const activeId = useAppStore((state) => state.activeId);
   const tokenStats = useAppStore((state) => state.tokenStats);
@@ -82,6 +85,9 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   const [recallMemory, setRecallMemory] = useState(false);
   // Защита от повторного steering, пока первый запрос /steer ещё в полёте.
   const [steering, setSteering] = useState(false);
+  // Этап 2: режим «Обсудить в мыслях» — Enter отправляет вопрос в мини-обсуждение
+  // (блиц-ответ в блоке мыслей), а не инструкцией мягкого прерывания.
+  const [threadMode, setThreadMode] = useState(false);
   const dragCounter = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -92,6 +98,7 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
     setUploadError(null);
     setUploading(0);
     setRecallMemory(false);
+    setThreadMode(false);
   }, [activeId]);
 
   useEffect(() => {
@@ -191,15 +198,23 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
 
   // Мягкое прерывание генерации: инструкция уходит бэкенду, частичный результат
   // сохраняется, затем генерация автоматически продолжается с коррекцией.
-  const steer = async (text: string) => {
+  const steer = async (text: string, forceAnswer = false) => {
     const instruction = text.trim();
     if (!instruction || steering || !generating) return;
     setSteering(true);
     try {
-      await steerGeneration(instruction);
+      await steerGeneration(instruction, forceAnswer);
     } finally {
       setSteering(false);
     }
+  };
+
+  // Этап 2: вопрос в мини-обсуждение мыслей (блиц-ответ, основная генерация на паузе).
+  const askThread = async () => {
+    const question = draftText.trim();
+    if (!question) return;
+    setDraftText("");
+    await sendThinkingThread(question);
   };
 
   return (
@@ -312,11 +327,27 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
                   className="chip py-0.5 text-[10px]"
                   disabled={steering}
                   title={chip.hint}
-                  onClick={() => void steer(chip.text)}
+                  onClick={() => void steer(chip.text, Boolean(chip.forceAnswer))}
                 >
                   {chip.label}
                 </button>
               ))}
+              <button
+                type="button"
+                className={clsx(
+                  "chip py-0.5 text-[10px] transition-colors",
+                  threadMode &&
+                    "!border-sky-300/40 !bg-sky-400/[0.12] text-sky-200",
+                )}
+                onClick={() => setThreadMode((value) => !value)}
+                title={
+                  threadMode
+                    ? "Режим «Обсудить в мыслях» включён: Enter отправит вопрос в мини-обсуждение (блиц-ответ), основная генерация встанет на паузу. Нажмите, чтобы выключить"
+                    : "Обсудить в мыслях: вопрос уйдёт в мини-трейл внутри блока мыслей (блиц-ответ 1–2 предложения), не засоряя ленту чата"
+                }
+              >
+                💬 Обсудить в мыслях
+              </button>
             </div>
           ) : null}
 
@@ -326,7 +357,9 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
               className="block max-h-[220px] min-h-[48px] w-full resize-none overflow-y-auto bg-transparent px-3.5 pb-1 pr-11 pt-3 text-[13.5px] leading-relaxed text-ink-100 outline-none placeholder:text-ink-500"
               placeholder={
                 generating
-                  ? "Модель отвечает… Enter — мягко остановить и скорректировать (нужен текст)"
+                  ? threadMode
+                    ? "Вопрос в мыслях… Enter — спросить в мини-обсуждении (блиц-ответ)"
+                    : "Модель отвечает… Enter — мягко остановить и скорректировать (нужен текст)"
                   : "Спросите модель…  Enter — отправить, Shift+Enter — новая строка"
               }
               value={draftText}
@@ -335,6 +368,11 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   if (generating) {
+                    // Этап 2: режим «Обсудить в мыслях» — вопрос в мини-трейл мыслей.
+                    if (threadMode) {
+                      void askThread();
+                      return;
+                    }
                     // Мягкое прерывание: текст в поле = инструкция коррекции.
                     if (draftText.trim()) void steer(draftText);
                     return;
