@@ -6,6 +6,7 @@ import type {
   CompactionRecord,
   DeviceRecord,
   GenerateEvent,
+  HarnessSettings,
   LocalApiSettings,
   ModelInfo,
   PythonMode,
@@ -250,6 +251,22 @@ export const api = {
   deleteDevice(deviceId: string): Promise<{ ok: boolean; deviceId: string }> {
     return request(`/auth/devices/${encodeURIComponent(deviceId)}`, {
       method: "DELETE",
+    });
+  },
+
+  // ─── CLI-агент (Харнес): настройки строго для локального ПК / доверенного ──
+  // Бэкенд отдаёт их отдельным /api/settings/harness (403 TRUSTED_ONLY гостю);
+  // в общем GET /api/settings этих ключей намеренно нет.
+  getHarnessSettings(): Promise<HarnessSettings> {
+    return request(`/settings/harness`);
+  },
+
+  saveHarnessSettings(
+    payload: Partial<HarnessSettings>,
+  ): Promise<HarnessSettings> {
+    return request(`/settings/harness`, {
+      method: "POST",
+      body: JSON.stringify(payload),
     });
   },
 

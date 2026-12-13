@@ -33,7 +33,7 @@ import clsx from "clsx";
 import { api, extractErrorMessage } from "../lib/api";
 import { useAppStore, useLocalSettings } from "../store/useAppStore";
 import { formatNumber } from "../lib/format";
-import type { AuthStatus, DeviceRecord, PythonMode, ResponseVerbosity, SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
+import type { AuthStatus, DeviceRecord, HarnessPreset, HarnessSettings, PythonMode, ResponseVerbosity, SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
 import CompactionModal from "./CompactionModal";
 import FolderBrowserModal from "./FolderBrowserModal";
 import Modal from "./Modal";
@@ -117,6 +117,15 @@ const SEARCH_PROVIDER_OPTIONS: Array<{ value: SearchProvider; label: string }> =
 ];
 
 const DEFAULT_SEARXNG_URL = "http://localhost:8888";
+
+// Пресеты CLI-агента (Харнес): готовая команда или произвольная своя.
+// {prompt} в шаблоне заменяется текстом сообщения при запуске.
+const HARNESS_PRESET_OPTIONS: Array<{ value: HarnessPreset; label: string; hint: string }> = [
+  { value: "opencode", label: "opencode", hint: 'opencode run "{prompt}"' },
+  { value: "claude", label: "claude", hint: 'claude -p "{prompt}"' },
+  { value: "gemini", label: "gemini", hint: 'gemini -p "{prompt}"' },
+  { value: "custom", label: "custom", hint: "Произвольная команда с подстановкой {prompt}" },
+];
 
 function Section({
   title,
@@ -254,6 +263,12 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [deviceActionId, setDeviceActionId] = useState<string | null>(null);
 
+  // CLI-агент (Харнес): настройки видны и редактируются только при
+  // isLocal || isTrusted (тот же гейт, что и у секции сетевого доступа).
+  const [harness, setHarness] = useState<HarnessSettings | null>(null);
+  const [harnessCmdDraft, setHarnessCmdDraft] = useState("");
+  const [harnessSaving, setHarnessSaving] = useState(false);
+
   const canManageDevices = Boolean(authStatus?.isLocal || authStatus?.isTrusted);
 
   const refreshDevices = async () => {
@@ -279,6 +294,50 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   useEffect(() => {
     void refreshDevices();
   }, []);
+
+  // Настройки CLI-агента подгружаем только для локального ПК / доверенного:
+  // гость получит 403 TRUSTED_ONLY, а блок ему не показывается.
+  useEffect(() => {
+    if (!canManageDevices) return;
+    let cancelled = false;
+    api
+      .getHarnessSettings()
+      .then((value) => {
+        if (cancelled) return;
+        setHarness(value);
+        setHarnessCmdDraft(value.harnessCustomCmd);
+      })
+      .catch(() => {
+        // Панель настроек не должна падать из-за настроек харнеса.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canManageDevices]);
+
+  const saveHarness = async (partial: Partial<HarnessSettings>) => {
+    if (!harness || harnessSaving) return;
+    setHarnessSaving(true);
+    try {
+      const next = await api.saveHarnessSettings({ ...harness, ...partial });
+      setHarness(next);
+      setHarnessCmdDraft(next.harnessCustomCmd);
+      setNotice("Настройки CLI-агента сохранены");
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setHarnessSaving(false);
+    }
+  };
+
+  const commitHarnessCmd = () => {
+    const value = harnessCmdDraft.trim();
+    if (!harness || !value || value === harness.harnessCustomCmd) {
+      if (harness) setHarnessCmdDraft(harness.harnessCustomCmd);
+      return;
+    }
+    void saveHarness({ harnessCustomCmd: value });
+  };
 
   const applyWorkspaceDir = async (dir: string) => {
     if (!activeId) return;
@@ -1817,6 +1876,98 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   Доверять устройства можно только с локального ПК или доверенного устройства.
                 </div>
               ) : null}
+            </div>
+
+            {/* CLI-агент (Харнес): пресет команды, кастомная команда и тумблер
+                видимого терминала. Блок внутри админской секции — виден только
+                локальному ПК / доверенному устройству. */}
+            <div className="rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-ink-200">
+                <Terminal size={11} className="text-amber-300" />
+                CLI-агент (Харнес)
+                {harnessSaving ? (
+                  <Loader2 size={10} className="ml-auto animate-spin text-ink-500" />
+                ) : null}
+              </div>
+              <div className="mt-0.5 text-[9px] leading-relaxed text-ink-500">
+                Команда запускается в рабочей папке чата. Оригинальные чаты
+                Google AI Studio не затрагиваются.
+              </div>
+
+              <div className="mt-2">
+                <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                  Пресет
+                </label>
+                <div className="flex flex-wrap gap-1">
+                  {HARNESS_PRESET_OPTIONS.map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      title={option.hint}
+                      className={clsx("chip py-0.5 text-[9.5px]", {
+                        "border-amber-300/45 bg-amber-400/15 text-amber-100":
+                          harness?.harnessPreset === option.value,
+                      })}
+                      onClick={() => void saveHarness({ harnessPreset: option.value })}
+                      disabled={harnessSaving}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {harness?.harnessPreset === "custom" ? (
+                <div className="mt-2">
+                  <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                    Кастомная команда
+                  </label>
+                  <input
+                    className="field font-mono text-[11px]"
+                    value={harnessCmdDraft}
+                    onChange={(event) => setHarnessCmdDraft(event.target.value)}
+                    onBlur={commitHarnessCmd}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        event.currentTarget.blur();
+                      }
+                    }}
+                    placeholder='opencode run "{prompt}"'
+                    spellCheck={false}
+                    disabled={harnessSaving}
+                  />
+                  <div className="mt-1 text-[9px] text-ink-600">
+                    {"{prompt}"} заменяется текстом сообщения при запуске.
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="mt-2 flex items-center gap-3 rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 text-[10.5px] text-ink-200">
+                    <Terminal size={11} className="text-ink-400" />
+                    Открывать окно терминала на ПК
+                  </div>
+                  <div className="mt-0.5 text-[9px] text-ink-500">
+                    Команда выполнится в видимом окне PowerShell; вывод
+                    дублируется в лог и читается в реальном времени.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="toggle"
+                  data-on={harness?.harnessShowTerminal ?? false}
+                  onClick={() =>
+                    void saveHarness({
+                      harnessShowTerminal: !(harness?.harnessShowTerminal ?? false),
+                    })
+                  }
+                  disabled={harnessSaving}
+                  role="switch"
+                  aria-checked={harness?.harnessShowTerminal ?? false}
+                />
+              </div>
             </div>
           </div>
         </Section>

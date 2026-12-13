@@ -102,6 +102,18 @@ DEFAULT_SEARCH_PROVIDER = "ddgs"
 SEARCH_MODES = ("auto", "always", "deep")
 DEFAULT_SEARCH_MODE = "auto"
 
+# CLI-агент (Харнес): внешний командный агент (opencode / claude / gemini /
+# custom), запускаемый в рабочей папке чата. Настройки видны и редактируются
+# ТОЛЬКО локальным ПК или доверенным устройством (is_local or is_trusted).
+HARNESS_PRESETS = ("opencode", "claude", "gemini", "custom")
+DEFAULT_HARNESS_PRESET = "opencode"
+HARNESS_PRESET_COMMANDS: dict[str, str] = {
+    "opencode": 'opencode run "{prompt}"',
+    "claude": 'claude -p "{prompt}"',
+    "gemini": 'gemini -p "{prompt}"',
+}
+DEFAULT_HARNESS_CUSTOM_CMD = 'opencode run "{prompt}"'
+
 # Deep Research: адаптивная многораундовая проверка фактов (аналог Perplexity).
 # Раунд 1 — широкие запросы (до SEARCH_DEEP_ROUND1_QUERIES); раунд 2 — уточнения
 # по найденному (всегда); раунд 3 — только при противоречиях/пробелах в фактах.
@@ -144,6 +156,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Журнал устройств, входивших по PIN: {deviceId, ip, userAgent, name,
     # lastLogin, trusted, isLocal}. Обновляется при каждом /api/auth/verify.
     "devices": [],
+    # CLI-агент (Харнес): пресет команды, кастомная команда и тумблер
+    # «открывать окно терминала на ПК». Просмотр/изменение — только через
+    # /api/settings/harness (строго is_local or is_trusted); в общий
+    # public_settings эти ключи не попадают.
+    "harnessPreset": DEFAULT_HARNESS_PRESET,
+    "harnessCustomCmd": DEFAULT_HARNESS_CUSTOM_CMD,
+    "harnessShowTerminal": False,
 }
 
 DEFAULT_CHAT_RUN_SETTINGS: dict[str, Any] = {
@@ -201,6 +220,14 @@ def load_settings() -> dict[str, Any]:
     )
     mode = str(settings.get("searchMode") or "").strip().lower()
     settings["searchMode"] = mode if mode in SEARCH_MODES else DEFAULT_SEARCH_MODE
+    # CLI-агент (Харнес): валидация пресета и дефолты кастомной команды.
+    preset = str(settings.get("harnessPreset") or "").strip().lower()
+    settings["harnessPreset"] = (
+        preset if preset in HARNESS_PRESETS else DEFAULT_HARNESS_PRESET
+    )
+    custom_cmd = str(settings.get("harnessCustomCmd") or "").strip()
+    settings["harnessCustomCmd"] = custom_cmd or DEFAULT_HARNESS_CUSTOM_CMD
+    settings["harnessShowTerminal"] = bool(settings.get("harnessShowTerminal", False))
     return settings
 
 
@@ -225,6 +252,11 @@ def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
     # PIN сетевого доступа наружу не отдаём — только признак «PIN задан».
     result["networkPin"] = ""
     result["hasNetworkPin"] = bool(str(settings.get("networkPin") or "").strip())
+    # Настройки CLI-агента (Харнес) в общий /api/settings не отдаём: их
+    # просмотр и изменение доступны строго через /api/settings/harness
+    # (только локальный ПК или доверенное устройство).
+    for key in ("harnessPreset", "harnessCustomCmd", "harnessShowTerminal"):
+        result.pop(key, None)
     return result
 
 

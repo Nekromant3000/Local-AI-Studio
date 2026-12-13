@@ -365,6 +365,18 @@ export interface AppSettings extends LocalApiSettings {
   hasNetworkPin?: boolean;
 }
 
+/** Пресет CLI-агента (Харнес): готовая команда или произвольная своя. */
+export type HarnessPreset = "opencode" | "claude" | "gemini" | "custom";
+
+/** Настройки CLI-агента (Харнес). Доступны строго локальному ПК или
+ *  доверенному устройству: отдельный /api/settings/harness, в общем
+ *  /api/settings эти ключи не отдаются. */
+export interface HarnessSettings {
+  harnessPreset: HarnessPreset;
+  harnessCustomCmd: string;
+  harnessShowTerminal: boolean;
+}
+
 /** GET /api/auth/status — состояние PIN-доступа для нелокальных клиентов. */
 export interface AuthStatus {
   isLocal: boolean;

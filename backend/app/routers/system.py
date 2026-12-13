@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -18,6 +18,9 @@ from ..attachments import get_attachment_bytes, is_docx_attachment, is_text_atta
 from ..config import (
     CHAT_DIR,
     ChatDirError,
+    DEFAULT_HARNESS_CUSTOM_CMD,
+    DEFAULT_HARNESS_PRESET,
+    HARNESS_PRESETS,
     SEARCH_MODES,
     SEARCH_PROVIDERS,
     normalize_thinking_level,
@@ -26,6 +29,7 @@ from ..config import (
     save_settings,
     set_chat_dir,
 )
+from .auth import auth_state
 from ..docx import docx_bytes_to_markdown
 from ..llm import MAX_TEXT_ATTACHMENT_CHARS, normalize_verbosity
 from ..python_executor import (
@@ -183,6 +187,72 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
 
     saved = save_settings(current)
     return {"settings": public_settings(saved), "chatDir": str(CHAT_DIR)}
+
+
+# ─── CLI-агент (Харнес): настройки строго для локального ПК / доверенных ────
+
+
+class HarnessSettingsBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    harnessPreset: str | None = None
+    harnessCustomCmd: str | None = None
+    harnessShowTerminal: bool | None = None
+
+
+def _require_trusted(request: Request) -> None:
+    """Настройки CLI-агента видит и меняет ТОЛЬКО локальный ПК или доверенное
+    устройство (is_local or is_trusted); гость получает 403 TRUSTED_ONLY."""
+    state = auth_state(request)
+    if not (state["isLocal"] or state["isTrusted"]):
+        raise HTTPException(403, "TRUSTED_ONLY")
+
+
+def _harness_snapshot(settings: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "harnessPreset": str(settings.get("harnessPreset") or DEFAULT_HARNESS_PRESET),
+        "harnessCustomCmd": str(
+            settings.get("harnessCustomCmd") or DEFAULT_HARNESS_CUSTOM_CMD
+        ),
+        "harnessShowTerminal": bool(settings.get("harnessShowTerminal", False)),
+    }
+
+
+@router.get("/settings/harness")
+def get_harness_settings(request: Request) -> dict[str, Any]:
+    """Настройки CLI-агента (Харнес). Только локальный ПК / доверенное
+    устройство: в общий GET /api/settings эти ключи намеренно не входят."""
+    _require_trusted(request)
+    return _harness_snapshot(load_settings())
+
+
+@router.post("/settings/harness")
+def update_harness_settings(
+    payload: HarnessSettingsBody, request: Request
+) -> dict[str, Any]:
+    """Сохраняет harnessPreset / harnessCustomCmd / harnessShowTerminal.
+    Только локальный ПК или доверенное устройство."""
+    _require_trusted(request)
+    current = load_settings()
+    changed = payload.model_dump(exclude_unset=True)
+
+    if changed.get("harnessPreset") is not None:
+        preset = str(changed["harnessPreset"]).strip().lower()
+        if preset not in HARNESS_PRESETS:
+            raise HTTPException(400, "Пресет CLI-агента: opencode | claude | gemini | custom")
+        current["harnessPreset"] = preset
+
+    if changed.get("harnessCustomCmd") is not None:
+        custom = str(changed["harnessCustomCmd"]).strip()
+        if not custom:
+            raise HTTPException(400, "Кастомная команда не может быть пустой")
+        current["harnessCustomCmd"] = custom
+
+    if changed.get("harnessShowTerminal") is not None:
+        current["harnessShowTerminal"] = bool(changed["harnessShowTerminal"])
+
+    saved = save_settings(current)
+    return _harness_snapshot(saved)
 
 
 _FOLDER_PICKER_SCRIPT = """
