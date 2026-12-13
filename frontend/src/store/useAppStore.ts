@@ -171,6 +171,9 @@ interface AppState {
   steerGeneration: (text: string, forceAnswer?: boolean) => Promise<void>;
   /** Этап 2: мини-обсуждение в мыслях (Thinking Thread) — блиц-вопрос без продолжения основной генерации. */
   sendThinkingThread: (text: string) => Promise<void>;
+  /** Фикс гонки: мягкая пауза стрима при включении режима «Обсудить в мыслях» —
+   *  накопленные мысли/контент сохраняются в чанк модели, карточка ответа остаётся. */
+  pauseForThread: () => Promise<void>;
   /** Этап 2: «▶ Продолжить основную задачу» после мини-обсуждения. */
   resumeThinkingThread: () => Promise<void>;
   refreshActive: () => Promise<void>;
@@ -1568,16 +1571,50 @@ export const useAppStore = create<AppState>()((set, get) => ({
     await get().regenerateFrom(lastUser);
   },
 
+  pauseForThread: async () => {
+    const chatId = get().activeId;
+    if (!chatId || !get().generating) return;
+    try {
+      // Бэкенд ставит активный стрим на паузу: накопленные <think>/контент
+      // сохраняются в чанк модели (карточка ответа остаётся на экране).
+      await api.pauseThinkingThread(chatId);
+    } catch {
+      // Ошибка паузы не критична: вопрос всё равно уйдёт с partial-буфером.
+    }
+    // Инвалидируем локальный поток: его коллбэки больше не применяются к store.
+    streamSeq += 1;
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    set({ generating: false, streaming: null, error: null, notice: null });
+    try {
+      await get().openChat(chatId);
+    } catch {
+      // Перечитать чат не удалось — продолжаем по последним данным в store.
+    }
+  },
+
   sendThinkingThread: async (text) => {
     const question = (text ?? "").trim();
     if (!question) return;
     const chatId = get().activeId;
     if (!chatId) return;
     const wasGenerating = get().generating;
+    // Фикс гонки: если стрим ещё не успел сохраниться в JSON, передаём
+    // накопленный частичный ответ — бэкенд материализует его в чанк модели.
+    const streaming = get().streaming;
     try {
       // Бэкенд ставит активную генерацию на паузу (частичные мысли + Python-шаги
       // сохраняются), генерирует блиц-ответ и пишет обмен в thinkingThread чанка.
-      await api.thinkingThread(chatId, question);
+      await api.thinkingThread(chatId, question, {
+        thinking: streaming?.reasoning ?? "",
+        content: streaming?.content ?? "",
+      });
     } catch (error) {
       set({ error: `Не удалось обсудить в мыслях: ${errorMessage(error)}` });
       return;

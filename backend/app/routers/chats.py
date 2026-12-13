@@ -132,6 +132,13 @@ class _ActiveStream:
         self.cancel = False
         self.correction = ""
         self.partial_done = asyncio.Event()
+        # Живые буферы накопленного ответа: единый источник правды для цикла SSE
+        # и для /thinking-thread (+ /thinking-thread/pause): если отменённый поток
+        # ещё не успел сохранить частичный чанк в JSON, эндпоинты материализуют
+        # буфер сами вместо ошибки «Пока нечего обсуждать» (фикс гонки).
+        self.buffer_reasoning: list[str] = []
+        self.buffer_content: list[str] = []
+        self.buffer_runs: list[dict[str, Any]] = []
 
 
 # Реестр активных генераций по chat_id (в памяти процесса).
@@ -931,9 +938,8 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
         steered = False
         # Накопление частичного ответа для steering: обрываем поток по флагу
         # cancel и сохраняем уже сгенерированные <think> + выполненные Python-шаги.
-        steer_reasoning_parts: list[str] = []
-        steer_content_parts: list[str] = []
-        steer_runs: list[dict[str, Any]] = []
+        # Буферы живут в active_stream — их может прочитать /thinking-thread,
+        # если отменённый поток ещё не успел сохранить чанк на диск (гонка).
         try:
             async for event in iter_completion_with_python(
                 base_url=settings.baseUrl,
@@ -952,11 +958,11 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             ):
                 etype = str(event.get("type") or "")
                 if etype == "content_delta":
-                    steer_content_parts.append(str(event.get("text") or ""))
+                    active_stream.buffer_content.append(str(event.get("text") or ""))
                 elif etype == "reasoning_delta":
-                    steer_reasoning_parts.append(str(event.get("text") or ""))
+                    active_stream.buffer_reasoning.append(str(event.get("text") or ""))
                 elif etype == "python_result":
-                    steer_runs.append(
+                    active_stream.buffer_runs.append(
                         {
                             key: value
                             for key, value in event.items()
@@ -1030,8 +1036,9 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
 
         # --- Мягкое прерывание (steering): сохраняем частичный результат ---
         if steered:
-            steer_reasoning = "".join(steer_reasoning_parts).strip()
-            steer_content = _strip_python_blocks("".join(steer_content_parts))
+            steer_reasoning = "".join(active_stream.buffer_reasoning).strip()
+            steer_content = _strip_python_blocks("".join(active_stream.buffer_content))
+            steer_runs = list(active_stream.buffer_runs)
             saved_partial = False
             # Этап 2: сохраняем и Python-шаги, даже если текста ещё нет.
             if steer_reasoning or steer_content or steer_runs:
@@ -1203,6 +1210,10 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             async for chunk in event_stream():
                 yield chunk
         finally:
+            # Поток завершился по любой причине (done/error/steered/обрыв):
+            # /thinking-thread и /steer больше не будут ждать partial_done
+            # впустую, если генерация уже закончилась без сохранения partial.
+            active_stream.partial_done.set()
             if _ACTIVE_STREAMS.get(chat_id) is active_stream:
                 del _ACTIVE_STREAMS[chat_id]
 
@@ -1288,6 +1299,11 @@ class ThinkingThreadBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     text: str
+    # Фикс гонки: клиент может передать накопленный частичный ответ стрима,
+    # который ещё не успел сохраниться в JSON чата (поток отменён, буфер
+    # сбрасывается). Бэкенд материализует его в чанк модели вместо 409.
+    partialThinking: str = ""
+    partialContent: str = ""
 
 
 def _find_thread_chunk(chunks: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1296,6 +1312,61 @@ def _find_thread_chunk(chunks: list[dict[str, Any]]) -> dict[str, Any] | None:
         if isinstance(chunk, dict) and chunk.get("role") == "model" and not chunk.get("isThought"):
             return chunk
     return None
+
+
+async def _materialize_partial_model_chunk(
+    chat_id: str,
+    raw: dict[str, Any],
+    reasoning: str,
+    content: str,
+    runs: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Фикс гонки: материализует буфер стрима в чанк модели на диске.
+
+    Если в JSON чата ещё нет модельного ответа (отменённый стрим не успел
+    сохранить частичный чанк), собираем чанки из накопленных <think>/контента
+    и сохраняем документ. Возвращает обновлённый список чанков или None,
+    если материализовать нечего (или носитель уже есть).
+    """
+    chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
+    chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
+    if _find_thread_chunk(chunks) is not None:
+        return None
+    reasoning = (reasoning or "").strip()
+    content = _strip_python_blocks(content or "").strip()
+    if not reasoning and not content and not runs:
+        return None
+    now = utc_now_iso()
+    partial_chunks = make_generated_chunks(
+        reasoning,
+        content,
+        started_at=now,
+        finished_at=now,
+        finish_reason="STOP",
+        python_runs=runs or None,
+        steered=True,
+    )
+    # Накапливались только мысли — добавляем пустой контент-чанк: носителем
+    # thinkingThread должен быть модельный чанк без isThought.
+    if not any(
+        isinstance(item, dict) and item.get("role") == "model" and not item.get("isThought")
+        for item in partial_chunks
+    ):
+        partial_chunks.append(
+            {
+                "text": "",
+                "role": "model",
+                "finishReason": "STOP",
+                "tokenCount": 0,
+                "parts": [{"text": ""}],
+                "createTime": now,
+                "steered": True,
+            }
+        )
+    chunked["chunks"] = chunks + partial_chunks
+    raw["chunkedPrompt"] = chunked
+    await run_in_threadpool(gas_store.save_document, chat_id, raw)
+    return chunked["chunks"]
 
 
 @router.post("/{chat_id}/thinking-thread")
@@ -1322,6 +1393,23 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
         chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
         chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
         target = _find_thread_chunk(chunks)
+        if target is None:
+            # Фикс гонки: отменённый стрим ещё не успел сохранить частичный
+            # ответ в JSON. Материализуем буфер (серверный или переданный
+            # клиентом partialThinking/partialContent) в чанк модели.
+            reasoning = "".join(active.buffer_reasoning) if active is not None else ""
+            content = "".join(active.buffer_content) if active is not None else ""
+            runs = list(active.buffer_runs) if active is not None else []
+            if not reasoning.strip():
+                reasoning = payload.partialThinking or ""
+            if not content.strip():
+                content = payload.partialContent or ""
+            materialized = await _materialize_partial_model_chunk(
+                chat_id, raw, reasoning, content, runs or None
+            )
+            if materialized is not None:
+                chunks = materialized
+                target = _find_thread_chunk(chunks)
         if target is None:
             raise HTTPException(409, "Пока нечего обсуждать: в чате нет ответа модели")
         settings = _merged_settings(raw)
@@ -1369,6 +1457,24 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
         thread["messages"] = thread_messages
         thread["updatedAt"] = utc_now_iso()
         thread["resumed"] = False
+        # Пока шёл блиц-ответ, поток мог успеть сохранить свой частичный чанк:
+        # перечитываем JSON и цепляем тред к актуальному носителю, чтобы не
+        # перезаписать сохранение стрима устаревшей копией чанков.
+        fresh = await run_in_threadpool(gas_store.load_raw, chat_id)
+        fresh_chunked = (
+            fresh.get("chunkedPrompt") if isinstance(fresh.get("chunkedPrompt"), dict) else {}
+        )
+        fresh_chunks = (
+            fresh_chunked.get("chunks")
+            if isinstance(fresh_chunked.get("chunks"), list)
+            else []
+        )
+        fresh_target = _find_thread_chunk(fresh_chunks)
+        if fresh_target is not None:
+            raw = fresh
+            chunked = fresh_chunked
+            chunks = fresh_chunks
+            target = fresh_target
         chunked["chunks"] = chunks
         raw["chunkedPrompt"] = chunked
         doc = await run_in_threadpool(gas_store.save_document, chat_id, raw)
@@ -1384,6 +1490,40 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
         "revision": doc["revision"],
         "thread": thread,
     }
+
+
+@router.post("/{chat_id}/thinking-thread/pause")
+async def pause_thinking_thread(chat_id: str) -> dict[str, Any]:
+    """Мягкая пауза генерации при включении режима «Обсудить в мыслях».
+
+    Выставляет cancel-флаг активной генерации и ждёт сохранения накопленных
+    <think>/контента в JSON чата (как steer/thinking-thread). Если поток не успел
+    сохраниться (например, прерван на этапе веб-поиска), материализуем его
+    буфер в чанк модели — карточка ответа остаётся на экране, поток замирает,
+    и пользователь может дочитать мысль и напечатать вопрос.
+    """
+    active = _ACTIVE_STREAMS.get(chat_id)
+    if active is None:
+        return {"ok": True, "paused": False}
+    active.cancel = True
+    try:
+        await asyncio.wait_for(active.partial_done.wait(), timeout=30)
+    except (asyncio.TimeoutError, TimeoutError):
+        # Поток не успел сохраниться — материализуем буфер сами ниже.
+        pass
+    try:
+        raw = await run_in_threadpool(gas_store.load_raw, chat_id)
+        await _materialize_partial_model_chunk(
+            chat_id,
+            raw,
+            "".join(active.buffer_reasoning),
+            "".join(active.buffer_content),
+            list(active.buffer_runs) or None,
+        )
+    except Exception:
+        # Пауза не должна падать: вопрос всё равно уйдёт с partial-буфером.
+        pass
+    return {"ok": True, "paused": True}
 
 
 @router.post("/{chat_id}/thinking-thread/resume")

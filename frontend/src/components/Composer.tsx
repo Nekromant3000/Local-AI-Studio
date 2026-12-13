@@ -68,6 +68,7 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   const stopGeneration = useAppStore((state) => state.stopGeneration);
   const steerGeneration = useAppStore((state) => state.steerGeneration);
   const sendThinkingThread = useAppStore((state) => state.sendThinkingThread);
+  const pauseForThread = useAppStore((state) => state.pauseForThread);
   const generating = useAppStore((state) => state.generating);
   const activeId = useAppStore((state) => state.activeId);
   const tokenStats = useAppStore((state) => state.tokenStats);
@@ -339,11 +340,19 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
                   threadMode &&
                     "!border-sky-300/40 !bg-sky-400/[0.12] text-sky-200",
                 )}
-                onClick={() => setThreadMode((value) => !value)}
+                onClick={() => {
+                  const next = !threadMode;
+                  setThreadMode(next);
+                  // Фикс гонки: при включении режима во время генерации сразу
+                  // ставим стрим на паузу — накопленные мысли/контент
+                  // сохраняются в чанк модели, карточка ответа остаётся,
+                  // и есть время дочитать мысль и напечатать вопрос.
+                  if (next && generating) void pauseForThread();
+                }}
                 title={
                   threadMode
                     ? "Режим «Обсудить в мыслях» включён: Enter отправит вопрос в мини-обсуждение (блиц-ответ), основная генерация встанет на паузу. Нажмите, чтобы выключить"
-                    : "Обсудить в мыслях: вопрос уйдёт в мини-трейл внутри блока мыслей (блиц-ответ 1–2 предложения), не засоряя ленту чата"
+                    : "Обсудить в мыслях: вопрос уйдёт в мини-трейл внутри блока мыслей (блиц-ответ 1–2 предложения), не засоряя ленту чата. Во время генерации поток сразу встанет на паузу, а накопленные мысли сохранятся"
                 }
               >
                 💬 Обсудить в мыслях

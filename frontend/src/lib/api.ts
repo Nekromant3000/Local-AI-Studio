@@ -185,14 +185,29 @@ export const api = {
     });
   },
 
-  /** Этап 2: мини-обсуждение в мыслях (Thinking Thread) — блиц-ответ модели. */
+  /** Этап 2: мини-обсуждение в мыслях (Thinking Thread) — блиц-ответ модели.
+   *  partial: накопленный частичный ответ стрима (фикс гонки — если бэкенд
+   *  ещё не успел сохранить его в JSON чата, он материализует буфер сам). */
   thinkingThread(
     id: string,
     text: string,
+    partial?: { thinking?: string; content?: string },
   ): Promise<{ ok: boolean; id: string; revision: string; thread: import("../types").ThinkingThread }> {
     return request(`/chats/${encodeURIComponent(id)}/thinking-thread`, {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({
+        text,
+        partialThinking: partial?.thinking ?? "",
+        partialContent: partial?.content ?? "",
+      }),
+    });
+  },
+
+  /** Мягкая пауза генерации при включении режима «Обсудить в мыслях»:
+   *  бэкенд сохраняет накопленные мысли/контент в чанк модели, поток замирает. */
+  pauseThinkingThread(id: string): Promise<{ ok: boolean; paused: boolean }> {
+    return request(`/chats/${encodeURIComponent(id)}/thinking-thread/pause`, {
+      method: "POST",
     });
   },
 
