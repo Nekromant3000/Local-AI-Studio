@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Brain, ChevronDown, ChevronRight, MessageSquarePlus, Play, Send, Timer, Trash2 } from "lucide-react";
 import clsx from "clsx";
 import type { Chunk, DisplayTurn } from "../types";
-import { thoughtDuration } from "../lib/frames";
+import { isThought, thoughtDuration } from "../lib/frames";
 import { formatDateTime, formatDuration } from "../lib/format";
 import { useAppStore } from "../store/useAppStore";
 import CopyButton from "./CopyButton";
@@ -146,7 +146,23 @@ function ThinkingThreadPanel({
 }
 
 export default function ThinkingBlock({ turn, chatId }: ThinkingBlockProps) {
-  const [open, setOpen] = useState(false);
+  // Носитель thinkingThread — последний модельный чанк без isThought (то же
+  // правило, что и _find_thread_chunk на бэкенде), а не обязательно mainIndex.
+  const carrierChunk = useMemo(() => {
+    for (let i = turn.chunks.length - 1; i >= 0; i -= 1) {
+      const entry = turn.chunks[i];
+      if (entry.chunk.role === "model" && !isThought(entry.chunk)) return entry.chunk;
+    }
+    return turn.chunks.find((entry) => entry.index === turn.mainIndex)?.chunk;
+  }, [turn]);
+  const hasThreadMessages = Boolean(carrierChunk?.thinkingThread?.messages?.length);
+  const [open, setOpen] = useState(hasThreadMessages);
+  // После обновления стора чата блок с идущим мини-обсуждением раскрывается
+  // автоматически: реплики, поле «Вопрос в мыслях…» и кнопка «Продолжить
+  // основную задачу» не должны пропадать.
+  useEffect(() => {
+    if (hasThreadMessages) setOpen(true);
+  }, [hasThreadMessages]);
   const [deleting, setDeleting] = useState<number | null>(null);
   const deleteFrames = useAppStore((state) => state.deleteFrames);
 
@@ -233,10 +249,7 @@ export default function ThinkingBlock({ turn, chatId }: ThinkingBlockProps) {
             Мысли не отправляются в контекст локальной модели.
           </div>
           {/* Этап 2: мини-обсуждение в мыслях (Thinking Thread) */}
-          <ThinkingThreadPanel
-            chunk={turn.chunks.find((entry) => entry.index === turn.mainIndex)?.chunk}
-            chatId={chatId}
-          />
+          <ThinkingThreadPanel chunk={carrierChunk} chatId={chatId} />
         </div>
       ) : null}
 

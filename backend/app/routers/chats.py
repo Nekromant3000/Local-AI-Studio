@@ -139,6 +139,11 @@ class _ActiveStream:
         self.buffer_reasoning: list[str] = []
         self.buffer_content: list[str] = []
         self.buffer_runs: list[dict[str, Any]] = []
+        # Дедупликация <think> при паузе («Обсудить в мыслях»): если pause уже
+        # материализовал буфер в чанк модели, steered-ветка стрима не должна
+        # перезаписывать ту же мысль вторым чанком (МЫСЛЬ 1 + МЫСЛЬ 2).
+        self.pause_done = asyncio.Event()
+        self.saved_thinking = ""
 
 
 # Реестр активных генераций по chat_id (в памяти процесса).
@@ -1040,31 +1045,56 @@ async def generate(chat_id: str, payload: GenerateBody) -> StreamingResponse:
             steer_content = _strip_python_blocks("".join(active_stream.buffer_content))
             steer_runs = list(active_stream.buffer_runs)
             saved_partial = False
-            # Этап 2: сохраняем и Python-шаги, даже если текста ещё нет.
-            if steer_reasoning or steer_content or steer_runs:
-                try:
-                    partial_chunks = make_generated_chunks(
-                        steer_reasoning,
-                        steer_content,
-                        started_at=started_at,
-                        finished_at=utc_now_iso(),
-                        finish_reason="STOP",
-                        python_runs=steer_runs or None,
-                        steered=True,
-                    )
-                    raw["chunkedPrompt"]["chunks"] = kept + partial_chunks
-                    run_settings = (
-                        raw.get("runSettings")
-                        if isinstance(raw.get("runSettings"), dict)
-                        else {}
-                    )
-                    run_settings["localApi"] = settings.model_dump()
-                    raw["runSettings"] = run_settings
-                    await run_in_threadpool(gas_store.save_document, chat_id, raw)
-                    saved_partial = True
-                except Exception:
-                    # Инструкцию пользователя всё равно добавит POST /steer.
-                    pass
+            if active_stream.pause_done.is_set():
+                # Пауза («Обсудить в мыслях») уже материализовала этот буфер в
+                # чанк модели — повторная запись создала бы дубль  («МЫСЛЬ 1
+                # + МЫСЛЬ 2»). Пропускаем сохранение.
+                saved_partial = True
+            else:
+                # Доп. защита: если в JSON уже сохранена мысль с таким же
+                # текстом (последний ход модели), не дублируем её.
+                if steer_reasoning:
+                    try:
+                        current = await run_in_threadpool(gas_store.load_raw, chat_id)
+                        cur_chunked = (
+                            current.get("chunkedPrompt")
+                            if isinstance(current.get("chunkedPrompt"), dict)
+                            else {}
+                        )
+                        cur_chunks = (
+                            cur_chunked.get("chunks")
+                            if isinstance(cur_chunked.get("chunks"), list)
+                            else []
+                        )
+                        if _last_thought_text(cur_chunks) == steer_reasoning:
+                            steer_reasoning = ""
+                    except Exception:
+                        pass
+                # Этап 2: сохраняем и Python-шаги, даже если текста ещё нет.
+                if steer_reasoning or steer_content or steer_runs:
+                    try:
+                        partial_chunks = make_generated_chunks(
+                            steer_reasoning,
+                            steer_content,
+                            started_at=started_at,
+                            finished_at=utc_now_iso(),
+                            finish_reason="STOP",
+                            python_runs=steer_runs or None,
+                            steered=True,
+                        )
+                        raw["chunkedPrompt"]["chunks"] = kept + partial_chunks
+                        run_settings = (
+                            raw.get("runSettings")
+                            if isinstance(raw.get("runSettings"), dict)
+                            else {}
+                        )
+                        run_settings["localApi"] = settings.model_dump()
+                        raw["runSettings"] = run_settings
+                        await run_in_threadpool(gas_store.save_document, chat_id, raw)
+                        saved_partial = True
+                    except Exception:
+                        # Инструкцию пользователя всё равно добавит POST /steer.
+                        pass
             active_stream.partial_done.set()
             yield _sse({"type": "steered", "saved": saved_partial})
             return
@@ -1306,6 +1336,26 @@ class ThinkingThreadBody(BaseModel):
     partialContent: str = ""
 
 
+def _last_thought_text(chunks: list[dict[str, Any]]) -> str:
+    """Текст последнего сохранённого чанка мысли (isThought).
+
+    Нужен для дедупликации <think> при паузе: если в последнем ходе модели уже
+    сохранена мысль с таким же текстом, второй одинаковый чанк не пишется.
+    """
+    for chunk in reversed(chunks):
+        if not isinstance(chunk, dict) or not chunk.get("isThought"):
+            continue
+        text = str(chunk.get("text") or "")
+        if not text:
+            text = "".join(
+                str(part.get("text") or "")
+                for part in chunk.get("parts") or []
+                if isinstance(part, dict) and part.get("thought")
+            )
+        return text.strip()
+    return ""
+
+
 def _find_thread_chunk(chunks: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Последний модельный чанк без isThought — носитель thinkingThread."""
     for chunk in reversed(chunks):
@@ -1334,6 +1384,10 @@ async def _materialize_partial_model_chunk(
         return None
     reasoning = (reasoning or "").strip()
     content = _strip_python_blocks(content or "").strip()
+    # Дедупликация: если в последнем ходе модели уже сохранена мысль с таким
+    # же текстом, не пишем её второй раз (иначе получим МЫСЛЬ 1 + МЫСЛЬ 2).
+    if reasoning and _last_thought_text(chunks) == reasoning:
+        reasoning = ""
     if not reasoning and not content and not runs:
         return None
     now = utc_now_iso()
@@ -1442,24 +1496,10 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
             model=settings.model,
             messages=messages,
         )
-        now = utc_now_iso()
-        thread = target.get("thinkingThread")
-        if not isinstance(thread, dict):
-            thread = {"messages": []}
-            target["thinkingThread"] = thread
-        thread_messages = (
-            thread.get("messages") if isinstance(thread.get("messages"), list) else []
-        )
-        thread_messages.append({"role": "user", "text": text, "createTime": now})
-        thread_messages.append(
-            {"role": "model", "text": answer, "createTime": utc_now_iso()}
-        )
-        thread["messages"] = thread_messages
-        thread["updatedAt"] = utc_now_iso()
-        thread["resumed"] = False
         # Пока шёл блиц-ответ, поток мог успеть сохранить свой частичный чанк:
-        # перечитываем JSON и цепляем тред к актуальному носителю, чтобы не
-        # перезаписать сохранение стрима устаревшей копией чанков.
+        # перечитываем JSON и цепляем тред к актуальному носителю ЗДЕСЬ, до
+        # записи обмена, чтобы не перезаписать сохранение стрима устаревшей
+        # копией чанков и не потерять вопрос/блиц-ответ.
         fresh = await run_in_threadpool(gas_store.load_raw, chat_id)
         fresh_chunked = (
             fresh.get("chunkedPrompt") if isinstance(fresh.get("chunkedPrompt"), dict) else {}
@@ -1477,6 +1517,21 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
             target = fresh_target
         chunked["chunks"] = chunks
         raw["chunkedPrompt"] = chunked
+        now = utc_now_iso()
+        thread = target.get("thinkingThread")
+        if not isinstance(thread, dict):
+            thread = {"messages": []}
+            target["thinkingThread"] = thread
+        thread_messages = (
+            thread.get("messages") if isinstance(thread.get("messages"), list) else []
+        )
+        thread_messages.append({"role": "user", "text": text, "createTime": now})
+        thread_messages.append(
+            {"role": "model", "text": answer, "createTime": utc_now_iso()}
+        )
+        thread["messages"] = thread_messages
+        thread["updatedAt"] = utc_now_iso()
+        thread["resumed"] = False
         doc = await run_in_threadpool(gas_store.save_document, chat_id, raw)
     except HTTPException:
         raise
@@ -1511,18 +1566,33 @@ async def pause_thinking_thread(chat_id: str) -> dict[str, Any]:
     except (asyncio.TimeoutError, TimeoutError):
         # Поток не успел сохраниться — материализуем буфер сами ниже.
         pass
+    saved = False
     try:
         raw = await run_in_threadpool(gas_store.load_raw, chat_id)
-        await _materialize_partial_model_chunk(
-            chat_id,
-            raw,
-            "".join(active.buffer_reasoning),
-            "".join(active.buffer_content),
-            list(active.buffer_runs) or None,
-        )
+        chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
+        chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
+        if _find_thread_chunk(chunks) is not None:
+            # Поток уже успел сохранить частичный чанк — дубль не нужен.
+            saved = True
+        else:
+            saved = (
+                await _materialize_partial_model_chunk(
+                    chat_id,
+                    raw,
+                    "".join(active.buffer_reasoning),
+                    "".join(active.buffer_content),
+                    list(active.buffer_runs) or None,
+                )
+                is not None
+            )
     except Exception:
         # Пауза не должна падать: вопрос всё равно уйдёт с partial-буфером.
-        pass
+        saved = False
+    if saved:
+        # Буфер уже записан в JSON: steered-ветка стрима не должна перезаписывать
+        # ту же мысль вторым одинаковым чанком (дедупликация «МЫСЛЬ 1 + МЫСЛЬ 2»).
+        active.saved_thinking = "".join(active.buffer_reasoning).strip()
+        active.pause_done.set()
     return {"ok": True, "paused": True}
 
 
