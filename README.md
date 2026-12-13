@@ -70,7 +70,7 @@
 
 ## Quick Start
 
-**Prerequisites:** Windows 10/11, Python 3.10+ (3.12–3.14 tested). Node.js is *not* required — `start.bat` fetches a **portable Node.js** into `.tools\node` when a frontend build is needed (deps auto-installed).
+**Prerequisites:** Windows 10/11 and **Python 3.10+** (3.12–3.14 tested). That's all — `start.bat` is fully self-bootstrapping: on the first run it creates the `backend\.venv` virtual environment, installs every Python dependency from `backend\requirements.txt`, downloads a **portable Node.js** into `.tools\node` (no system Node.js needed) and builds the frontend.
 
 1. **Clone the repository**
 
@@ -79,14 +79,7 @@
    cd Local-AI-Studio
    ```
 
-2. **Create the backend virtualenv (one time)**
-
-   ```bat
-   python -m venv backend\.venv
-   backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-   ```
-
-3. **Point the app at your chat folder** — a folder containing Google AI Studio JSON chats:
+2. **Point the app at your chat folder** *(optional)* — a folder containing Google AI Studio JSON chats:
 
    ```bat
    setx GAS_CHAT_DIR "D:\MyChats\Google AI Studio"
@@ -94,15 +87,15 @@
 
    (or set it in the current session with `set GAS_CHAT_DIR=...`; without it, a built-in default is used)
 
-4. **Launch**
+3. **Launch**
 
    ```bat
    start.bat
    ```
 
-    `start.bat` builds the frontend on first run (using the portable `.tools\node\npm.cmd`), starts the backend, waits for it to come up and opens **http://127.0.0.1:8000** in your default browser. The backend runs in a minimized window — close it to stop the app.
+    On the first run `start.bat` sets everything up automatically (venv + dependencies, portable Node.js, frontend build), then starts the backend, waits for it to come up and opens **http://127.0.0.1:8000** in your default browser. The backend runs in a minimized window — close it to stop the app. Re-running `start.bat` while the server is already up simply opens the browser (no duplicate processes); pass `--rebuild` to force a frontend rebuild.
 
-5. **Connect a local model** — in the right panel, pick a preset (**Strata** `:47831`, **LM Studio** `:1234`, **Ollama** `:11434`, **llama.cpp** `:8080`) or enter any OpenAI-compatible Base URL, then choose a model from the dropdown (fetched live from `/v1/models`; embedding models are hidden automatically).
+4. **Connect a local model** — in the right panel, pick a preset (**Strata** `:47831`, **LM Studio** `:1234`, **Ollama** `:11434`, **llama.cpp** `:8080`) or enter any OpenAI-compatible Base URL, then choose a model from the dropdown (fetched live from `/v1/models`; embedding models are hidden automatically).
 
 ### Configuration
 
