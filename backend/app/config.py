@@ -25,6 +25,7 @@ DATA_DIR = DATA_DIR.resolve()
 
 UPLOAD_DIR = DATA_DIR / "uploads"
 BACKUP_DIR = DATA_DIR / "backups"
+TRASH_DIR = DATA_DIR / "trash"
 THUMB_DIR = DATA_DIR / "thumbnails"
 ATTACHMENTS_DIR = DATA_DIR / "attachments"
 URL_CACHE_DIR = DATA_DIR / "url_cache"
@@ -153,6 +154,7 @@ def ensure_dirs() -> None:
         DATA_DIR,
         UPLOAD_DIR,
         BACKUP_DIR,
+        TRASH_DIR,
         THUMB_DIR,
         ATTACHMENTS_DIR,
         URL_CACHE_DIR,

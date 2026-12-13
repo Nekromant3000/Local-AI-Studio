@@ -231,6 +231,10 @@ async def list_models(base_url: str, api_key: str | None = None) -> list[dict[st
             continue
         if not model_id or model_id in seen:
             continue
+        # Модели эмбеддингов (embed/embedding в ID) — не чат-модели: скрываем
+        # из списка выбора модели в UI.
+        if "embed" in model_id.casefold():
+            continue
         seen.add(model_id)
         # Динамические уровни мышления + флаг нативного xhigh — по id/семейству
         # локальной модели (Strata / LM Studio).

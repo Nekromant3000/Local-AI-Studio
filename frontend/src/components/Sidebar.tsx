@@ -23,6 +23,7 @@ import { api, extractErrorMessage, type MemoryStatus } from "../lib/api";
 import { useAppStore } from "../store/useAppStore";
 import ConfirmDialog from "./ConfirmDialog";
 import Modal from "./Modal";
+import TrashModal from "./TrashModal";
 
 interface SidebarProps {
   onClose?: () => void;
@@ -217,7 +218,22 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
   const [deleting, setDeleting] = useState<ChatSummary | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashCount, setTrashCount] = useState<number | null>(null);
   const newInputRef = useRef<HTMLInputElement>(null);
+
+  const refreshTrashCount = async () => {
+    try {
+      const response = await api.listTrash();
+      setTrashCount(response.count);
+    } catch {
+      // счётчик не критичен: просто скрываем бейдж
+    }
+  };
+
+  useEffect(() => {
+    void refreshTrashCount();
+  }, []);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase("ru");
@@ -264,6 +280,7 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
     setDeleteBusy(true);
     try {
       await deleteChat(deleting.id);
+      void refreshTrashCount();
     } finally {
       setDeleteBusy(false);
     }
@@ -357,10 +374,10 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
         </div>
       </div>
 
-      <div className="px-3 pb-3">
+      <div className="flex gap-1.5 px-3 pb-3">
         <button
           type="button"
-          className="btn btn-ghost h-8 w-full"
+          className="btn btn-ghost h-8 min-w-0 flex-1"
           onClick={() => {
             setHistoryOpen(true);
             if (overlay) onClose?.();
@@ -369,6 +386,20 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
         >
           <Clock size={14} />
           История
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost h-8 flex-none"
+          onClick={() => setTrashOpen(true)}
+          title="Корзина удалённых чатов"
+        >
+          <Trash2 size={14} />
+          Корзина
+          {trashCount ? (
+            <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500/20 px-1 text-[9px] font-semibold text-rose-300">
+              {trashCount}
+            </span>
+          ) : null}
         </button>
       </div>
 
@@ -527,6 +558,13 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
         confirmLabel={deleteBusy ? "Удаляю…" : "Удалить чат"}
         onConfirm={handleDelete}
         onClose={() => setDeleting(null)}
+      />
+
+      <TrashModal
+        open={trashOpen}
+        onClose={() => setTrashOpen(false)}
+        onChanged={() => void refreshTrashCount()}
+        onRestored={() => void loadChats(true)}
       />
     </aside>
   );

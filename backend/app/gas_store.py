@@ -21,6 +21,7 @@ from .config import (
     BACKUP_DIR,
     CHAT_DIR,
     DEFAULT_CHAT_RUN_SETTINGS,
+    TRASH_DIR,
     chat_local_defaults,
     ensure_dirs,
 )
@@ -395,7 +396,7 @@ def rename_chat(chat_id: str, title: str) -> dict[str, Any]:
 def delete_chat(chat_id: str, *, move_to_trash: bool = True) -> None:
     path = resolve_path(chat_id)
     if move_to_trash:
-        trash = BACKUP_DIR.parent / "trash"
+        trash = TRASH_DIR
         trash.mkdir(parents=True, exist_ok=True)
         stamp = utc_now_iso().replace(":", "-").replace(".", "-")
         target = trash / f"{path.name} {stamp}"

@@ -557,7 +557,38 @@ export const api = {
       method: "DELETE",
     });
   },
+
+  // ─── Корзина удалённых чатов (data/trash) ─────────────────────────────────
+  listTrash(): Promise<TrashListResponse> {
+    return request<TrashListResponse>(`/trash`);
+  },
+
+  restoreTrashItem(filename: string): Promise<{ ok: boolean; filename: string; title: string }> {
+    return request(`/trash/${encodeURIComponent(filename)}/restore`, { method: "POST" });
+  },
+
+  deleteTrashItem(filename: string): Promise<{ ok: boolean; deleted: string }> {
+    return request(`/trash/${encodeURIComponent(filename)}`, { method: "DELETE" });
+  },
+
+  emptyTrash(): Promise<{ ok: boolean; removed: number }> {
+    return request(`/trash`, { method: "DELETE" });
+  },
 };
+
+export interface TrashItem {
+  filename: string;
+  title: string;
+  deletedAt: string;
+  messageCount: number | null;
+  size: number;
+}
+
+export interface TrashListResponse {
+  items: TrashItem[];
+  count: number;
+  trashDir: string;
+}
 
 export interface LocalAssetItem {
   name: string;
