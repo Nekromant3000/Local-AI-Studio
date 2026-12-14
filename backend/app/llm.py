@@ -10,6 +10,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
@@ -1489,6 +1490,7 @@ async def iter_completion_with_python(
     cancel_event: asyncio.Event | None = None,
     harness_settings: dict[str, Any] | None = None,
     harness_preset: str = DEFAULT_HARNESS_PRESET,
+    harness_process_callback: Callable[[int], None] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Стриминг генерации с ReAct-циклом Python-песочницы.
 
@@ -1668,6 +1670,7 @@ async def iter_completion_with_python(
                             is_trusted=is_trusted,
                             cancel_event=cancel_event,
                             settings=harness_settings,
+                            process_callback=harness_process_callback,
                         ):
                             lines.append(line)
                             yield {"type": "harness_log", "attempt": harness_attempts, "line": line}

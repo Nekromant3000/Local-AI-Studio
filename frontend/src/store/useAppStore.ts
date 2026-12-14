@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
-import { api, ApiError, extractErrorMessage, streamGenerate } from "../lib/api";
+import { api, ApiError, extractErrorMessage, getAccessPin, getDeviceId, streamGenerate } from "../lib/api";
 import {
   findLastUserIndex,
   isThought,
@@ -1648,6 +1648,22 @@ export const useAppStore = create<AppState>()((set, get) => ({
       activeAbort = null;
     }
     const chatId = get().activeId;
+    // Мгновенная остановка на бэкенде: abort() SSE-соединения может дойти до
+    // Uvicorn с задержкой, поэтому параллельно шлём POST /cancel (keepalive —
+    // запрос переживёт закрытие страницы): бэкенд сразу выставляет cancel-флаг,
+    // harness_cancel_event и убивает дерево процессов CLI-агента taskkill /F /T.
+    if (chatId) {
+      const headers: Record<string, string> = {};
+      const pin = getAccessPin();
+      if (pin) headers["X-Access-Pin"] = pin;
+      const deviceId = getDeviceId();
+      if (deviceId) headers["X-Device-Id"] = deviceId;
+      void fetch(`/api/chats/${encodeURIComponent(chatId)}/cancel`, {
+        method: "POST",
+        keepalive: true,
+        headers,
+      }).catch(() => undefined);
+    }
     set({ generating: false, streaming: null, notice: "Генерация остановлена" });
     if (chatId) {
       setTimeout(() => {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import re
@@ -185,6 +186,12 @@ class _ActiveStream:
         # перезаписывать ту же мысль вторым чанком (МЫСЛЬ 1 + МЫСЛЬ 2).
         self.pause_done = asyncio.Event()
         self.saved_thinking = ""
+        # Мгновенная отмена CLI-агента («Остановить»): generate() кладёт сюда
+        # свой harness_cancel_event и PID дерева процессов харнеса, чтобы
+        # POST /cancel мог выставить Event и убить процесс taskkill /F /T
+        # немедленно — не дожидаясь опроса моста, GC или закрытия сокета.
+        self.harness_cancel_event: asyncio.Event | None = None
+        self.harness_pid: int | None = None
 
 
 # Реестр активных генераций по chat_id (в памяти процесса).
@@ -1029,6 +1036,12 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
         # active_stream.cancel; фоновая задача превращает его в asyncio.Event,
         # который stream_harness опрашивает и убивает процесс агента.
         harness_cancel_event = asyncio.Event()
+        # Ссылка для POST /cancel: кнопка «Остановить» выставляет этот Event и
+        # убивает дерево процессов харнеса немедленно, не дожидаясь опроса моста.
+        active_stream.harness_cancel_event = harness_cancel_event
+
+        def _note_harness_pid(pid: int) -> None:
+            active_stream.harness_pid = pid
 
         async def _harness_cancel_bridge() -> None:
             while not active_stream.cancel:
@@ -1066,6 +1079,7 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             cancel_event=harness_cancel_event,
             harness_settings=global_settings,
             harness_preset=harness_preset,
+            harness_process_callback=_note_harness_pid,
         )
         try:
             async for event in completion:
@@ -1230,6 +1244,9 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             # убьёт дерево процессов CLI-агента (taskkill /F /T) в течение одного
             # цикла опроса, даже если GC-финализация генераторов затянется.
             harness_cancel_event.set()
+            # PID харнеса больше не актуален: стрим завершился, /cancel не должен
+            # добивать процесс по устаревшему (возможно, переиспользованному) PID.
+            active_stream.harness_pid = None
             # Мгновенный обрыв: GeneratorExit проталкивается в
             # iter_completion_with_python — закрываются stream_harness (убивает
             # opencode/claude/gemini) и stream_completion (обрывает летящий
@@ -1529,6 +1546,41 @@ async def steer_chat(chat_id: str, payload: SteerBody) -> dict[str, Any]:
         "title": doc["title"],
         "revision": doc["revision"],
     }
+
+
+@router.post("/{chat_id}/cancel")
+async def cancel_chat(chat_id: str) -> dict[str, Any]:
+    """Мгновенная остановка генерации по кнопке «Остановить».
+
+    Фронтенд шлёт этот POST параллельно с abort() SSE-соединения (keepalive),
+    потому что обрыв сокета Uvicorn может дойти до генератора с задержкой.
+    Здесь мы НЕ ждём ни моста ``_harness_cancel_bridge``, ни GC: сразу
+    выставляем cancel-флаг, ``harness_cancel_event`` и принудительно убиваем
+    дерево процессов CLI-агента (``taskkill /F /T /PID``), если оно известно.
+    """
+    active = _ACTIVE_STREAMS.get(chat_id)
+    if active is None:
+        # Генерации нет (или уже завершилась) — ответ ok, фронтенду нечего отменять.
+        return {"ok": True, "active": False}
+    active.cancel = True
+    if active.harness_cancel_event is not None:
+        active.harness_cancel_event.set()
+    killed = False
+    pid = active.harness_pid
+    if pid:
+        # Принудительная смерть дерева процессов харнеса — не дожидаясь, пока
+        # stream_harness заметит cancel_event на своём цикле опроса.
+        with contextlib.suppress(Exception):
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill", "/F", "/T", "/PID", str(pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(killer.wait(), timeout=10)
+            killed = True
+        active.harness_pid = None
+    return {"ok": True, "active": True, "killed": killed}
 
 
 # ---------------------------------------------------------------------------

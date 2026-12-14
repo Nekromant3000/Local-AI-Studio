@@ -21,7 +21,9 @@
   файл удаляется в ``finally``.
 * ``harnessShowTerminal == true`` (Windows): сам процесс CLI-агента запускается
   В ФОНЕ (скрыто) со стандартным выводом в UTF-8 лог-файл, а параллельно
-  открывается видимое окно консоли, которое живьём стримит этот лог командой
+  открывается видимое окно консоли через классический хост ``conhost.exe``
+  (НЕ Windows Terminal: перехват CREATE_NEW_CONSOLE из фонового сервера даёт
+  чёрное окно без привязки stdout), которое живьём стримит этот лог командой
   ``Get-Content -Path '<log>' -Wait -Encoding UTF8`` (внутри ``Start-Job``,
   чтобы окно могло закрыться после завершения агента). В начале окна печатается
   заголовок (``Write-Host``: агент, рабочая папка, статус) — чёрного экрана нет;
@@ -46,6 +48,7 @@ import shlex
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -272,6 +275,7 @@ async def _stream_hidden(
     prompt_file: Path,
     workspace: Path,
     cancel_event: asyncio.Event | None,
+    process_callback: Callable[[int], None] | None = None,
 ) -> AsyncIterator[str]:
     """Запуск без видимого окна: stdout+stderr построчно, отмена через
     cancel_event (процесс убивается, readline разблокируется).
@@ -286,6 +290,11 @@ async def _stream_hidden(
         stderr=asyncio.subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
     )
+    # Мгновенная отмена по кнопке «Остановить»: PID дерева процессов отдаётся
+    # наружу (роутер /cancel убивает его taskkill /F /T /PID немедленно, не
+    # дожидаясь опроса cancel_event и закрытия SSE-соединения Uvicorn).
+    if process_callback is not None and proc.pid:
+        process_callback(proc.pid)
 
     async def _watch_cancel() -> None:
         assert cancel_event is not None
@@ -399,6 +408,7 @@ async def _stream_with_terminal(
     workspace: Path,
     cancel_event: asyncio.Event | None,
     agent_name: str = "CLI-агент",
+    process_callback: Callable[[int], None] | None = None,
 ) -> AsyncIterator[str]:
     """Настоящее живое окно логов на ПК (Windows).
 
@@ -430,14 +440,25 @@ async def _stream_with_terminal(
             stderr=asyncio.subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
         )
+        # Мгновенная отмена по кнопке «Остановить»: PID дерева процессов отдаётся
+        # наружу (роутер /cancel убивает его taskkill /F /T /PID немедленно).
+        if process_callback is not None and proc.pid:
+            process_callback(proc.pid)
         waiter = asyncio.create_task(proc.wait())
 
         # 2) Видимое окно живого лога (Get-Content -Wait по тому же файлу).
+        #    ВАЖНО (Windows 11): запуск через классический хост консоли
+        #    ``conhost.exe powershell …`` БЕЗ CREATE_NEW_CONSOLE и БЕЗ
+        #    stdin=DEVNULL. Прямой вызов powershell.exe с CREATE_NEW_CONSOLE
+        #    из фонового сервера перехватывается Windows Terminal без привязки
+        #    stdout — окно открывается абсолютно чёрным. conhost.exe открывает
+        #    нативное окно консоли, где Write-Host и Get-Content -Wait рисуют
+        #    текст напрямую в буфер экрана.
         tail_proc: asyncio.subprocess.Process | None = None
         if IS_WINDOWS:
-            creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
             try:
                 tail_proc = await asyncio.create_subprocess_exec(
+                    "conhost",
                     "powershell",
                     "-NoProfile",
                     "-ExecutionPolicy",
@@ -445,10 +466,8 @@ async def _stream_with_terminal(
                     "-Command",
                     _build_tail_command(log_file, exit_file, workspace, agent_name),
                     cwd=str(workspace),
-                    creationflags=creationflags,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
                 )
                 tail_launched = True
             except OSError:
@@ -502,6 +521,7 @@ async def stream_harness(
     is_trusted: bool = False,
     cancel_event: asyncio.Event | None = None,
     settings: dict[str, Any] | None = None,
+    process_callback: Callable[[int], None] | None = None,
 ) -> AsyncIterator[str]:
     """Потоковый запуск CLI-агента в ``workspace_dir``: даёт строки вывода
     (stdout+stderr) по мере появления.
@@ -547,9 +567,12 @@ async def stream_harness(
                     workspace,
                     cancel_event,
                     agent_name=str(current.get("harnessPreset") or "").strip() or "CLI-агент",
+                    process_callback=process_callback,
                 )
             else:
-                inner = _stream_hidden(command, prompt_file, workspace, cancel_event)
+                inner = _stream_hidden(
+                    command, prompt_file, workspace, cancel_event, process_callback
+                )
             async for line in inner:
                 await queue.put(line)
         except BaseException as exc:  # noqa: BLE001 — пробросим потребителю ниже
@@ -611,6 +634,7 @@ async def run_harness(
     is_trusted: bool = False,
     cancel_event: asyncio.Event | None = None,
     settings: dict[str, Any] | None = None,
+    process_callback: Callable[[int], None] | None = None,
 ) -> list[str]:
     """Совместимость «дождаться конца»: собирает весь вывод в список строк."""
     lines: list[str] = []
@@ -621,6 +645,7 @@ async def run_harness(
         is_trusted=is_trusted,
         cancel_event=cancel_event,
         settings=settings,
+        process_callback=process_callback,
     ):
         lines.append(line)
     return lines
