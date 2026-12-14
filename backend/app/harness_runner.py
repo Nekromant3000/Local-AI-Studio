@@ -373,7 +373,10 @@ def _build_tail_command(log_file: Path, exit_file: Path, workspace: Path, agent_
         f"while (-not (Test-Path -LiteralPath '{safe_exit}')) {{ "
         "Receive-Job -Job $job -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ([string]$_) }; "
         "Start-Sleep -Milliseconds 300 "
-        "}}; "
+        # ВАЖНО: это НЕ f-string, поэтому закрывающая скобка while — одна '}'.
+        # (Раньше здесь было '}}' — литеральные две скобки давали ParserError
+        # PowerShell "UnexpectedToken '}'", окно закрывалось мгновенно.)
+        "}; "
         "Start-Sleep -Milliseconds 800; "
         "Receive-Job -Job $job -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ([string]$_) }; "
         "Stop-Job -Job $job -ErrorAction SilentlyContinue; "

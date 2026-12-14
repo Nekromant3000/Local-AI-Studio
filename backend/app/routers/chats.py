@@ -1032,7 +1032,7 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
 
         async def _harness_cancel_bridge() -> None:
             while not active_stream.cancel:
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.1)
             harness_cancel_event.set()
 
         cancel_watcher: asyncio.Task[None] | None = (
@@ -1042,29 +1042,33 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
         # cancel и сохраняем уже сгенерированные <think> + выполненные Python-шаги.
         # Буферы живут в active_stream — их может прочитать /thinking-thread,
         # если отменённый поток ещё не успел сохранить чанк на диск (гонка).
+        # Явная ссылка на генератор: в finally ниже она закрывается принудительно
+        # (aclose), чтобы оборвать летящий запрос к LM Studio и дерево процессов
+        # CLI-агента сразу, а не ждать GC-финализации асинхронного генератора.
+        completion = iter_completion_with_python(
+            base_url=settings.baseUrl,
+            api_key=api_key,
+            model=settings.model,
+            messages=messages,
+            thinking_level=settings.thinkingLevel,
+            temperature=settings.temperature,
+            top_p=settings.topP,
+            max_output_tokens=settings.maxOutputTokens,
+            python_mode=payload.pythonMode,
+            chat_id=chat_id,
+            question_text=last_question,
+            chat_raw=context_raw,
+            verbosity=settings.responseVerbosity,
+            harness_enabled=payload.harnessEnabled,
+            harness_workspace_dir=str(harness_workspace) if harness_workspace else None,
+            is_local=is_local,
+            is_trusted=is_trusted,
+            cancel_event=harness_cancel_event,
+            harness_settings=global_settings,
+            harness_preset=harness_preset,
+        )
         try:
-            async for event in iter_completion_with_python(
-                base_url=settings.baseUrl,
-                api_key=api_key,
-                model=settings.model,
-                messages=messages,
-                thinking_level=settings.thinkingLevel,
-                temperature=settings.temperature,
-                top_p=settings.topP,
-                max_output_tokens=settings.maxOutputTokens,
-                python_mode=payload.pythonMode,
-                chat_id=chat_id,
-                question_text=last_question,
-                chat_raw=context_raw,
-                verbosity=settings.responseVerbosity,
-                harness_enabled=payload.harnessEnabled,
-                harness_workspace_dir=str(harness_workspace) if harness_workspace else None,
-                is_local=is_local,
-                is_trusted=is_trusted,
-                cancel_event=harness_cancel_event,
-                harness_settings=global_settings,
-                harness_preset=harness_preset,
-            ):
+            async for event in completion:
                 etype = str(event.get("type") or "")
                 if etype == "content_delta":
                     active_stream.buffer_content.append(str(event.get("text") or ""))
@@ -1220,6 +1224,20 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
         finally:
             if cancel_watcher is not None:
                 cancel_watcher.cancel()
+            # «Остановить» (abort SSE-соединения) НЕ вызывает /steer —
+            # active_stream.cancel может остаться False и мост выше не выставит
+            # harness_cancel_event. Выставляем его безусловно: stream_harness
+            # убьёт дерево процессов CLI-агента (taskkill /F /T) в течение одного
+            # цикла опроса, даже если GC-финализация генераторов затянется.
+            harness_cancel_event.set()
+            # Мгновенный обрыв: GeneratorExit проталкивается в
+            # iter_completion_with_python — закрываются stream_harness (убивает
+            # opencode/claude/gemini) и stream_completion (обрывает летящий
+            # HTTP-запрос к LM Studio), не дожидаясь сборщика мусора.
+            try:
+                await completion.aclose()
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown не роняет поток
+                pass
 
         # --- Мягкое прерывание (steering): сохраняем частичный результат ---
         if steered:

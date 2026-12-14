@@ -1602,6 +1602,11 @@ async def iter_completion_with_python(
     harness_warning = ""
 
     while True:
+        # «Остановить»/steer: немедленный выход из ReAct-цикла. Без этой
+        # проверки после прерванного <harness> (или Python-шага) цикл делал
+        # СЛЕДУЮЩИЙ запрос к LM Studio и жёг токены вместо остановки.
+        if cancel_event is not None and cancel_event.is_set():
+            break
         final: dict[str, Any] | None = None
         async for event in stream_completion(**stream_kwargs()):
             if event.get("type") == "final":
@@ -1635,6 +1640,11 @@ async def iter_completion_with_python(
                             f"Лимит из {HARNESS_MAX_ATTEMPTS} запусков CLI-агента исчерпан — "
                             "ответ дан по уже полученным результатам."
                         )
+                        break
+                    # Отмена («Остановить») во время предыдущего запуска: не
+                    # стартовать следующий CLI-агент и не делать повторный
+                    # запрос к LM Studio — выходим из цикла немедленно.
+                    if cancel_event is not None and cancel_event.is_set():
                         break
                     harness_attempts += 1
                     yield {
