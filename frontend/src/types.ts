@@ -257,7 +257,11 @@ export interface TraceStep {
     | "search_query_result"
     | "search_result"
     | "search_error"
-    | "prompt_ready";
+    | "prompt_ready"
+    | "python_ready"
+    | "python_run"
+    | "harness_ready"
+    | "harness_run";
   title: string;
   at?: string;
   round?: number;
@@ -273,6 +277,26 @@ export interface TraceStep {
   sources?: TraceSourceLink[];
   memorySources?: TraceMemorySource[];
   note?: string;
+  /** Номер попытки запуска (python_run / harness_run) — связывает живой лог. */
+  attempt?: number;
+  /** Длительность запуска в мс (есть только у завершённых шагов). */
+  durationMs?: number;
+  /** Короткое описание шага (python_ready / harness_ready). */
+  detail?: string;
+  /** Рабочая папка запуска CLI-агента. */
+  workspace?: string;
+  /** ТЗ, переданное CLI-агенту (шаг «Запуск CLI-агента»). */
+  prompt?: string;
+  /** Лог вывода CLI-агента: накапливается вживую во время стриминга
+   *  stream_harness и полный итоговый — на шаге «…завершился». */
+  output?: string;
+  /** Python-песочница: код скрипта и его stdout/stderr. */
+  code?: string;
+  stdout?: string;
+  stderr?: string;
+  /** Python-песочница: число перехваченных PNG-графиков и изменённые файлы. */
+  charts?: number;
+  files?: string[];
 }
 
 export interface RequestSnapshot {

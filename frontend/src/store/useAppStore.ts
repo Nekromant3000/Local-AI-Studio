@@ -1516,11 +1516,47 @@ export const useAppStore = create<AppState>()((set, get) => ({
                 if (!state.streaming) return {};
                 const prev = state.streaming.harnessRuns;
                 const idx = prev.findIndex((r) => r.attempt === event.attempt);
-                if (idx < 0) return {};
-                const harnessRuns = prev.map((r, i) =>
-                  i === idx ? { ...r, output: `${r.output}${r.output ? "\n" : ""}${event.line}` } : r,
-                );
-                return { streaming: { ...state.streaming, harnessRuns } };
+                // Живой лог — также в шаг Live Trace «Запуск CLI-агента»
+                // (тот же attempt; завершённый шаг уже несёт durationMs).
+                const search = state.streaming.search;
+                let target = -1;
+                if (search?.traceSteps?.length) {
+                  for (let i = search.traceSteps.length - 1; i >= 0; i -= 1) {
+                    const step = search.traceSteps[i];
+                    if (
+                      step.name === "harness_run" &&
+                      step.attempt === event.attempt &&
+                      step.durationMs === undefined
+                    ) {
+                      target = i;
+                      break;
+                    }
+                  }
+                }
+                if (idx < 0 && target < 0) return {};
+                const harnessRuns =
+                  idx >= 0
+                    ? prev.map((r, i) =>
+                        i === idx
+                          ? { ...r, output: `${r.output}${r.output ? "\n" : ""}${event.line}` }
+                          : r,
+                      )
+                    : prev;
+                const nextSearch =
+                  target >= 0 && search
+                    ? {
+                        ...search,
+                        traceSteps: (search.traceSteps ?? []).map((step, i) =>
+                          i === target
+                            ? {
+                                ...step,
+                                output: `${step.output ?? ""}${step.output ? "\n" : ""}${event.line}`,
+                              }
+                            : step,
+                        ),
+                      }
+                    : search;
+                return { streaming: { ...state.streaming, harnessRuns, search: nextSearch } };
               });
               return;
             }

@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Bot,
   Brain,
   Braces,
   Check,
+  ChevronDown,
   ChevronsLeftRight,
   Globe,
   Loader2,
   MessagesSquare,
   Search,
+  Terminal,
   Zap,
 } from "lucide-react";
 import clsx from "clsx";
@@ -52,6 +55,10 @@ const STEP_ACCENT: Record<string, string> = {
   search_result: "border-emerald-300/20 bg-emerald-400/[0.05]",
   search_error: "border-rose-400/25 bg-rose-400/[0.07]",
   prompt_ready: "border-accent-300/25 bg-accent-500/[0.07]",
+  python_ready: "border-emerald-300/20 bg-emerald-400/[0.05]",
+  python_run: "border-emerald-300/20 bg-emerald-400/[0.05]",
+  harness_ready: "border-sky-300/20 bg-sky-400/[0.05]",
+  harness_run: "border-sky-300/25 bg-sky-400/[0.06]",
 };
 
 const QUERY_STATUS_STYLE: Record<string, string> = {
@@ -99,6 +106,90 @@ function TraceStepBody({ step }: { step: TraceStep }) {
       {step.thought ? <ThoughtBlock thought={step.thought} /> : null}
       {step.error ? <div className="text-[10.5px] text-rose-200">{step.error}</div> : null}
       {step.note ? <div className="text-[10px] text-ink-500">{step.note}</div> : null}
+
+      {/* ── CLI-агент (Харнес) и Python-песочница: детали шагов ── */}
+      {step.detail ? (
+        <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-ink-200">
+          {step.detail}
+        </div>
+      ) : null}
+
+      {step.prompt ? (
+        <details className="rounded-lg border border-sky-300/15 bg-sky-400/[0.04]">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-1.5 text-[10.5px] text-sky-200 hover:text-white">
+            📋 ТЗ, переданное CLI-агенту
+            <span className="ml-auto font-mono text-[9px] normal-case text-sky-300/70">
+              {formatTokens(step.prompt.length)} симв.
+            </span>
+          </summary>
+          <pre className="max-h-[280px] overflow-auto whitespace-pre-wrap break-words border-t border-sky-300/10 px-2.5 py-2 font-mono text-[10.5px] leading-relaxed text-ink-300">
+            {step.prompt}
+          </pre>
+        </details>
+      ) : null}
+
+      {step.output !== undefined ? (
+        step.output.trim() ? (
+          <div className="rounded-lg border border-sky-300/15 bg-black/25">
+            <div className="flex items-center gap-1.5 border-b border-white/[0.06] px-2.5 py-1.5 text-[9.5px] uppercase tracking-wider text-sky-300/80">
+              Лог работы CLI-агента
+              <span className="ml-auto font-mono normal-case text-ink-500">
+                {formatTokens(step.output.length)} симв.
+              </span>
+            </div>
+            <pre className="max-h-[360px] overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-[10.5px] leading-relaxed text-ink-300">
+              {step.output}
+            </pre>
+          </div>
+        ) : step.durationMs === undefined ? (
+          <div className="px-1 text-[10.5px] italic text-ink-500">
+            Агент работает — лог вывода появится здесь…
+          </div>
+        ) : (
+          <div className="px-1 text-[10.5px] italic text-ink-500">
+            Пустой вывод — агент ничего не напечатал
+          </div>
+        )
+      ) : null}
+
+      {step.code ? (
+        <details className="rounded-lg border border-emerald-300/15 bg-emerald-400/[0.04]">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-1.5 text-[10.5px] text-emerald-200 hover:text-white">
+            💻 Код скрипта
+            <span className="ml-auto font-mono text-[9px] normal-case text-emerald-300/70">
+              {formatTokens(step.code.length)} симв.
+            </span>
+          </summary>
+          <pre className="max-h-[280px] overflow-auto whitespace-pre-wrap break-words border-t border-emerald-300/10 px-2.5 py-2 font-mono text-[10.5px] leading-relaxed text-ink-300">
+            {step.code}
+          </pre>
+        </details>
+      ) : null}
+
+      {step.stdout !== undefined || step.stderr !== undefined ? (
+        <div className="grid gap-1 sm:grid-cols-2">
+          {step.stdout !== undefined ? (
+            <div className="rounded-lg border border-white/[0.06] bg-black/25">
+              <div className="border-b border-white/[0.06] px-2.5 py-1 text-[9px] uppercase tracking-wider text-emerald-300/80">
+                stdout
+              </div>
+              <pre className="max-h-[240px] overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-[10px] leading-relaxed text-ink-300">
+                {step.stdout || "(пусто)"}
+              </pre>
+            </div>
+          ) : null}
+          {step.stderr !== undefined ? (
+            <div className="rounded-lg border border-rose-400/20 bg-rose-400/[0.05]">
+              <div className="border-b border-white/[0.06] px-2.5 py-1 text-[9px] uppercase tracking-wider text-rose-300/80">
+                stderr
+              </div>
+              <pre className="max-h-[240px] overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-[10px] leading-relaxed text-ink-300">
+                {step.stderr || "(пусто)"}
+              </pre>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {step.blocks?.length ? (
         <div className="grid gap-1 sm:grid-cols-2">
@@ -260,8 +351,8 @@ function TraceSection({ steps, live }: { steps: TraceStep[]; live: boolean }) {
       <div className="space-y-1.5">
         {steps.map((step, index) => (
           <details
-            key={`${step.name}-${step.round ?? ""}-${index}`}
-            className={clsx("rounded-lg border", STEP_ACCENT[step.name] || "border-white/[0.07]")}
+            key={`${step.name}-${step.round ?? ""}-${step.attempt ?? ""}-${index}`}
+            className={clsx("group rounded-lg border", STEP_ACCENT[step.name] || "border-white/[0.07]")}
             open={step.name === "search_error" || (live && index === steps.length - 1)}
           >
             <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[10.5px] text-ink-200 hover:text-white">
@@ -269,6 +360,10 @@ function TraceSection({ steps, live }: { steps: TraceStep[]; live: boolean }) {
                 <AlertTriangle size={12} className="flex-none text-rose-300" />
               ) : step.name === "prompt_ready" ? (
                 <Check size={12} className="flex-none text-accent-300" />
+              ) : step.name === "harness_run" || step.name === "harness_ready" ? (
+                <Bot size={12} className="flex-none text-sky-300" />
+              ) : step.name === "python_run" || step.name === "python_ready" ? (
+                <Terminal size={12} className="flex-none text-emerald-300" />
               ) : step.name === "search_round_decision" ? (
                 <Brain size={12} className="flex-none text-amber-300" />
               ) : step.name === "memory_search" ? (
@@ -283,11 +378,23 @@ function TraceSection({ steps, live }: { steps: TraceStep[]; live: boolean }) {
               {step.tokens !== undefined && step.name !== "context_built" ? (
                 <span className="font-mono text-[9.5px] text-ink-300">{formatTokens(step.tokens)} ток.</span>
               ) : null}
+              {step.durationMs !== undefined ? (
+                <span className="font-mono text-[9px] text-ink-500">
+                  {step.durationMs < 1000
+                    ? `${step.durationMs} мс`
+                    : `${(step.durationMs / 1000).toFixed(1)} с`}
+                </span>
+              ) : null}
               {step.at ? (
                 <span className="hidden font-mono text-[8.5px] text-ink-600 sm:inline">
                   {new Date(step.at).toLocaleTimeString("ru-RU")}
                 </span>
               ) : null}
+              {/* Стрелка раскрытия: поворачивается, когда шаг развёрнут. */}
+              <ChevronDown
+                size={12}
+                className="flex-none text-ink-500 transition-transform group-open:rotate-180"
+              />
             </summary>
             <TraceStepBody step={step} />
           </details>

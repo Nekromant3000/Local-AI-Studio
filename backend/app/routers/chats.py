@@ -42,6 +42,7 @@ from ..llm import (
     fallback_title,
     generate_chat_title,
     generate_thread_answer,
+    HARNESS_LOG_MAX_LINES,
     insert_near_session_summary,
     iter_completion_with_python,
     iter_search_events,
@@ -623,6 +624,13 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             trace_steps.append(step)
             return step
 
+        # CLI-агент (Харнес): живой лог копится в шаг Live Trace «Запуск
+        # CLI-агента» — номер попытки → dict шага и буфер строк вывода. Шаг
+        # мутируется на месте, поэтому снимок запроса сохранит полный лог
+        # работы агента даже без открытия карточки сообщения.
+        harness_live_steps: dict[int, dict[str, Any]] = {}
+        harness_live_logs: dict[int, list[str]] = {}
+
         def _debug_blocks(with_search: bool = False) -> list[dict[str, Any]]:
             entries = [
                 ("system", "System"),
@@ -1146,17 +1154,18 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                     )
                     continue
                 if etype == "harness_start":
-                    yield _sse(
-                        {
-                            "type": "trace_step",
-                            **_trace(
-                                "harness_run",
-                                f"Запуск CLI-агента {event.get('preset')}"
-                                f" (попытка {event.get('attempt')}/{event.get('maxAttempts')})",
-                                prompt=str(event.get("prompt") or "")[:4000],
-                            ),
-                        }
+                    attempt = int(event.get("attempt") or 0)
+                    harness_live_logs[attempt] = []
+                    start_step = _trace(
+                        "harness_run",
+                        f"Запуск CLI-агента {event.get('preset')}"
+                        f" (попытка {event.get('attempt')}/{event.get('maxAttempts')})",
+                        attempt=attempt,
+                        prompt=str(event.get("prompt") or "")[:4000],
+                        output="",
                     )
+                    harness_live_steps[attempt] = start_step
+                    yield _sse({"type": "trace_step", **start_step})
                     yield _sse(event)
                     continue
                 if etype == "harness_result":
@@ -1174,15 +1183,31 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                                     else "завершился с ошибкой"
                                 )
                                 + f" (попытка {event.get('attempt')})",
+                                attempt=int(event.get("attempt") or 0),
                                 durationMs=int(event.get("durationMs") or 0),
                                 error=str(event.get("error") or ""),
-                                output=str(event.get("output") or "")[:4000],
+                                # Полный итоговый лог работы агента — тот же
+                                # output, что уходит в карточку сообщения
+                                # (на бэкенде уже ограничен хвостом строк/символов).
+                                output=str(event.get("output") or ""),
                             ),
                         }
                     )
                     yield _sse(event)
                     continue
-                # harness_log транслируется как есть (живой лог в карточке UI).
+                if etype == "harness_log":
+                    # Живой лог CLI-агента: строка дописывается в накапливаемый
+                    # output шага Live Trace «Запуск CLI-агента» (то же поле,
+                    # что и у деталей шагов Python-песочницы), затем событие
+                    # транслируется как есть в живую карточку запуска.
+                    attempt = int(event.get("attempt") or 0)
+                    live_step = harness_live_steps.get(attempt)
+                    if live_step is not None:
+                        buf = harness_live_logs.setdefault(attempt, [])
+                        buf.append(str(event.get("line") or ""))
+                        live_step["output"] = "\n".join(buf[-HARNESS_LOG_MAX_LINES:])
+                    yield _sse(event)
+                    continue
                 yield _sse(event)
         except asyncio.CancelledError:
             raise
