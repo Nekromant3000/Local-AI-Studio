@@ -332,6 +332,23 @@ function TraceStepBody({ step }: { step: TraceStep }) {
   );
 }
 
+/** Есть ли у шага хоть что-то для показа в теле. Если пусты ВСЕ поля —
+ *  блок служебный (например «CLI-агент готов»): без стрелки и без клика. */
+function stepHasContent(step: TraceStep): boolean {
+  return !!(
+    (step.output !== undefined && step.output.trim()) ||
+    (step.detail ?? "").trim() ||
+    (step.reason ?? "").trim() ||
+    (step.thought ?? "").trim() ||
+    (step.prompt ?? "").trim() ||
+    (step.code ?? "").trim() ||
+    (step.stdout !== undefined && step.stdout.trim()) ||
+    (step.stderr !== undefined && step.stderr.trim()) ||
+    step.blocks?.length ||
+    step.queries?.length
+  );
+}
+
 function TraceSection({ steps, live }: { steps: TraceStep[]; live: boolean }) {
   return (
     <section className="rounded-xl border border-white/[0.08] bg-white/[0.015] p-3.5">
@@ -349,13 +366,11 @@ function TraceSection({ steps, live }: { steps: TraceStep[]; live: boolean }) {
         </span>
       </div>
       <div className="space-y-1.5">
-        {steps.map((step, index) => (
-          <details
-            key={`${step.name}-${step.round ?? ""}-${step.attempt ?? ""}-${index}`}
-            className={clsx("group rounded-lg border", STEP_ACCENT[step.name] || "border-white/[0.07]")}
-            open={step.name === "search_error" || (live && index === steps.length - 1)}
-          >
-            <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[10.5px] text-ink-200 hover:text-white">
+        {steps.map((step, index) => {
+          const expandable = stepHasContent(step);
+          const key = `${step.name}-${step.round ?? ""}-${step.attempt ?? ""}-${index}`;
+          const headerMeta = (
+            <>
               {step.name === "search_error" ? (
                 <AlertTriangle size={12} className="flex-none text-rose-300" />
               ) : step.name === "prompt_ready" ? (
@@ -390,15 +405,39 @@ function TraceSection({ steps, live }: { steps: TraceStep[]; live: boolean }) {
                   {new Date(step.at).toLocaleTimeString("ru-RU")}
                 </span>
               ) : null}
-              {/* Стрелка раскрытия: поворачивается, когда шаг развёрнут. */}
-              <ChevronDown
-                size={12}
-                className="flex-none text-ink-500 transition-transform group-open:rotate-180"
-              />
-            </summary>
-            <TraceStepBody step={step} />
-          </details>
-        ))}
+            </>
+          );
+          if (!expandable) {
+            // Пустой служебный шаг: раскрывать нечего — без <details>, стрелки и клика.
+            return (
+              <div
+                key={key}
+                className={clsx("rounded-lg border", STEP_ACCENT[step.name] || "border-white/[0.07]")}
+              >
+                <div className="flex items-center gap-2 px-3 py-2 text-[10.5px] text-ink-200">
+                  {headerMeta}
+                </div>
+              </div>
+            );
+          }
+          return (
+            <details
+              key={key}
+              className={clsx("group rounded-lg border", STEP_ACCENT[step.name] || "border-white/[0.07]")}
+              open={step.name === "search_error" || (live && index === steps.length - 1)}
+            >
+              <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[10.5px] text-ink-200 hover:text-white">
+                {headerMeta}
+                {/* Стрелка раскрытия: поворачивается, когда шаг развёрнут. */}
+                <ChevronDown
+                  size={12}
+                  className="flex-none text-ink-500 transition-transform group-open:rotate-180"
+                />
+              </summary>
+              <TraceStepBody step={step} />
+            </details>
+          );
+        })}
       </div>
     </section>
   );

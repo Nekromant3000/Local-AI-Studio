@@ -20,7 +20,9 @@
   через ``$prompt = Get-Content -Raw -Encoding UTF8 '...'; opencode run $prompt``;
   файл удаляется в ``finally``.
 * ``harnessShowTerminal == true`` (Windows): процесс стартует в отдельном
-  видимом окне PowerShell, вывод дублируется через ``Out-File -Encoding utf8
+  видимом окне PowerShell; сразу при открытии печатается заголовок запуска
+  (``Write-Host``: агент, рабочая папка, статус), чтобы окно не выглядело
+  пустым чёрным экраном; вывод дублируется через ``Out-File -Encoding utf8
   -Append`` во временный лог-файл (совместимо с PowerShell 5.1, где у
   ``Tee-Object`` НЕТ параметра ``-Encoding``), а раннер параллельно читает
   новые строки из лога;
@@ -304,12 +306,17 @@ async def _stream_with_terminal(
     prompt_file: Path,
     workspace: Path,
     cancel_event: asyncio.Event | None,
+    agent_name: str = "CLI-агент",
 ) -> AsyncIterator[str]:
     """Видимое окно PowerShell на ПК: команда выполняется в нём, вывод
     печатается в окно и дублируется через ``Out-File -Encoding utf8 -Append``
     во временный лог (PowerShell 5.1 не поддерживает ``Tee-Object -Encoding``,
     поэтому используется конвейер ``ForEach-Object { $_; $_ | Out-File ... }``),
     раннер читает лог построчно в реальном времени.
+
+    Сразу при открытии окна печатается заголовок запуска (``Write-Host``:
+    имя агента, рабочая папка, статус) — окно никогда не выглядит пустым
+    чёрным экраном, пока дочерняя CLI-утилита ещё буферизует вывод.
 
     Многострочный промпт передаётся НЕ аргументом командной строки (иначе
     PowerShell/cmd ломается на кавычках и переносах), а читается из
@@ -320,9 +327,18 @@ async def _stream_with_terminal(
     os.close(fd)
     log_file = Path(log_path)
     safe_log = _ps_quote(log_file)
+    safe_agent = str(agent_name or "CLI-агент").replace("'", "''")
+    # Заголовок пишется в консоль хоста (не в stdout-конвейер), поэтому в лог
+    # не попадает и раннер его не дублирует — он только для видимого окна.
+    header = (
+        f"Write-Host '=== {safe_agent} — Local-AI-Studio ===' -ForegroundColor Cyan; "
+        "Write-Host ('Рабочая папка: ' + $PWD.Path); "
+        "Write-Host 'Выполняется задача... вывод появится ниже.'; "
+    )
     ps_command = (
         f"{PS_UTF8_PREAMBLE}; "
         "$ErrorActionPreference = 'Continue'; "
+        f"{header}"
         f"$prompt = Get-Content -Raw -Encoding UTF8 '{_ps_quote(prompt_file)}'; "
         f"& {{ {command} 2>&1 }} | ForEach-Object {{ $_; $_ | Out-File -FilePath '{safe_log}' -Encoding utf8 -Append }}; "
         'if ($LASTEXITCODE -ne 0) { Read-Host "Ошибка CLI-агента. Нажмите Enter" }'
@@ -402,7 +418,11 @@ async def stream_harness(
         command = resolve_harness_command(current, "$prompt")
         if show_terminal and IS_WINDOWS:
             async for line in _stream_with_terminal(
-                command, prompt_file, workspace, cancel_event
+                command,
+                prompt_file,
+                workspace,
+                cancel_event,
+                agent_name=str(current.get("harnessPreset") or "").strip() or "CLI-агент",
             ):
                 yield line
         else:
