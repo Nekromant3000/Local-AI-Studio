@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -55,6 +56,34 @@ IS_WINDOWS = os.name == "nt"
 LOG_POLL_INTERVAL = 0.25
 # Интервал проверки cancel_event в скрытом режиме (секунды).
 CANCEL_POLL_INTERVAL = 0.25
+
+# Кодовая страница 65001 (UTF-8) + UTF-8 для ввода/вывода консоли: без этого
+# PowerShell на Windows пишет в Tee-Object и перенаправление в OEM/UTF-16LE,
+# кириллица превращается в кракозябры. NO_COLOR отключает ANSI-раскраски CLI.
+PS_UTF8_PREAMBLE = (
+    "chcp 65001 > $null; "
+    "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = "
+    "[System.Text.UTF8Encoding]::new(); "
+    "$env:PYTHONIOENCODING = 'utf-8'; "
+    "$env:NO_COLOR = '1'"
+)
+
+# Сырые ANSI escape-последовательности (цвета и пр.), которые остаются в выводе.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+
+
+def _strip_ansi(text: str) -> str:
+    """Удаляет сырые ANSI escape-коды из строки вывода."""
+    return _ANSI_RE.sub("", text)
+
+
+def _decode_log_chunk(chunk: bytes) -> str:
+    """Декодирует байты лог-файла: сначала UTF-8 (с BOM — utf-8-sig), при
+    ошибке fallback на UTF-16-LE (старое поведение PowerShell Tee-Object)."""
+    try:
+        return chunk.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return chunk.decode("utf-16-le", errors="replace")
 
 
 class HarnessError(RuntimeError):
@@ -117,6 +146,7 @@ def _powershell_argv(command: str, prompt_file: Path) -> list[str]:
     """Полный argv запуска команды в PowerShell: промпт читается из временного
     UTF-8 файла в переменную ``$prompt``, а не передаётся аргументом."""
     ps_command = (
+        f"{PS_UTF8_PREAMBLE}; "
         f"$prompt = Get-Content -Raw -Encoding UTF8 '{_ps_quote(prompt_file)}'; {command}"
     )
     return [
@@ -228,7 +258,7 @@ async def _stream_hidden(
             line = await proc.stdout.readline()
             if not line:
                 break
-            yield line.decode("utf-8", errors="replace").rstrip("\r\n")
+            yield _strip_ansi(line.decode("utf-8", errors="replace").rstrip("\r\n"))
         await proc.wait()
     finally:
         if watcher is not None:
@@ -260,8 +290,10 @@ def _read_new_lines(log_file: Path, offset: int) -> tuple[list[str], int]:
         # Ни одной завершённой строки пока нет — ждём продолжения.
         return lines, offset
     complete = chunk[: cut + 1]
-    text = complete.decode("utf-8", errors="replace")
-    lines.extend(part.rstrip("\r") for part in text.split("\n")[:-1])
+    text = _decode_log_chunk(complete)
+    lines.extend(
+        _strip_ansi(part).rstrip("\r") for part in text.split("\n")[:-1]
+    )
     return lines, offset + cut + 1
 
 
@@ -285,9 +317,10 @@ async def _stream_with_terminal(
     log_file = Path(log_path)
     safe_log = _ps_quote(log_file)
     ps_command = (
+        f"{PS_UTF8_PREAMBLE}; "
         "$ErrorActionPreference = 'Continue'; "
         f"$prompt = Get-Content -Raw -Encoding UTF8 '{_ps_quote(prompt_file)}'; "
-        f"& {{ {command} 2>&1 | Tee-Object -FilePath '{safe_log}' }}; "
+        f"& {{ {command} 2>&1 | Tee-Object -FilePath '{safe_log}' -Encoding utf8 }}; "
         'if ($LASTEXITCODE -ne 0) { Read-Host "Ошибка. Нажмите Enter..." }'
     )
     creationflags = (
