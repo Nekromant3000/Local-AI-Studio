@@ -291,9 +291,10 @@ async def _stream_hidden(
         assert cancel_event is not None
         while not cancel_event.is_set():
             await asyncio.sleep(CANCEL_POLL_INTERVAL)
-        if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
+        # Отмена («Остановить»): убиваем ВЕСЬ ДЕРЕВО процессов (taskkill /F /T
+        # на Windows перед proc.kill()), иначе дочерний opencode.exe переживёт
+        # смерть PowerShell-обёртки и продолжит жечь токены в LM Studio.
+        await _terminate_process(proc)
 
     watcher: asyncio.Task[None] | None = None
     if cancel_event is not None:
@@ -412,6 +413,9 @@ async def _stream_with_terminal(
     os.close(fd)
     log_file = Path(log_path)
     exit_file = log_file.with_name(log_file.name + ".exit")
+    # Лог-файл гарантированно существует ДО запуска окна Get-Content -Wait:
+    # иначе окно мгновенно закрывается с ошибкой «файл не найден».
+    log_file.touch(exist_ok=True)
 
     tail_launched = False
     with log_file.open("ab", buffering=0) as log_handle:
@@ -464,11 +468,13 @@ async def _stream_with_terminal(
                     break
                 await asyncio.sleep(LOG_POLL_INTERVAL)
         finally:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await waiter
+            # Отмена (cancel_event / watchdog) или закрытие потребителя: убиваем
+            # ВЕСЬ ДЕРЕВО процессов CLI-агента (taskkill /F /T на Windows перед
+            # proc.kill()), иначе дочерний opencode.exe продолжит генерацию и
+            # тратить токены в LM Studio после нажатия «Остановить».
+            await _terminate_process(proc)
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await waiter
             # Сентинель с кодом возврата: видимое окно по нему закрывается/жмёт паузу.
             exit_code = proc.returncode if proc.returncode is not None else -1
             with contextlib.suppress(OSError):

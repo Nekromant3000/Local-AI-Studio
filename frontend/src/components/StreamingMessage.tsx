@@ -10,6 +10,7 @@ import {
   Timer,
 } from "lucide-react";
 import { formatElapsed } from "../lib/format";
+import { stripHarnessBlocks } from "../lib/harnessText";
 import { useAppStore } from "../store/useAppStore";
 import type { SearchProgress } from "../types";
 import MarkdownView from "./MarkdownView";
@@ -47,7 +48,11 @@ export default function StreamingMessage() {
 
   if (!streaming) return null;
   const hasReasoning = Boolean(streaming.reasoning);
-  const hasContent = Boolean(streaming.content);
+  // Сырой <harness>…</harness> (в т.ч. незакрытый открывающий тег во время
+  // стриминга) вырезается из текста: ТЗ и вывод уже идут в карточке
+  // «CLI-агент» (HarnessRunFrames) выше.
+  const content = stripHarnessBlocks(streaming.content);
+  const hasContent = Boolean(content);
   const search = streaming.search;
   const searchActive = search && search.phase !== "done" && search.phase !== "error";
   // Режим «Авто»: если модель так и не выполнила ни одного поискового запроса,
@@ -161,7 +166,7 @@ export default function StreamingMessage() {
               citations={search?.sources.map((source) => ({ url: source.url, title: source.title }))}
               citationIdPrefix="cite-stream"
             >
-              {streaming.content}
+              {content}
             </MarkdownView>
             <span className="stream-caret" />
           </>

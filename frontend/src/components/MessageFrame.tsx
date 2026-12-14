@@ -20,6 +20,7 @@ import type { DisplayTurn, GroundingMetadata } from "../types";
 import { formatDateTime } from "../lib/format";
 import { isThought } from "../lib/frames";
 import { api, extractErrorMessage } from "../lib/api";
+import { stripHarnessBlocks } from "../lib/harnessText";
 import { useAppStore } from "../store/useAppStore";
 import AttachmentGrid from "./AttachmentGrid";
 import CodeBlock from "./CodeBlock";
@@ -125,6 +126,13 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
   };
 
   const mainChunk = turn.chunks.find((entry) => entry.index === turn.mainIndex)?.chunk;
+  // Сырые блоки <harness>…</harness> вырезаются из основного текста: ТЗ и вывод
+  // CLI-агента уже показаны в спойлере карточки «CLI-агент» (HarnessRunFrames).
+  // В исходнике (draft редактирования) текст остаётся нетронутым.
+  const displayText = useMemo(
+    () => (isUser ? turn.text : stripHarnessBlocks(turn.text)),
+    [isUser, turn.text],
+  );
   // Этап 2: чанк, сохранённый при мягком прерывании (steer) — бейдж «↳ Перебито»
   // в шапке и защита от заглушки «Пустой фрейм» (в чанке есть мысли/Python-шаги).
   const steered = !isUser && Boolean(mainChunk?.steered || mainChunk?.interrupted);
@@ -382,9 +390,9 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
         />
       ) : null}
 
-      {turn.text.trim() ? (
+      {displayText.trim() ? (
         <MarkdownView citations={grounding?.sources} citationIdPrefix={citePrefix}>
-          {turn.text}
+          {displayText}
         </MarkdownView>
       ) : !turn.attachments.length &&
         !mainChunk?.executableCode?.code &&
@@ -514,9 +522,9 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
         "opacity-70 sm:opacity-0 sm:group-hover/frame:opacity-100 sm:focus-within:opacity-100",
       )}
     >
-      {turn.text ? (
+      {displayText ? (
         <CopyButton
-          text={turn.text}
+          text={displayText}
           label="Копировать"
           className="rounded-md px-1.5 py-1 text-[10.5px]"
           iconSize={13}
