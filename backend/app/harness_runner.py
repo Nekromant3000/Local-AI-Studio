@@ -22,14 +22,19 @@
 * ``harnessShowTerminal == true`` (Windows): сам процесс CLI-агента запускается
   В ФОНЕ (скрыто) со стандартным выводом в UTF-8 лог-файл, а параллельно
   открывается видимое окно консоли через классический хост ``conhost.exe``
-  (НЕ Windows Terminal: перехват CREATE_NEW_CONSOLE из фонового сервера даёт
-  чёрное окно без привязки stdout), которое живьём стримит этот лог командой
-  ``Get-Content -Path '<log>' -Wait -Encoding UTF8`` (внутри ``Start-Job``,
-  чтобы окно могло закрыться после завершения агента). В начале окна печатается
-  заголовок (``Write-Host``: агент, рабочая папка, статус) — чёрного экрана нет;
-  после завершения процесса окно закрывается автоматически (успех) или
-  удерживается открытым (``Read-Host`` при ошибке). Раннер параллельно читает
-  те же новые строки из лога и отдаёт их в SSE-поток.
+  (НЕ Windows Terminal). ВАЖНО (проверено эмпирически на Windows 11):
+  прямой ``CreateProcess`` для ``conhost.exe`` из фонового сервера без
+  видимой консоли убивается мгновенно (окно не появляется вообще), а запуск
+  ``powershell.exe`` с ``CREATE_NEW_CONSOLE`` даёт невидимую консоль;
+  гарантированно работает ТОЛЬКО ``Start-Process conhost.exe …`` внутри
+  powershell-обёртки. Логика окна живьём стримит лог агентом — отдельным
+  скриптом ``.ps1`` (UTF-8 С BOM: PowerShell 5.1 читает .ps1 без BOM как ANSI,
+  кириллица ломает парсер — окно мгновенно закрывалось/чернело), запускаемым
+  через ``powershell -File``. В начале окна печатается заголовок
+  (``Write-Host``: агент, рабочая папка, статус) — чёрного экрана нет; после
+  завершения процесса окно закрывается автоматически (успех) или удерживается
+  открытым (``Read-Host`` при ошибке). Раннер параллельно читает те же новые
+  строки из лога и отдаёт их в SSE-поток.
 * ``harnessShowTerminal == false``: запуск через ``asyncio``-процесс PowerShell
   с построчным захватом ``stdout``/``stderr`` и поддержкой отмены.
 * Watchdog (обе режима): если агент не выдаёт ни одной новой строки дольше
@@ -327,7 +332,7 @@ async def _stream_hidden(
         await _terminate_process(proc)
 
 
-# ─── Видимый терминал (Windows): фоновый агент + живое окно Get-Content -Wait ─
+# ─── Видимый терминал (Windows): фоновый агент + живое окно tail-скрипта ─────
 
 
 def _read_new_lines(log_file: Path, offset: int) -> tuple[list[str], int]:
@@ -357,49 +362,100 @@ def _read_new_lines(log_file: Path, offset: int) -> tuple[list[str], int]:
     return lines, offset + cut + 1
 
 
-def _build_tail_command(log_file: Path, exit_file: Path, workspace: Path, agent_name: str) -> str:
-    """Командная строка видимого окна «живого лога» (PowerShell 5.1).
+def _write_tail_script(log_file: Path, exit_file: Path, workspace: Path, agent_name: str) -> Path:
+    """Пишет рядом с логом скрипт ``.ps1`` видимого окна «живого лога».
 
     Окно НЕ запускает агента само (иначе opencode/конвейер перехватывает буфер
-    экрана и окно выглядит чёрным): оно только стримит UTF-8 лог-файл команды
-    ``Get-Content -Path '<log>' -Wait -Encoding UTF8``, запущенной внутри
-    ``Start-Job``. В цикле опроса окно печатает новые строки (``Receive-Job``)
-    и ждёт файл-сентинель ``<log>.exit``, который раннер пишет после завершения
-    процесса агента. После сентинеля: долив хвоста лога, остановка job и
-    автозакрытие (успех, код 0) либо пауза ``Read-Host`` (ошибка). В конце
-    окно само удаляет лог и сентинель."""
+    экрана и окно выглядит чёрным): оно только инкрементально стримит UTF-8
+    лог-файл в консоль (``ReadAllText`` + сдвиг смещения по последнему переводу
+    строки — без ``Start-Job``/``Get-Content -Wait``, которые были медленнее и
+    ломались). В цикле опроса печатаются новые строки (ANSI-коды вырезаются),
+    ждётся файл-сентинель ``<log>.exit``, который раннер пишет после завершения
+    процесса агента. После сентинеля: долив хвоста лога, автозакрытие (успех,
+    код 0) либо пауза ``Read-Host`` (ошибка). В конце окно само удаляет лог,
+    сентинель и свой скрипт.
+
+    Кодировка — UTF-8 С BOM (``utf-8-sig``): PowerShell 5.1 читает .ps1 без BOM
+    как ANSI (windows-1251), кириллица в заголовках превращается в кракозябры и
+    рвёт строковые литералы (ParserError → окно мгновенно закрывалось)."""
     safe_log = _ps_quote(log_file)
     safe_exit = _ps_quote(exit_file)
     safe_workspace = _ps_quote(workspace)
     safe_agent = str(agent_name or "CLI-агент").replace("'", "''")
-    return (
-        f"{PS_UTF8_PREAMBLE}; "
-        f"Write-Host '=== {safe_agent} — Local-AI-Studio ===' -ForegroundColor Cyan; "
-        f"Write-Host ('Рабочая папка: {safe_workspace}'); "
-        "Write-Host 'Живой лог CLI-агента — строки появляются в реальном времени.'; "
-        f"$job = Start-Job -ScriptBlock {{ param($p) Get-Content -Path $p -Wait -Encoding UTF8 }} "
-        f"-ArgumentList '{safe_log}'; "
-        f"while (-not (Test-Path -LiteralPath '{safe_exit}')) {{ "
-        "Receive-Job -Job $job -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ([string]$_) }; "
-        "Start-Sleep -Milliseconds 300 "
-        # ВАЖНО: это НЕ f-string, поэтому закрывающая скобка while — одна '}'.
-        # (Раньше здесь было '}}' — литеральные две скобки давали ParserError
-        # PowerShell "UnexpectedToken '}'", окно закрывалось мгновенно.)
-        "}; "
-        "Start-Sleep -Milliseconds 800; "
-        "Receive-Job -Job $job -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ([string]$_) }; "
-        "Stop-Job -Job $job -ErrorAction SilentlyContinue; "
-        "Remove-Job -Job $job -Force -ErrorAction SilentlyContinue; "
-        f"$code = (Get-Content -Raw -LiteralPath '{safe_exit}' -ErrorAction SilentlyContinue); "
-        "if ($code -and $code.Trim() -ne '0') { "
-        "Write-Host ('CLI-агент завершился с ошибкой (код ' + $code.Trim() + ').') -ForegroundColor Red; "
-        "Read-Host 'Нажмите Enter, чтобы закрыть окно' "
-        "} else { "
-        "Write-Host 'Готово. Окно закроется автоматически через 3 секунды.' -ForegroundColor Green; "
-        "Start-Sleep -Seconds 3 "
-        "}; "
-        f"Remove-Item -LiteralPath '{safe_log}','{safe_exit}' -ErrorAction SilentlyContinue"
+    script = (
+        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "chcp 65001 > $null\n"
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()\n"
+        f"$logFile = '{safe_log}'\n"
+        f"$exitFile = '{safe_exit}'\n"
+        f"Write-Host '=== {safe_agent} — Local-AI-Studio ===' -ForegroundColor Cyan\n"
+        f"Write-Host ('Рабочая папка: {safe_workspace}')\n"
+        "Write-Host 'Живой лог CLI-агента — строки появляются в реальном времени.'\n"
+        "$offset = 0\n"
+        "while (-not (Test-Path -LiteralPath $exitFile)) {\n"
+        "    $text = [System.IO.File]::ReadAllText($logFile, [System.Text.Encoding]::UTF8)\n"
+        "    if ($text.Length -gt $offset) {\n"
+        "        $new = $text.Substring($offset)\n"
+        "        $cut = $new.LastIndexOf([char]10)\n"
+        "        if ($cut -ge 0) {\n"
+        "            $complete = $new.Substring(0, $cut + 1)\n"
+        "            $offset = $text.Length - $new.Substring($cut + 1).Length\n"
+        "            foreach ($line in ($complete -split \"`r?`n\")) {\n"
+        "                if ($line.Trim()) { Write-Host ($line -replace '\\x1b\\[[0-9;]*[a-zA-Z]', '') }\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    Start-Sleep -Milliseconds 300\n"
+        "}\n"
+        "$text = [System.IO.File]::ReadAllText($logFile, [System.Text.Encoding]::UTF8)\n"
+        "if ($text.Length -gt $offset) {\n"
+        "    foreach ($line in ($text.Substring($offset) -split \"`r?`n\")) {\n"
+        "        if ($line.Trim()) { Write-Host ($line -replace '\\x1b\\[[0-9;]*[a-zA-Z]', '') }\n"
+        "    }\n"
+        "}\n"
+        "$code = (Get-Content -Raw -LiteralPath $exitFile)\n"
+        "if ($code -and $code.Trim() -ne '0') {\n"
+        "    Write-Host ('CLI-агент завершился с ошибкой (код ' + $code.Trim() + ').') -ForegroundColor Red\n"
+        "    Read-Host 'Нажмите Enter, чтобы закрыть окно'\n"
+        "} else {\n"
+        "    Write-Host 'Готово. Окно закроется автоматически через 3 секунды.' -ForegroundColor Green\n"
+        "    Start-Sleep -Seconds 3\n"
+        "}\n"
+        "Remove-Item -LiteralPath $logFile, $exitFile -Force\n"
+        "Remove-Item -LiteralPath $PSCommandPath -Force\n"
     )
+    script_path = log_file.with_name(log_file.name + ".tail.ps1")
+    script_path.write_text(script, encoding="utf-8-sig", newline="\r\n")
+    return script_path
+
+
+def _build_tail_launcher(script_path: Path) -> list[str]:
+    """argv обёртки, которая ОТКРЫВАЕТ видимое окно живого лога (Windows 11).
+
+    Гарантированно работающий способ (проверено эмпирически из фонового сервера
+    без видимой консоли): ``powershell -Command "Start-Process conhost.exe …"``.
+    Прямой ``CreateProcess`` для ``conhost.exe`` (даже с CREATE_NEW_CONSOLE)
+    убивается мгновенно — окна нет; ``powershell.exe`` с CREATE_NEW_CONSOLE
+    даёт консоль без видимого окна; ``cmd /c start`` окно не создаёт. Только
+    ``Start-Process`` внутри powershell создаёт нативное окно классического
+    хоста консоли (ConsoleWindowClass), где ``Write-Host`` рисует текст.
+
+    Скрипт передаётся через ``-File`` (не ``-Command``): длинная команда с
+    кавычками/кириллицей в ``-Command`` ломается на цитировании, а .ps1 уже
+    записан в UTF-8 с BOM. Путь экранируется двойными кавычками — выживает
+    даже при пробелах в пути."""
+    quoted = str(script_path).replace("'", "''")
+    wrapper = (
+        "Start-Process -FilePath 'conhost.exe' -ArgumentList "
+        f"'powershell','-NoProfile','-ExecutionPolicy','Bypass','-File','\"{quoted}\"'"
+    )
+    return [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        wrapper,
+    ]
 
 
 async def _stream_with_terminal(
@@ -414,10 +470,12 @@ async def _stream_with_terminal(
 
     Процесс CLI-агента запускается В ФОНЕ (скрыто), а его stdout+stderr пишутся
     напрямую в UTF-8 лог-файл — никакого чёрного экрана с перехваченным буфером.
-    Параллельно открывается видимое окно консоли, которое стримит этот лог
-    ``Get-Content -Wait`` (см. ``_build_tail_command``): заголовок через
-    ``Write-Host``, строки в реальном времени, автозакрытие после успеха или
-    пауза ``Read-Host`` при ошибке.
+    Параллельно открывается видимое окно консоли (``Start-Process conhost.exe``
+    внутри powershell-обёртки — единственный способ, гарантированно создающий
+    окно из фонового сервера без видимой консоли), которое инкрементально
+    стримит этот лог скриптом ``.ps1`` (UTF-8 с BOM, см. ``_write_tail_script``):
+    заголовок через ``Write-Host``, строки в реальном времени, автозакрытие после
+    успеха или пауза ``Read-Host`` при ошибке.
 
     Раннер параллельно читает те же новые строки из лога и отдаёт их в
     SSE-поток. После завершения процесса пишется файл-сентинель с кодом возврата,
@@ -426,7 +484,7 @@ async def _stream_with_terminal(
     os.close(fd)
     log_file = Path(log_path)
     exit_file = log_file.with_name(log_file.name + ".exit")
-    # Лог-файл гарантированно существует ДО запуска окна Get-Content -Wait:
+    # Лог-файл гарантированно существует ДО запуска окна tail-скрипта:
     # иначе окно мгновенно закрывается с ошибкой «файл не найден».
     log_file.touch(exist_ok=True)
 
@@ -446,28 +504,26 @@ async def _stream_with_terminal(
             process_callback(proc.pid)
         waiter = asyncio.create_task(proc.wait())
 
-        # 2) Видимое окно живого лога (Get-Content -Wait по тому же файлу).
-        #    ВАЖНО (Windows 11): запуск через классический хост консоли
-        #    ``conhost.exe powershell …`` БЕЗ CREATE_NEW_CONSOLE и БЕЗ
-        #    stdin=DEVNULL. Прямой вызов powershell.exe с CREATE_NEW_CONSOLE
-        #    из фонового сервера перехватывается Windows Terminal без привязки
-        #    stdout — окно открывается абсолютно чёрным. conhost.exe открывает
-        #    нативное окно консоли, где Write-Host и Get-Content -Wait рисуют
-        #    текст напрямую в буфер экрана.
+        # 2) Видимое окно живого лога (инкрементальный tail того же файла).
+        #    ВАЖНО (Windows 11, проверено эмпирически): окно открывается через
+        #    powershell-обёртку командой ``Start-Process conhost.exe powershell
+        #    -File <script.ps1>``. Прямой CreateProcess для conhost.exe из
+        #    фонового сервера убивается мгновенно (окна нет вообще), powershell
+        #    с CREATE_NEW_CONSOLE даёт невидимую консоль, cmd /c start окна не
+        #    создаёт — только Start-Process создаёт нативное окно классического
+        #    хоста консоли. Скрипт .ps1 записан в UTF-8 С BOM (без BOM PowerShell
+        #    5.1 читает его как ANSI и падает на кириллице с ParserError).
         tail_proc: asyncio.subprocess.Process | None = None
+        script_path: Path | None = None
         if IS_WINDOWS:
             try:
+                script_path = _write_tail_script(log_file, exit_file, workspace, agent_name)
                 tail_proc = await asyncio.create_subprocess_exec(
-                    "conhost",
-                    "powershell",
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    _build_tail_command(log_file, exit_file, workspace, agent_name),
+                    *_build_tail_launcher(script_path),
                     cwd=str(workspace),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
                 )
                 tail_launched = True
             except OSError:
@@ -501,13 +557,22 @@ async def _stream_with_terminal(
             exit_code = proc.returncode if proc.returncode is not None else -1
             with contextlib.suppress(OSError):
                 exit_file.write_text(str(exit_code), encoding="utf-8")
-            # Очистка: если окно живого лога открыто, оно удалит файлы само
-            # (лог может быть ещё занят его Get-Content -Wait — тогда пропуск).
-            with contextlib.suppress(OSError):
-                log_file.unlink(missing_ok=True)
+            # Очистка: если окно живого лога открыто, оно само дочитает лог и
+            # удалит лог, сентинель и свой .ps1 (после Read-Host при ошибке —
+            # когда пользователь закроет окно). Раннер НЕ удаляет лог сразу:
+            # unlink в момент опроса окна ловил PermissionError (окно читает
+            # файл каждые 300 мс), а окно могло потерять хвост лога. Раннер
+            # подчищает осколки best-effort только когда окна нет.
             if not tail_launched:
                 with contextlib.suppress(OSError):
+                    log_file.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
                     exit_file.unlink(missing_ok=True)
+            if script_path is not None:
+                # Скрипт PowerShell уже загружен в память окна — удалять безопасно;
+                # спасает, если окно было убито до самоудаления.
+                with contextlib.suppress(OSError):
+                    script_path.unlink(missing_ok=True)
 
 
 # ─── Публичный API ──────────────────────────────────────────────────────────
