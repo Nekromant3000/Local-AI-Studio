@@ -256,6 +256,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  // Загрузка целой папки с устройства (webkitdirectory) + скачивание ZIP.
+  const [uploadingFolder, setUploadingFolder] = useState(false);
+  const [downloadingWorkspace, setDownloadingWorkspace] = useState(false);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
 
   // Доверенные устройства: журнал + статус текущего клиента (isLocal/isTrusted).
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -364,6 +368,53 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     } finally {
       setUploadingFiles(false);
       if (uploadInputRef.current) uploadInputRef.current.value = "";
+    }
+  };
+
+  /** Загрузка папки с устройства: фильтруем мусор зависимостей и отправляем
+   *  файлы с относительными путями на /api/fs/upload-workspace. */
+  const handleUploadFolder = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || uploadingFolder || !activeId) return;
+    const excludedDirs = new Set(["node_modules", ".venv", "venv", ".git", "__pycache__", "dist"]);
+    const files: File[] = [];
+    const relativePaths: string[] = [];
+    for (const file of Array.from(fileList)) {
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      const parts = rel.split("/");
+      if (parts.some((part) => excludedDirs.has(part))) continue;
+      files.push(file);
+      relativePaths.push(rel);
+    }
+    if (!files.length) {
+      setNotice("В папке нет файлов (после фильтрации node_modules/.venv/.git/__pycache__/dist)");
+      if (folderInputRef.current) folderInputRef.current.value = "";
+      return;
+    }
+    setUploadingFolder(true);
+    try {
+      const rootName = files[0] ? (files[0] as File & { webkitRelativePath?: string }).webkitRelativePath?.split("/")[0] || "workspace" : "workspace";
+      const result = await api.uploadWorkspace(activeId, rootName, files, relativePaths);
+      await refreshWorkspace();
+      setNotice(
+        `Загружена папка: ${result.fileCount} файлов → ${result.path}`,
+      );
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setUploadingFolder(false);
+      if (folderInputRef.current) folderInputRef.current.value = "";
+    }
+  };
+
+  const handleDownloadWorkspace = async () => {
+    if (!activeId || downloadingWorkspace) return;
+    setDownloadingWorkspace(true);
+    try {
+      await api.downloadWorkspace(activeId);
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setDownloadingWorkspace(false);
     }
   };
 
@@ -1676,8 +1727,44 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   className="hidden"
                   onChange={(event) => void handleUploadFiles(event.target.files)}
                 />
+                <button
+                  type="button"
+                  className="chip py-0.5 text-[9.5px]"
+                  title="Загрузить целую папку с устройства: она станет рабочей папкой чата (node_modules/.venv/.git/__pycache__/dist пропускаются)"
+                  onClick={() => folderInputRef.current?.click()}
+                  disabled={uploadingFolder}
+                >
+                  {uploadingFolder ? (
+                    <Loader2 size={10} className="spin" />
+                  ) : (
+                    <Upload size={10} />
+                  )}
+                  Загрузить папку с устройства
+                </button>
+                <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                  onChange={(event) => void handleUploadFolder(event.target.files)}
+                />
                 {workspace && (
                   <>
+                    <button
+                      type="button"
+                      className="chip py-0.5 text-[9.5px]"
+                      title="Скачать рабочую папку чата ZIP-архивом (без node_modules/.venv/.git/__pycache__)"
+                      onClick={() => void handleDownloadWorkspace()}
+                      disabled={downloadingWorkspace || !workspace.exists}
+                    >
+                      {downloadingWorkspace ? (
+                        <Loader2 size={10} className="spin" />
+                      ) : (
+                        <Download size={10} />
+                      )}
+                      Скачать папку (ZIP)
+                    </button>
                     <button
                       type="button"
                       className="chip py-0.5 text-[9.5px]"

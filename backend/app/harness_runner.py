@@ -19,17 +19,21 @@
   временный UTF-8 файл в ``tempfile.gettempdir()``, а команда читает его
   через ``$prompt = Get-Content -Raw -Encoding UTF8 '...'; opencode run $prompt``;
   файл удаляется в ``finally``.
-* ``harnessShowTerminal == true`` (Windows): процесс стартует в отдельном
-  видимом окне PowerShell; сразу при открытии печатается заголовок запуска
-  (``Write-Host``: агент, рабочая папка, статус), чтобы окно не выглядело
-  пустым чёрным экраном; вывод дублируется через ``Out-File -Encoding utf8
-  -Append`` во временный лог-файл (совместимо с PowerShell 5.1, где у
-  ``Tee-Object`` НЕТ параметра ``-Encoding``), а раннер параллельно читает
-  новые строки из лога;
-  при ненулевом коде возврата окно удерживается открытым (``Read-Host``),
-  чтобы ошибка была видна пользователю.
+* ``harnessShowTerminal == true`` (Windows): сам процесс CLI-агента запускается
+  В ФОНЕ (скрыто) со стандартным выводом в UTF-8 лог-файл, а параллельно
+  открывается видимое окно консоли, которое живьём стримит этот лог командой
+  ``Get-Content -Path '<log>' -Wait -Encoding UTF8`` (внутри ``Start-Job``,
+  чтобы окно могло закрыться после завершения агента). В начале окна печатается
+  заголовок (``Write-Host``: агент, рабочая папка, статус) — чёрного экрана нет;
+  после завершения процесса окно закрывается автоматически (успех) или
+  удерживается открытым (``Read-Host`` при ошибке). Раннер параллельно читает
+  те же новые строки из лога и отдаёт их в SSE-поток.
 * ``harnessShowTerminal == false``: запуск через ``asyncio``-процесс PowerShell
   с построчным захватом ``stdout``/``stderr`` и поддержкой отмены.
+* Watchdog (обе режима): если агент не выдаёт ни одной новой строки дольше
+  ``HARNESS_STALL_TIMEOUT_SEC`` (150 с) или превышен общий лимит
+  ``HARNESS_TOTAL_TIMEOUT_SEC`` (420 с), процесс принудительно завершается,
+  а в поток отдаётся сообщение об обрыве по таймауту.
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -60,6 +65,22 @@ IS_WINDOWS = os.name == "nt"
 LOG_POLL_INTERVAL = 0.25
 # Интервал проверки cancel_event в скрытом режиме (секунды).
 CANCEL_POLL_INTERVAL = 0.25
+# Интервал проверки watchdog-таймера в stream_harness (секунды).
+WATCHDOG_POLL_INTERVAL = 1.0
+
+# Watchdog-защита от зависания CLI-агента: если агент не выдаёт ни одной новой
+# строки вывода дольше HARNESS_STALL_TIMEOUT_SEC секунд (или превышен общий
+# лимит HARNESS_TOTAL_TIMEOUT_SEC), процесс принудительно завершается и в
+# поток отдаётся сообщение об обрыве по таймауту.
+HARNESS_STALL_TIMEOUT_SEC = 150.0
+HARNESS_TOTAL_TIMEOUT_SEC = 420.0
+
+# Сообщение об обрыве по таймауту (уходит и в SSE-поток, и в output харнеса).
+HARNESS_TIMEOUT_MESSAGE = (
+    "⏱ Обрыв по таймауту: CLI-агент не выдавал вывода дольше "
+    f"{int(HARNESS_STALL_TIMEOUT_SEC)} секунд (или превышен общий лимит "
+    f"{int(HARNESS_TOTAL_TIMEOUT_SEC)} секунд) — процесс принудительно завершён."
+)
 
 # Кодовая страница 65001 (UTF-8) + UTF-8 для ввода/вывода консоли: без этого
 # PowerShell на Windows пишет в лог-файл и перенаправление в OEM/UTF-16LE,
@@ -144,6 +165,27 @@ def write_prompt_file(prompt_text: str) -> Path:
 def _ps_quote(path: Path) -> str:
     """Экранирует путь для одинарных кавычек PowerShell ('' — апостроф)."""
     return str(path).replace("'", "''")
+
+
+async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+    """Принудительно завершает процесс CLI-агента (watchdog / отмена).
+
+    На Windows убивается ВЕСЬ ДЕРЕВО процессов (``taskkill /F /T``): команда
+    выполняется через PowerShell-обёртку, и без /T дочерний opencode/claude
+    переживёт смерть обёртки и продолжит висеть, удерживая лог-файл."""
+    if proc.returncode is not None:
+        return
+    if IS_WINDOWS and proc.pid:
+        with contextlib.suppress(Exception):
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill", "/F", "/T", "/PID", str(proc.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(killer.wait(), timeout=10)
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
 
 
 def _powershell_argv(command: str, prompt_file: Path) -> list[str]:
@@ -269,9 +311,13 @@ async def _stream_hidden(
             watcher.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await watcher
+        # Отмена (watchdog-таймер stream_harness или закрытие потребителя):
+        # процесс агента убивается вместе с деревом, иначе PowerShell-обёртка
+        # и её дочерний CLI останутся висеть.
+        await _terminate_process(proc)
 
 
-# ─── Видимый терминал (Windows): PowerShell + Out-File в лог-файл ───────────
+# ─── Видимый терминал (Windows): фоновый агент + живое окно Get-Content -Wait ─
 
 
 def _read_new_lines(log_file: Path, offset: int) -> tuple[list[str], int]:
@@ -301,6 +347,48 @@ def _read_new_lines(log_file: Path, offset: int) -> tuple[list[str], int]:
     return lines, offset + cut + 1
 
 
+def _build_tail_command(log_file: Path, exit_file: Path, workspace: Path, agent_name: str) -> str:
+    """Командная строка видимого окна «живого лога» (PowerShell 5.1).
+
+    Окно НЕ запускает агента само (иначе opencode/конвейер перехватывает буфер
+    экрана и окно выглядит чёрным): оно только стримит UTF-8 лог-файл команды
+    ``Get-Content -Path '<log>' -Wait -Encoding UTF8``, запущенной внутри
+    ``Start-Job``. В цикле опроса окно печатает новые строки (``Receive-Job``)
+    и ждёт файл-сентинель ``<log>.exit``, который раннер пишет после завершения
+    процесса агента. После сентинеля: долив хвоста лога, остановка job и
+    автозакрытие (успех, код 0) либо пауза ``Read-Host`` (ошибка). В конце
+    окно само удаляет лог и сентинель."""
+    safe_log = _ps_quote(log_file)
+    safe_exit = _ps_quote(exit_file)
+    safe_workspace = _ps_quote(workspace)
+    safe_agent = str(agent_name or "CLI-агент").replace("'", "''")
+    return (
+        f"{PS_UTF8_PREAMBLE}; "
+        f"Write-Host '=== {safe_agent} — Local-AI-Studio ===' -ForegroundColor Cyan; "
+        f"Write-Host ('Рабочая папка: {safe_workspace}'); "
+        "Write-Host 'Живой лог CLI-агента — строки появляются в реальном времени.'; "
+        f"$job = Start-Job -ScriptBlock {{ param($p) Get-Content -Path $p -Wait -Encoding UTF8 }} "
+        f"-ArgumentList '{safe_log}'; "
+        f"while (-not (Test-Path -LiteralPath '{safe_exit}')) {{ "
+        "Receive-Job -Job $job -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ([string]$_) }; "
+        "Start-Sleep -Milliseconds 300 "
+        "}}; "
+        "Start-Sleep -Milliseconds 800; "
+        "Receive-Job -Job $job -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ([string]$_) }; "
+        "Stop-Job -Job $job -ErrorAction SilentlyContinue; "
+        "Remove-Job -Job $job -Force -ErrorAction SilentlyContinue; "
+        f"$code = (Get-Content -Raw -LiteralPath '{safe_exit}' -ErrorAction SilentlyContinue); "
+        "if ($code -and $code.Trim() -ne '0') { "
+        "Write-Host ('CLI-агент завершился с ошибкой (код ' + $code.Trim() + ').') -ForegroundColor Red; "
+        "Read-Host 'Нажмите Enter, чтобы закрыть окно' "
+        "} else { "
+        "Write-Host 'Готово. Окно закроется автоматически через 3 секунды.' -ForegroundColor Green; "
+        "Start-Sleep -Seconds 3 "
+        "}; "
+        f"Remove-Item -LiteralPath '{safe_log}','{safe_exit}' -ErrorAction SilentlyContinue"
+    )
+
+
 async def _stream_with_terminal(
     command: str,
     prompt_file: Path,
@@ -308,78 +396,90 @@ async def _stream_with_terminal(
     cancel_event: asyncio.Event | None,
     agent_name: str = "CLI-агент",
 ) -> AsyncIterator[str]:
-    """Видимое окно PowerShell на ПК: команда выполняется в нём, вывод
-    печатается в окно и дублируется через ``Out-File -Encoding utf8 -Append``
-    во временный лог (PowerShell 5.1 не поддерживает ``Tee-Object -Encoding``,
-    поэтому используется конвейер ``ForEach-Object { $_; $_ | Out-File ... }``),
-    раннер читает лог построчно в реальном времени.
+    """Настоящее живое окно логов на ПК (Windows).
 
-    Сразу при открытии окна печатается заголовок запуска (``Write-Host``:
-    имя агента, рабочая папка, статус) — окно никогда не выглядит пустым
-    чёрным экраном, пока дочерняя CLI-утилита ещё буферизует вывод.
+    Процесс CLI-агента запускается В ФОНЕ (скрыто), а его stdout+stderr пишутся
+    напрямую в UTF-8 лог-файл — никакого чёрного экрана с перехваченным буфером.
+    Параллельно открывается видимое окно консоли, которое стримит этот лог
+    ``Get-Content -Wait`` (см. ``_build_tail_command``): заголовок через
+    ``Write-Host``, строки в реальном времени, автозакрытие после успеха или
+    пауза ``Read-Host`` при ошибке.
 
-    Многострочный промпт передаётся НЕ аргументом командной строки (иначе
-    PowerShell/cmd ломается на кавычках и переносах), а читается из
-    временного UTF-8 файла: ``$prompt = Get-Content -Raw -Encoding UTF8 ...``.
-    При ненулевом коде возврата окно остаётся открытым (Read-Host), чтобы
-    пользователь успел увидеть ошибку."""
+    Раннер параллельно читает те же новые строки из лога и отдаёт их в
+    SSE-поток. После завершения процесса пишется файл-сентинель с кодом возврата,
+    дочитывается остаток лога, временные файлы удаляются."""
     fd, log_path = tempfile.mkstemp(prefix="las-harness-", suffix=".log")
     os.close(fd)
     log_file = Path(log_path)
-    safe_log = _ps_quote(log_file)
-    safe_agent = str(agent_name or "CLI-агент").replace("'", "''")
-    # Заголовок пишется в консоль хоста (не в stdout-конвейер), поэтому в лог
-    # не попадает и раннер его не дублирует — он только для видимого окна.
-    header = (
-        f"Write-Host '=== {safe_agent} — Local-AI-Studio ===' -ForegroundColor Cyan; "
-        "Write-Host ('Рабочая папка: ' + $PWD.Path); "
-        "Write-Host 'Выполняется задача... вывод появится ниже.'; "
-    )
-    ps_command = (
-        f"{PS_UTF8_PREAMBLE}; "
-        "$ErrorActionPreference = 'Continue'; "
-        f"{header}"
-        f"$prompt = Get-Content -Raw -Encoding UTF8 '{_ps_quote(prompt_file)}'; "
-        f"& {{ {command} 2>&1 }} | ForEach-Object {{ $_; $_ | Out-File -FilePath '{safe_log}' -Encoding utf8 -Append }}; "
-        'if ($LASTEXITCODE -ne 0) { Read-Host "Ошибка CLI-агента. Нажмите Enter" }'
-    )
-    creationflags = (
-        getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010) if IS_WINDOWS else 0
-    )
-    proc = await asyncio.create_subprocess_exec(
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        ps_command,
-        cwd=str(workspace),
-        creationflags=creationflags,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-    )
-    offset = 0
-    try:
-        while True:
-            new_lines, offset = _read_new_lines(log_file, offset)
-            for line in new_lines:
-                yield line
-            if proc.returncode is not None:
-                # Процесс завершился: дочитываем остаток лога и выходим.
+    exit_file = log_file.with_name(log_file.name + ".exit")
+
+    tail_launched = False
+    with log_file.open("ab", buffering=0) as log_handle:
+        # 1) Агент — в фоне, вывод прямо в UTF-8 лог-файл (stderr слитно).
+        proc = await asyncio.create_subprocess_exec(
+            *_run_argv(command, prompt_file),
+            cwd=str(workspace),
+            stdout=log_handle,
+            stderr=asyncio.subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        waiter = asyncio.create_task(proc.wait())
+
+        # 2) Видимое окно живого лога (Get-Content -Wait по тому же файлу).
+        tail_proc: asyncio.subprocess.Process | None = None
+        if IS_WINDOWS:
+            creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+            try:
+                tail_proc = await asyncio.create_subprocess_exec(
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    _build_tail_command(log_file, exit_file, workspace, agent_name),
+                    cwd=str(workspace),
+                    creationflags=creationflags,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                )
+                tail_launched = True
+            except OSError:
+                # Окно не открылось — лог всё равно уходит в SSE-поток.
+                tail_proc = None
+
+        offset = 0
+        try:
+            while True:
                 new_lines, offset = _read_new_lines(log_file, offset)
                 for line in new_lines:
                     yield line
-                break
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            await asyncio.sleep(LOG_POLL_INTERVAL)
-    finally:
-        if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-        with contextlib.suppress(OSError):
-            log_file.unlink(missing_ok=True)
+                if waiter.done():
+                    # Процесс завершился: дочитываем остаток лога и выходим.
+                    new_lines, offset = _read_new_lines(log_file, offset)
+                    for line in new_lines:
+                        yield line
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                await asyncio.sleep(LOG_POLL_INTERVAL)
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await waiter
+            # Сентинель с кодом возврата: видимое окно по нему закрывается/жмёт паузу.
+            exit_code = proc.returncode if proc.returncode is not None else -1
+            with contextlib.suppress(OSError):
+                exit_file.write_text(str(exit_code), encoding="utf-8")
+            # Очистка: если окно живого лога открыто, оно удалит файлы само
+            # (лог может быть ещё занят его Get-Content -Wait — тогда пропуск).
+            with contextlib.suppress(OSError):
+                log_file.unlink(missing_ok=True)
+            if not tail_launched:
+                with contextlib.suppress(OSError):
+                    exit_file.unlink(missing_ok=True)
 
 
 # ─── Публичный API ──────────────────────────────────────────────────────────
@@ -399,7 +499,15 @@ async def stream_harness(
 
     Бросает ``HarnessError`` при отказе в запуске (гость, пустая/защищённая
     папка, неизвестный пресет, пустой промпт).
-    """
+
+    Watchdog-защита от зависания: внутренний генератор стриминга крутится
+    фоновой задачей-накачкой в ``asyncio.Queue``, а здесь строки расходуются
+    через ``wait_for`` с периодом ``WATCHDOG_POLL_INTERVAL``. Если агент не
+    выдаёт ни одной новой строки дольше ``HARNESS_STALL_TIMEOUT_SEC`` секунд
+    (или превышен общий лимит ``HARNESS_TOTAL_TIMEOUT_SEC``), задача
+    накачки отменяется — это убивает процесс CLI-агента в ``finally``
+    внутреннего генератора — и в поток отдаётся сообщение об обрыве по
+    таймауту."""
     if not (is_local or is_trusted):
         raise HarnessError(
             "Запуск CLI-агента доступен только локальному ПК или доверенному устройству."
@@ -414,25 +522,76 @@ async def stream_harness(
     # многострочного текста с кавычками в аргумент команды ломает парсер
     # PowerShell/cmd (окно закрывается с ошибкой почти мгновенно).
     prompt_file = write_prompt_file(prompt_text)
+
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    done_marker = object()
+    pump_error: BaseException | None = None
+
+    async def _pump() -> None:
+        """Фоновая накачка строк внутреннего генератора в очередь."""
+        nonlocal pump_error
+        try:
+            if show_terminal and IS_WINDOWS:
+                inner = _stream_with_terminal(
+                    command,
+                    prompt_file,
+                    workspace,
+                    cancel_event,
+                    agent_name=str(current.get("harnessPreset") or "").strip() or "CLI-агент",
+                )
+            else:
+                inner = _stream_hidden(command, prompt_file, workspace, cancel_event)
+            async for line in inner:
+                await queue.put(line)
+        except BaseException as exc:  # noqa: BLE001 — пробросим потребителю ниже
+            pump_error = exc
+        finally:
+            queue.put_nowait(done_marker)
+
     try:
         command = resolve_harness_command(current, "$prompt")
-        if show_terminal and IS_WINDOWS:
-            async for line in _stream_with_terminal(
-                command,
-                prompt_file,
-                workspace,
-                cancel_event,
-                agent_name=str(current.get("harnessPreset") or "").strip() or "CLI-агент",
-            ):
-                yield line
-        else:
-            async for line in _stream_hidden(
-                command, prompt_file, workspace, cancel_event
-            ):
-                yield line
-    finally:
+    except HarnessError:
         with contextlib.suppress(OSError):
             prompt_file.unlink(missing_ok=True)
+        raise
+
+    pump_task = asyncio.create_task(_pump())
+    started_at = time.monotonic()
+    last_line_at = started_at
+    timed_out = False
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(
+                    queue.get(), timeout=WATCHDOG_POLL_INTERVAL
+                )
+            except asyncio.TimeoutError:
+                now = time.monotonic()
+                if (
+                    now - last_line_at >= HARNESS_STALL_TIMEOUT_SEC
+                    or now - started_at >= HARNESS_TOTAL_TIMEOUT_SEC
+                ):
+                    timed_out = True
+                    break
+                continue
+            if item is done_marker:
+                break
+            last_line_at = time.monotonic()
+            yield item
+    finally:
+        # Отмена задачи накачки проталкивает CancelledError во внутренний
+        # генератор — его finally убивает процесс CLI-агента.
+        if not pump_task.done():
+            pump_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await pump_task
+        with contextlib.suppress(OSError):
+            prompt_file.unlink(missing_ok=True)
+
+    if timed_out:
+        yield HARNESS_TIMEOUT_MESSAGE
+    elif pump_error is not None:
+        raise pump_error
 
 
 async def run_harness(

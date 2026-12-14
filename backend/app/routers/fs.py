@@ -8,17 +8,36 @@
 
 from __future__ import annotations
 
+import io
+import re
+import shutil
 import string
 import time
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, UploadFile
+from fastapi import (
+    APIRouter,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
-from ..config import UPLOAD_DIR
+from ..config import REMOTE_WORKSPACES_DIR, UPLOAD_DIR
 from ..harness_runner import is_protected_workspace
+from ..python_executor import (
+    WorkspaceError,
+    save_workspace_meta,
+    workspace_dir_for,
+)
+from .auth import auth_state
 
 router = APIRouter(prefix="/api/fs", tags=["fs"])
 
@@ -206,3 +225,194 @@ async def upload_files(
             raise HTTPException(500, f"Не удалось сохранить «{name}»: {exc}") from exc
         saved.append({"name": destination.name, "path": str(destination), "size": size})
     return {"ok": True, "dir": str(target_dir), "saved": saved}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Удалённые рабочие папки: клиент (телефон / ноутбук) загружает целую папку
+# с устройства, бэкенд раскладывает её в изолированный каталог
+# data/remote_workspaces/<метка времени>_<имя>/ и привязывает к чату как
+# рабочую папку. Оригинальные чаты Google AI Studio не трогаем никогда.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Папки, которые никогда не сохраняем/не упаковываем (мусор зависимостей).
+EXCLUDED_DIR_NAMES = {"node_modules", ".venv", "venv", ".git", "__pycache__", ".las_backup"}
+
+MAX_REMOTE_WORKSPACE_FILES = 2000
+MAX_REMOTE_WORKSPACE_FILE_BYTES = 100 * 1024 * 1024
+
+
+def _safe_relative_path(raw: str) -> PurePosixPath | None:
+    """Безопасный относительный путь файла внутри рабочей папки.
+
+    Нормализуем ``\\`` → ``/``, выкидываем ``..`` и абсолютные префиксы,
+    отбрасываем файлы внутри исключённых папок (node_modules и т.п.).
+    """
+    text = str(raw or "").replace("\\", "/").lstrip("/")
+    if not text:
+        return None
+    parts: list[str] = []
+    for part in PurePosixPath(text).parts:
+        if part in ("", ".", ".."):
+            continue
+        if part in EXCLUDED_DIR_NAMES:
+            return None
+        parts.append(part)
+    if not parts:
+        return None
+    return PurePosixPath(*parts)
+
+
+def _unique_remote_dir(name: str) -> Path:
+    """Изолированный каталог ``<метка времени>_<безопасное имя>``."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe_name = re.sub(r"[^\w\-\.]+", "_", str(name or "").strip(), flags=re.ASCII)
+    safe_name = safe_name.strip("._") or "workspace"
+    base = REMOTE_WORKSPACES_DIR / f"{stamp}_{safe_name[:80]}"
+    candidate = base
+    counter = 2
+    while candidate.exists():
+        candidate = REMOTE_WORKSPACES_DIR / f"{stamp}_{safe_name[:80]}-{counter}"
+        counter += 1
+    return candidate
+
+
+@router.post("/upload-workspace")
+async def upload_workspace(
+    request: Request,
+    chatId: str = Form(...),
+    name: str = Form(default=""),
+    files: list[UploadFile] = File(...),
+    relativePaths: list[str] = Form(default=[]),
+) -> dict[str, Any]:
+    """Загрузка папки с устройства: файлы с относительными путями раскладываются
+    в изолированный каталог data/remote_workspaces/ и привязываются к чату."""
+    state = auth_state(request)
+    if not state["authenticated"]:
+        raise HTTPException(401, "Нужен PIN сетевого доступа")
+    if not files:
+        raise HTTPException(400, "Не передано ни одного файла")
+    if len(files) > MAX_REMOTE_WORKSPACE_FILES:
+        raise HTTPException(400, f"Слишком много файлов (максимум {MAX_REMOTE_WORKSPACE_FILES})")
+
+    target_dir = await run_in_threadpool(_unique_remote_dir, name)
+    await run_in_threadpool(target_dir.mkdir, parents=True)
+
+    saved_count = 0
+    total_size = 0
+    used_names: set[str] = set()
+    for index, upload in enumerate(files):
+        raw_rel = relativePaths[index] if index < len(relativePaths) else ""
+        rel = _safe_relative_path(raw_rel or (upload.filename or f"file_{index}"))
+        if rel is None:
+            continue  # путь уходит в исключённую папку или некорректен — пропускаем
+        destination = target_dir.joinpath(*rel.parts)
+        # Коллизия имён в одной загрузке: добавляем счётчик перед расширением.
+        key = str(destination).lower()
+        if key in used_names or destination.exists():
+            destination = destination.with_name(
+                f"{destination.stem}-{index}{destination.suffix}"
+            )
+        used_names.add(str(destination).lower())
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            size = 0
+            with destination.open("wb") as handle:
+                while True:
+                    chunk = await upload.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_REMOTE_WORKSPACE_FILE_BYTES:
+                        handle.close()
+                        destination.unlink(missing_ok=True)
+                        raise HTTPException(
+                            400,
+                            f"Файл «{rel}» больше {MAX_REMOTE_WORKSPACE_FILE_BYTES // (1024 * 1024)} МБ",
+                        )
+                    handle.write(chunk)
+        except OSError as exc:
+            raise HTTPException(500, f"Не удалось сохранить «{rel}»: {exc}") from exc
+        saved_count += 1
+        total_size += size
+
+    if saved_count == 0:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise HTTPException(400, "Не сохранено ни одного файла (все пути отклонены)")
+
+    # Привязка загруженной папки к чату как рабочей.
+    try:
+        await run_in_threadpool(save_workspace_meta, chatId, target_dir)
+    except WorkspaceError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return {
+        "ok": True,
+        "path": str(target_dir),
+        "fileCount": saved_count,
+        "size": total_size,
+    }
+
+
+@router.get("/download-workspace")
+async def download_workspace(
+    request: Request,
+    chatId: str = Query(...),
+) -> Response:
+    """ZIP-архив текущей рабочей папки чата (без node_modules/.venv/.git/
+    __pycache__/.las_backup) для скачивания на устройство."""
+    state = auth_state(request)
+    if not state["authenticated"]:
+        raise HTTPException(401, "Нужен PIN сетевого доступа")
+    workspace = await run_in_threadpool(workspace_dir_for, chatId)
+    if workspace is None:
+        raise HTTPException(404, "У чата нет привязанной рабочей папки")
+
+    def _build_zip() -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in workspace.rglob("*"):
+                if not path.is_file():
+                    continue
+                if any(part in EXCLUDED_DIR_NAMES for part in path.relative_to(workspace).parts):
+                    continue
+                try:
+                    archive.write(path, arcname=str(path.relative_to(workspace)))
+                except OSError:
+                    continue
+        return buffer.getvalue()
+
+    data = await run_in_threadpool(_build_zip)
+    filename = f"workspace-{chatId}-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "X-Accel-Buffering": "no",
+    }
+    return Response(content=data, media_type="application/zip", headers=headers)
+
+
+@router.delete("/remote-workspaces")
+async def delete_remote_workspaces(request: Request) -> dict[str, Any]:
+    """Очистка временных папок data/remote_workspaces: только локальный ПК или
+    доверенное устройство (гость по PIN — 403)."""
+    state = auth_state(request)
+    if not (state["isLocal"] or state["isTrusted"]):
+        raise HTTPException(403, "TRUSTED_ONLY")
+    if not REMOTE_WORKSPACES_DIR.is_dir():
+        return {"ok": True, "removed": 0}
+
+    def _cleanup() -> int:
+        removed = 0
+        for child in REMOTE_WORKSPACES_DIR.iterdir():
+            try:
+                if child.is_dir():
+                    shutil.rmtree(child)
+                    removed += 1
+                elif child.is_file():
+                    child.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    removed = await run_in_threadpool(_cleanup)
+    return {"ok": True, "removed": removed}

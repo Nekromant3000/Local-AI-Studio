@@ -33,6 +33,10 @@ CHAT_META_DIR = DATA_DIR / "chat_meta"
 YOUTUBE_CACHE_DIR = DATA_DIR / "youtube_cache"
 # Шаг 8.1: привязки чатов к рабочим папкам ПК (Python выполняет код прямо в них).
 WORKSPACE_META_DIR = DATA_DIR / "workspaces"
+# Удалённые воркспейсы: папки, загруженные с телефона / ноутбука через
+# POST /api/fs/upload-workspace. Каждая загрузка — изолированная директория
+# remote_workspaces/<timestamp>_<safe_name>/, привязанная к своему чату.
+REMOTE_WORKSPACES_DIR = DATA_DIR / "remote_workspaces"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
@@ -192,6 +196,7 @@ def ensure_dirs() -> None:
         CHAT_META_DIR,
         YOUTUBE_CACHE_DIR,
         WORKSPACE_META_DIR,
+        REMOTE_WORKSPACES_DIR,
     ):
         path.mkdir(parents=True, exist_ok=True)
 

@@ -44,6 +44,14 @@ export interface FsUploadResult {
   saved: Array<{ name: string; path: string; size: number }>;
 }
 
+/** Результат загрузки папки с устройства (POST /api/fs/upload-workspace). */
+export interface RemoteWorkspaceUploadResult {
+  ok: boolean;
+  path: string;
+  fileCount: number;
+  size: number;
+}
+
 const API_BASE = "/api";
 
 // ─── PIN сетевого доступа (Tailscale / LAN) ────────────────────────────────
@@ -294,6 +302,61 @@ export const api = {
       body: form,
       headers: {},
     });
+  },
+
+  /** Загрузка папки с устройства: файлы + относительные пути → изолированная
+   *  рабочая папка чата (data/remote_workspaces/...). */
+  uploadWorkspace(
+    chatId: string,
+    name: string,
+    files: File[],
+    relativePaths: string[],
+  ): Promise<RemoteWorkspaceUploadResult> {
+    const form = new FormData();
+    form.append("chatId", chatId);
+    form.append("name", name);
+    for (const file of files) form.append("files", file);
+    for (const rel of relativePaths) form.append("relativePaths", rel);
+    return request(`/fs/upload-workspace`, {
+      method: "POST",
+      body: form,
+      headers: {},
+    });
+  },
+
+  /** Скачивание рабочей папки чата ZIP-архивом (имя файла из Content-Disposition). */
+  async downloadWorkspace(chatId: string): Promise<void> {
+    const response = await fetch(
+      `${API_BASE}/fs/download-workspace?chatId=${encodeURIComponent(chatId)}`,
+      { headers: requestHeaders() },
+    );
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}`;
+      try {
+        const parsed = await response.json();
+        detail = formatErrorDetail(parsed?.detail ?? parsed) || detail;
+      } catch {
+        /* тело не JSON — оставляем HTTP-код */
+      }
+      throw new ApiError(detail, response.status);
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    const filename = match?.[1] ?? `workspace-${chatId}.zip`;
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  /** Очистка временных удалённых рабочих папок (только локальный ПК / доверенный). */
+  deleteRemoteWorkspaces(): Promise<{ ok: boolean; removed: number }> {
+    return request(`/fs/remote-workspaces`, { method: "DELETE" });
   },
 
   listChats(query = "", refresh = false): Promise<ChatListResponse> {
