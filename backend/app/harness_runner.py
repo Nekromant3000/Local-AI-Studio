@@ -20,8 +20,10 @@
   через ``$prompt = Get-Content -Raw -Encoding UTF8 '...'; opencode run $prompt``;
   файл удаляется в ``finally``.
 * ``harnessShowTerminal == true`` (Windows): процесс стартует в отдельном
-  видимом окне PowerShell, вывод дублируется через ``Tee-Object`` во
-  временный лог-файл, а раннер параллельно читает новые строки из лога;
+  видимом окне PowerShell, вывод дублируется через ``Out-File -Encoding utf8
+  -Append`` во временный лог-файл (совместимо с PowerShell 5.1, где у
+  ``Tee-Object`` НЕТ параметра ``-Encoding``), а раннер параллельно читает
+  новые строки из лога;
   при ненулевом коде возврата окно удерживается открытым (``Read-Host``),
   чтобы ошибка была видна пользователю.
 * ``harnessShowTerminal == false``: запуск через ``asyncio``-процесс PowerShell
@@ -58,7 +60,7 @@ LOG_POLL_INTERVAL = 0.25
 CANCEL_POLL_INTERVAL = 0.25
 
 # Кодовая страница 65001 (UTF-8) + UTF-8 для ввода/вывода консоли: без этого
-# PowerShell на Windows пишет в Tee-Object и перенаправление в OEM/UTF-16LE,
+# PowerShell на Windows пишет в лог-файл и перенаправление в OEM/UTF-16LE,
 # кириллица превращается в кракозябры. NO_COLOR отключает ANSI-раскраски CLI.
 PS_UTF8_PREAMBLE = (
     "chcp 65001 > $null; "
@@ -267,7 +269,7 @@ async def _stream_hidden(
                 await watcher
 
 
-# ─── Видимый терминал (Windows): PowerShell + Tee-Object в лог-файл ─────────
+# ─── Видимый терминал (Windows): PowerShell + Out-File в лог-файл ───────────
 
 
 def _read_new_lines(log_file: Path, offset: int) -> tuple[list[str], int]:
@@ -304,8 +306,10 @@ async def _stream_with_terminal(
     cancel_event: asyncio.Event | None,
 ) -> AsyncIterator[str]:
     """Видимое окно PowerShell на ПК: команда выполняется в нём, вывод
-    дублируется через Tee-Object во временный лог, раннер читает лог
-    построчно в реальном времени.
+    печатается в окно и дублируется через ``Out-File -Encoding utf8 -Append``
+    во временный лог (PowerShell 5.1 не поддерживает ``Tee-Object -Encoding``,
+    поэтому используется конвейер ``ForEach-Object { $_; $_ | Out-File ... }``),
+    раннер читает лог построчно в реальном времени.
 
     Многострочный промпт передаётся НЕ аргументом командной строки (иначе
     PowerShell/cmd ломается на кавычках и переносах), а читается из
@@ -320,8 +324,8 @@ async def _stream_with_terminal(
         f"{PS_UTF8_PREAMBLE}; "
         "$ErrorActionPreference = 'Continue'; "
         f"$prompt = Get-Content -Raw -Encoding UTF8 '{_ps_quote(prompt_file)}'; "
-        f"& {{ {command} 2>&1 | Tee-Object -FilePath '{safe_log}' -Encoding utf8 }}; "
-        'if ($LASTEXITCODE -ne 0) { Read-Host "Ошибка. Нажмите Enter..." }'
+        f"& {{ {command} 2>&1 }} | ForEach-Object {{ $_; $_ | Out-File -FilePath '{safe_log}' -Encoding utf8 -Append }}; "
+        'if ($LASTEXITCODE -ne 0) { Read-Host "Ошибка CLI-агента. Нажмите Enter" }'
     )
     creationflags = (
         getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010) if IS_WINDOWS else 0
