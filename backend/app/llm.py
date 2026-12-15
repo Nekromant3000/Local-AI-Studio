@@ -32,7 +32,7 @@ from .config import (
 )
 from . import search_service
 from .docx import docx_bytes_to_markdown
-from .harness_runner import HarnessError, stream_harness
+from .harness_runner import HarnessError, is_heartbeat_line, stream_harness
 from .python_executor import collect_chat_files, list_workspace_files, run_python_code, workspace_dir_for
 from .tokens import (
     ANCHOR_MESSAGES,
@@ -1672,7 +1672,11 @@ async def iter_completion_with_python(
                             settings=harness_settings,
                             process_callback=harness_process_callback,
                         ):
-                            lines.append(line)
+                            # Служебные хартбиты молчания («⏳ …») показываем в
+                            # живом логе UI, но НЕ включаем в отчёт вывода:
+                            # output уходит модели как результат работы агента.
+                            if not is_heartbeat_line(line):
+                                lines.append(line)
                             yield {"type": "harness_log", "attempt": harness_attempts, "line": line}
                     except HarnessError as exc:
                         harness_success = False

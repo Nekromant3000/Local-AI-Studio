@@ -46,6 +46,28 @@
   размышлений в stdout — watchdog не срабатывает во время рассуждений) и
   ``--standalone`` (приватный сервер вместо фонового сервиса — генерация идёт
   в дочерних процессах обёртки, которые надёжно убиваются при отмене).
+* Heartbeat-строки молчания: opencode 2.2.7 перед ПЕРВЫМ шагом модели может
+  ждать десятки секунд (внутренний SSE-запрос ``GET /api/event`` к приватному
+  серверу со span 51–154 с — замерено эмпирически; это НЕ медленный LM Studio
+  (844 мс на тёплом запросе) и НЕ буферизация stdout (``--format json``
+  флашится по событиям, но события приходят на границах частей — та же
+  гранулярность, что у дефолтного формата)). Из-за этого карточка и окно
+  терминала молчали минуты после заголовка. Раннер в паузе выводит служебную
+  строку «⏳ …» (в терминальном режиме — прямо в лог-файл, поэтому её видят
+  И окно, И SSE-карточка). Хартбиты не попадают в отчёт вывода агента
+  (``is_heartbeat_line``) и НЕ сбрасывают stall-таймер watchdog.
+* ``kill_process_tree(pid)`` — публичный помощник принудительной зачистки
+  дерева процессов (CIM-обход потомков + ``taskkill /F /T``): используется и
+  раннером (watchdog/отмена), и роутером POST /cancel, чтобы кнопка
+  «Остановить» убивала ВЕСЬ стек powershell → opencode → приватный сервер.
+* Устойчивость к разрыву SSE-соединения: starlette 1.x отменяет задачу-хост
+  стрима и anyio ПОВТОРНО доставляет CancelledError до завершения задачи —
+  любой ``await`` в finally ловил вторую отмену и обрывал зачистку на полпути
+  (opencode переживал отмену, замерено в E2E). Поэтому: (1) ``stream_harness``
+  ждёт задачу накачки через ``asyncio.shield`` (внутреннюю задачу повторные
+  отмены не достают); (2) оба внутренних стрима вызывают синхронный
+  ``_kill_tree_nowait`` (``subprocess.Popen`` taskkill, ноль await'ов —
+  отменить нечем) ПЕРЕД вежливым ``await _terminate_process``.
 """
 
 from __future__ import annotations
@@ -96,6 +118,27 @@ HARNESS_TIMEOUT_MESSAGE = (
     f"{int(HARNESS_STALL_TIMEOUT_SEC)} секунд (или превышен общий лимит "
     f"{int(HARNESS_TOTAL_TIMEOUT_SEC)} секунд) — процесс принудительно завершён."
 )
+
+# Heartbeat-пауза молчания CLI-агента (секунды): пока агент не выдаёт вывода,
+# раннер периодически печатает служебную строку «⏳ …» — карточка и окно
+# терминала не выглядят «зависшими» во время внутренних пауз opencode (ожидание
+# первого шага модели, долгие рассуждения, тихие файловые операции).
+HARNESS_HEARTBEAT_INTERVAL_SEC = 20.0
+HARNESS_HEARTBEAT_PREFIX = "⏳"
+
+
+def _heartbeat_line(silent_sec: float) -> str:
+    """Служебная heartbeat-строка молчания (см. HARNESS_HEARTBEAT_INTERVAL_SEC)."""
+    return (
+        f"{HARNESS_HEARTBEAT_PREFIX} CLI-агент работает — "
+        f"{int(silent_sec)} с без вывода (модель думает или готовит запрос)…"
+    )
+
+
+def is_heartbeat_line(line: str) -> bool:
+    """True для служебной heartbeat-строки: такие строки показываются в UI, но
+    НЕ включаются в отчёт вывода агента (``output`` харнеса, уходящий модели)."""
+    return str(line).startswith(HARNESS_HEARTBEAT_PREFIX)
 
 # Кодовая страница 65001 (UTF-8) + UTF-8 для ввода/вывода консоли: без этого
 # PowerShell на Windows пишет в лог-файл и перенаправление в OEM/UTF-16LE,
@@ -234,17 +277,108 @@ _KILL_TREE_PS_TEMPLATE = (
 )
 
 
+async def kill_process_tree(pid: int | None) -> bool:
+    """Принудительно убивает дерево процессов с корнем ``pid`` (Windows).
+
+    Двухступенчатая зачистка (см. ``_KILL_TREE_PS_TEMPLATE``): рекурсивный обход
+    ВСЕХ потомков через CIM (``Win32_Process.ParentProcessId`` — поле сохраняет
+    исходного родителя даже после репарентации, поэтому отвязанные наследники
+    находятся и после смерти обёртки) + ``taskkill /F /T`` для корня как
+    страховка. Возвращает True, если хотя бы одна команда зачистки выполнена.
+
+    Используется и раннером (watchdog/отмена через ``_terminate_process``), и
+    роутером POST /cancel: кнопка «Остановить» обязана убивать ВЕСЬ стек
+    powershell-обёртка → opencode.exe → приватный сервер, а не только корень."""
+    if not pid:
+        return False
+    killed = False
+    if IS_WINDOWS:
+        # Ступень 1: CIM-обход потомков + Stop-Process одним вызовом PowerShell.
+        with contextlib.suppress(Exception):
+            killer = await asyncio.create_subprocess_exec(
+                "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                _KILL_TREE_PS_TEMPLATE.format(pid=pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(killer.wait(), timeout=20)
+            killed = True
+        # Ступень 2: прямой taskkill /F /T — если PowerShell не успел/не смог.
+        with contextlib.suppress(Exception):
+            fallback = await asyncio.create_subprocess_exec(
+                "taskkill", "/F", "/T", "/PID", str(pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(fallback.wait(), timeout=10)
+    return killed
+
+
+# Ссылки на фоновые задачи (см. ``_kill_tree_nowait``/shield в ``stream_harness``):
+# голый ``asyncio.create_task`` без сохранённой ссылки может быть собран сборщиком
+# мусора посреди выполнения — храним задачу, пока она не завершится.
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _kill_tree_nowait(pid: int | None) -> None:
+    """Синхронный fire-and-forget ``taskkill /F /T`` — УБИВАЕТ ДЕРЕВО НЕМЕДЛЕННО.
+
+    Ключевое отличие от ``kill_process_tree``: здесь НЕТ ни одного ``await``,
+    поэтому вызов НЕПРЕРЫВЕН. Это спасает при разрыве SSE-соединения:
+    starlette 1.x отменяет задачу-хост генератора и anyio ПОВТОРНО доставляет
+    CancelledError, пока задача не завершится — любой ``await`` внутри finally
+    (в т.ч. ``create_subprocess_exec`` в ``kill_process_tree``) ловит вторую
+    отмену и убивает зачистку на полпути, оставляя opencode живым (замерено
+    в E2E: дерево wrapper→opencode→private-server переживало отмену).
+    ``subprocess.Popen`` стартует taskkill в том же кадре синхронно — отменить
+    его нечем; сам taskkill доходит до дерева гарантированно.
+
+    Вызывается ПЕРЕД вежливым ``await _terminate_process(proc)`` в finally
+    обоих режимов стриминга как «страховка с гарантией срабатывания»."""
+    if not pid or not IS_WINDOWS:
+        return
+    creationflags = 0
+    if IS_WINDOWS:
+        # CREATE_NO_WINDOW — не мигать консолью фонового сервера.
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.Popen(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+    except OSError:
+        return
+    # Задача-хвост: дождаться завершения taskkill и убрать из реестра ссылок.
+    def _reap(task: asyncio.Task[Any]) -> None:
+        _BACKGROUND_TASKS.discard(task)
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # Нет запущенного цикла (неожиданно) — процесс сам отработает в фоне.
+        return
+    task = loop.create_task(_wait_and_reap(proc))
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_reap)
+
+
+async def _wait_and_reap(proc: "subprocess.Popen[bytes]") -> None:
+    """Ждём завершения уже запущенного taskkill (без блокировки цикла)."""
+    while proc.poll() is None:
+        await asyncio.sleep(0.5)
+
+
 async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
     """Принудительно завершает процесс CLI-агента (watchdog / отмена).
 
-    На Windows — двухступенчатая зачистка, чтобы отвязанный дочерний
-    opencode.exe НЕ переживал запуск и GPU освобождался мгновенно:
-
-    1. Рекурсивный обход потомков через CIM (``Win32_Process.ParentProcessId``)
-       с убийством каждого ``Stop-Process -Force``: команда выполняется через
-       PowerShell-обёртку, а ``taskkill /F /T`` по одному корню может не
-       зацепить процесс, который к моменту смерти обёртки уже репарентирован.
-    2. ``taskkill /F /T /PID`` для корня + ``proc.kill()`` как фолбэк.
+    На Windows — полная зачистка дерева через ``kill_process_tree`` (CIM-обход
+    потомков + ``taskkill /F /T``), чтобы отвязанный дочерний opencode.exe НЕ
+    переживал запуск и GPU освобождался мгновенно, затем ``proc.kill()``.
 
     Дополнительно пресет opencode запускается с ``--standalone`` (приватный
     сервер вместо фонового сервиса), поэтому генерация идёт в прямых дочерних
@@ -252,25 +386,7 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
     if IS_WINDOWS and proc.pid:
-        # Ступень 1+2а: CIM-обход потомков + taskkill /T одним вызовом PowerShell.
-        with contextlib.suppress(Exception):
-            killer = await asyncio.create_subprocess_exec(
-                "powershell", "-NoProfile", "-NonInteractive", "-Command",
-                _KILL_TREE_PS_TEMPLATE.format(pid=proc.pid),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(killer.wait(), timeout=20)
-        # Ступень 2б: прямой taskkill /F /T — если PowerShell не успел/не смог.
-        with contextlib.suppress(Exception):
-            fallback = await asyncio.create_subprocess_exec(
-                "taskkill", "/F", "/T", "/PID", str(proc.pid),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(fallback.wait(), timeout=10)
+        await kill_process_tree(proc.pid)
     with contextlib.suppress(ProcessLookupError):
         proc.kill()
 
@@ -394,21 +510,44 @@ async def _stream_hidden(
         watcher = asyncio.create_task(_watch_cancel())
     try:
         assert proc.stdout is not None
+        # Heartbeat молчания: readline блокируется до первой строки, а opencode
+        # может ждать десятки секунд перед первым шагом модели — wait_for с
+        # таймером хартбита даёт поток служебных строк «⏳ …» вместо мёртвой
+        # тишины. Отмена readline буфер не теряет: StreamReader отдаёт данные
+        # только когда строка дописана целиком, остаток копится в буфере.
+        last_output_at = time.monotonic()
+        next_heartbeat_at = last_output_at + HARNESS_HEARTBEAT_INTERVAL_SEC
         while True:
-            line = await proc.stdout.readline()
+            timeout = max(0.5, next_heartbeat_at - time.monotonic())
+            try:
+                line = await asyncio.wait_for(
+                    proc.stdout.readline(), timeout=timeout
+                )
+            except asyncio.TimeoutError:
+                yield _heartbeat_line(time.monotonic() - last_output_at)
+                next_heartbeat_at = time.monotonic() + HARNESS_HEARTBEAT_INTERVAL_SEC
+                continue
             if not line:
                 break
+            last_output_at = time.monotonic()
+            next_heartbeat_at = last_output_at + HARNESS_HEARTBEAT_INTERVAL_SEC
             yield _strip_ansi(line.decode("utf-8", errors="replace").rstrip("\r\n"))
         await proc.wait()
     finally:
+        # Отмена (watchdog-таймер stream_harness или закрытие потребителя):
+        # процесс агента убивается вместе с деревом, иначе PowerShell-обёртка
+        # и её дочерний CLI останутся висеть. Синхронный taskkill — ПЕРВЫМ
+        # делом (непрерываем повторными отменами при разрыве SSE), затем
+        # очистка watcher'а и вежливый terminate под защитой от CancelledError.
+        _kill_tree_nowait(proc.pid)
         if watcher is not None:
             watcher.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await watcher
-        # Отмена (watchdog-таймер stream_harness или закрытие потребителя):
-        # процесс агента убивается вместе с деревом, иначе PowerShell-обёртка
-        # и её дочерний CLI останутся висеть.
-        await _terminate_process(proc)
+        try:
+            await _terminate_process(proc)
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 # ─── Видимый терминал (Windows): фоновый агент + живое окно tail-скрипта ─────
@@ -610,11 +749,30 @@ async def _stream_with_terminal(
                 tail_proc = None
 
         offset = 0
+        # Heartbeat молчания: пока агент не выдаёт строк дольше
+        # HARNESS_HEARTBEAT_INTERVAL_SEC, раннер дописывает служебную строку
+        # «⏳ …» ПРЯМО В ЛОГ-ФАЙЛ — её одновременно видят и видимое окно
+        # (tail-скрипт инкрементально читает лог), и SSE-карточка (раннер
+        # перечитывает те же новые строки). Отдельный append-дескриптор не
+        # мешает дочернему процессу писать в свой унаследованный хендл.
+        last_output_at = time.monotonic()
+        next_heartbeat_at = last_output_at + HARNESS_HEARTBEAT_INTERVAL_SEC
+        hb_handle = None
         try:
             while True:
                 new_lines, offset = _read_new_lines(log_file, offset)
                 for line in new_lines:
                     yield line
+                # Хартбиты, прочитанные обратно из лога, НЕ сбрасывают таймер
+                # молчания — иначе следующий хартбит пришёл бы через 0.25 с.
+                # Реальный вывод СБРАСЫВАЕТ оба таймера: без сброса
+                # next_heartbeat_at «застаревший» хартбит срабатывал бы сразу
+                # после вывода («⏳ … 0 с без вывода») и ПРЕРЫВАЛ запись агента
+                # в лог-файл (два писателя с рассинхронизированной позицией
+                # затирали друг друга — замерено в E2E: обрывки строк).
+                if any(not is_heartbeat_line(line) for line in new_lines):
+                    last_output_at = time.monotonic()
+                    next_heartbeat_at = last_output_at + HARNESS_HEARTBEAT_INTERVAL_SEC
                 if waiter.done():
                     # Процесс завершился: дочитываем остаток лога и выходим.
                     new_lines, offset = _read_new_lines(log_file, offset)
@@ -623,13 +781,32 @@ async def _stream_with_terminal(
                     break
                 if cancel_event is not None and cancel_event.is_set():
                     break
+                now = time.monotonic()
+                if now >= next_heartbeat_at:
+                    try:
+                        if hb_handle is None:
+                            hb_handle = log_file.open("ab", buffering=0)
+                        hb_handle.write(
+                            (_heartbeat_line(now - last_output_at) + "\n").encode("utf-8")
+                        )
+                    except OSError:
+                        pass
+                    next_heartbeat_at = now + HARNESS_HEARTBEAT_INTERVAL_SEC
                 await asyncio.sleep(LOG_POLL_INTERVAL)
         finally:
+            if hb_handle is not None:
+                with contextlib.suppress(OSError):
+                    hb_handle.close()
             # Отмена (cancel_event / watchdog) или закрытие потребителя: убиваем
-            # ВЕСЬ ДЕРЕВО процессов CLI-агента (taskkill /F /T на Windows перед
-            # proc.kill()), иначе дочерний opencode.exe продолжит генерацию и
-            # тратить токены в LM Studio после нажатия «Остановить».
-            await _terminate_process(proc)
+            # ВЕСЬ ДЕРЕВО процессов CLI-агента. Сначала синхронный fire-and-forget
+            # taskkill (без await — его не прервёт повторная доставка
+            # CancelledError при разрыве SSE-соединения), затем вежливый
+            # ``_terminate_process`` под защитой от отмены.
+            _kill_tree_nowait(proc.pid)
+            try:
+                await _terminate_process(proc)
+            except (asyncio.CancelledError, Exception):
+                pass
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await waiter
             # Сентинель с кодом возврата: видимое окно по нему закрывается/жмёт паузу.
@@ -732,6 +909,11 @@ async def stream_harness(
         raise
 
     pump_task = asyncio.create_task(_pump())
+    # Ссылка в реестре фоновых задач: если хост-генератор будет уничтожен
+    # после разрыва соединения, у pump_task не останется других ссылок —
+    # без этой записи задачу мог бы собрать сборщик мусора посреди зачистки.
+    _BACKGROUND_TASKS.add(pump_task)
+    pump_task.add_done_callback(_BACKGROUND_TASKS.discard)
     started_at = time.monotonic()
     last_line_at = started_at
     timed_out = False
@@ -752,15 +934,32 @@ async def stream_harness(
                 continue
             if item is done_marker:
                 break
-            last_line_at = time.monotonic()
+            # Хартбиты — служебные строки самого раннера, а не вывод агента:
+            # НЕ сбрасывают stall-таймер (иначе зависший агент жил бы весь
+            # общий лимит вместо HARNESS_STALL_TIMEOUT_SEC).
+            if not is_heartbeat_line(str(item)):
+                last_line_at = time.monotonic()
             yield item
     finally:
         # Отмена задачи накачки проталкивает CancelledError во внутренний
         # генератор — его finally убивает процесс CLI-агента.
+        #
+        # ВАЖНО (shield): при разрыве SSE-соединения starlette 1.x отменяет
+        # задачу-хост этого генератора, и anyio ПОВТОРНО доставляет
+        # CancelledError до фактического завершения задачи. Голый
+        # ``await pump_task`` ждёт Task как Future — каждая повторная доставка
+        # отменяла бы pump_task ВТОРОЙ раз уже во время зачистки (вторая
+        # CancelledError прилетала внутри ``create_subprocess_exec`` в
+        # ``kill_process_tree`` и обрывала убийство дерева — opencode
+        # переживал отмену, замерено в E2E). ``asyncio.shield`` защищает
+        # внутреннюю задачу от повторных отмен: прерывается только наш внешний
+        # ``await``, что здесь безопасно проглатывается.
         if not pump_task.done():
             pump_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await pump_task
+        try:
+            await asyncio.shield(pump_task)
+        except (asyncio.CancelledError, Exception):
+            pass
         with contextlib.suppress(OSError):
             prompt_file.unlink(missing_ok=True)
 

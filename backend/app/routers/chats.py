@@ -31,6 +31,7 @@ from ..config import (
     THINKING_MAX_OUTPUT_TOKENS,
 )
 from ..python_executor import workspace_dir_for
+from ..harness_runner import kill_process_tree
 from ..llm import (
     DEFAULT_PYTHON_MODE,
     DEFAULT_VERBOSITY,
@@ -1556,8 +1557,10 @@ async def cancel_chat(chat_id: str) -> dict[str, Any]:
     потому что обрыв сокета Uvicorn может дойти до генератора с задержкой.
     Здесь мы НЕ ждём ни моста ``_harness_cancel_bridge``, ни GC: сразу
     выставляем cancel-флаг, ``harness_cancel_event`` и принудительно убиваем
-    дерево процессов CLI-агента (``taskkill /F /T /PID``), если оно известно.
-    """
+    ВЕСЬ ДЕРЕВО процессов CLI-агента (``kill_process_tree``: CIM-обход потомков
+    + ``taskkill /F /T``), если оно известно. Голый ``taskkill /F /T`` по корню
+    мог промахнуться по репарентированному потомку — приватный сервер opencode
+    переживал «Остановить» и продолжал жечь токены в LM Studio."""
     active = _ACTIVE_STREAMS.get(chat_id)
     if active is None:
         # Генерации нет (или уже завершилась) — ответ ok, фронтенду нечего отменять.
@@ -1570,15 +1573,7 @@ async def cancel_chat(chat_id: str) -> dict[str, Any]:
     if pid:
         # Принудительная смерть дерева процессов харнеса — не дожидаясь, пока
         # stream_harness заметит cancel_event на своём цикле опроса.
-        with contextlib.suppress(Exception):
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill", "/F", "/T", "/PID", str(pid),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(killer.wait(), timeout=10)
-            killed = True
+        killed = await kill_process_tree(pid)
         active.harness_pid = None
     return {"ok": True, "active": True, "killed": killed}
 
