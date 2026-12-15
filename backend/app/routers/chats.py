@@ -31,7 +31,13 @@ from ..config import (
     THINKING_MAX_OUTPUT_TOKENS,
 )
 from ..python_executor import workspace_dir_for
-from ..harness_runner import kill_process_tree
+from ..harness_runner import (
+    HarnessError,
+    find_opencode_session,
+    kill_process_tree,
+    resolve_harness_command,
+    stream_harness,
+)
 from ..llm import (
     DEFAULT_PYTHON_MODE,
     DEFAULT_VERBOSITY,
@@ -193,6 +199,13 @@ class _ActiveStream:
         # немедленно — не дожидаясь опроса моста, GC или закрытия сокета.
         self.harness_cancel_event: asyncio.Event | None = None
         self.harness_pid: int | None = None
+        # Обнаруженный session_id opencode текущего запуска харнеса (событие
+        # harness_session из llm.py): «Вклиниться в агента» продолжает эту
+        # сессию вопросом через `opencode run -s <sid>` mid-run/после стопа.
+        self.harness_session_id: str | None = None
+        # PID дерева процессов steering-запуска (/harness-steer): /cancel
+        # убивает его наравне с основным харнесом.
+        self.steer_pid: int | None = None
 
 
 # Реестр активных генераций по chat_id (в памяти процесса).
@@ -1174,6 +1187,9 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                     continue
                 if etype == "harness_start":
                     attempt = int(event.get("attempt") or 0)
+                    # Новая попытка = новый запуск агента: sid предыдущей сессии
+                    # больше не актуален (обнаружение начнётся заново).
+                    active_stream.harness_session_id = None
                     harness_live_logs[attempt] = []
                     start_step = _trace(
                         "harness_run",
@@ -1187,7 +1203,21 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                     yield _sse({"type": "trace_step", **start_step})
                     yield _sse(event)
                     continue
+                if etype == "harness_session":
+                    # Обнаруженный session_id opencode: сохраняем для steering
+                    # «Вклиниться в агента» (продолжение сессии mid-run).
+                    sid = str(event.get("sessionId") or "").strip()
+                    if sid:
+                        active_stream.harness_session_id = sid
+                    yield _sse(event)
+                    continue
                 if etype == "harness_result":
+                    # run_record несёт sessionId (если сессия была обнаружена):
+                    # подстраховка — буфер/active_stream получают sid даже если
+                    # событие harness_session не успело пройти (обрыв соединения).
+                    result_sid = str(event.get("sessionId") or "").strip()
+                    if result_sid:
+                        active_stream.harness_session_id = result_sid
                     yield _sse(
                         {
                             "type": "trace_step",
@@ -1575,7 +1605,151 @@ async def cancel_chat(chat_id: str) -> dict[str, Any]:
         # stream_harness заметит cancel_event на своём цикле опроса.
         killed = await kill_process_tree(pid)
         active.harness_pid = None
+    steer_pid = active.steer_pid
+    if steer_pid:
+        # Дерево steering-запуска («Вклиниться в агента») убивается наравне
+        # с основным харнесом.
+        steer_killed = await kill_process_tree(steer_pid)
+        killed = killed or steer_killed
+        active.steer_pid = None
     return {"ok": True, "active": True, "killed": killed}
+
+
+# ---------------------------------------------------------------------------
+# «Вклиниться в агента» (Harness Steering): продолжение сессии opencode
+# вопросом mid-run или после остановки/таймаута. Ответ агента приходит SSE-
+# потоком и живёт в состоянии карточки HarnessRunFrames (в чанк не пишется).
+# ---------------------------------------------------------------------------
+
+
+class HarnessSteerBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    text: str
+    # session_id opencode из карточки (событие harness_session / sessionId в
+    # сохранённом harnessRuns); если не передан — берётся из активного стрима
+    # или последняя сессия рабочей папки чата в БД opencode.
+    sessionId: str | None = None
+
+
+# Строгий формат sid: уходит аргументом в командную строку — только [A-Za-z0-9_].
+_HARNESS_STEER_SID_RE = re.compile(r"^ses_[A-Za-z0-9]+$")
+# Команда харнеса должна быть opencode-основанной: `-s <sid>` — его флаг.
+_OPENCODE_RUN_CHECK_RE = re.compile(r"\bopencode\s+run\b", re.IGNORECASE)
+
+
+@router.post("/{chat_id}/harness-steer")
+async def harness_steer(
+    chat_id: str, payload: HarnessSteerBody, request: Request
+) -> StreamingResponse:
+    """«Вклиниться в агента»: вопрос в текущую сессию opencode.
+
+    Порядок разрешения session_id: payload → активный стрим (событие
+    ``harness_session`` во время запуска) → последняя сессия рабочей папки
+    чата в БД opencode (после остановки/таймаута/перезагрузки страницы). Если
+    основной харнес ещё работает, его дерево процессов убивается (cancel-флаг
+    НЕ выставляется — основная генерация продолжит ReAct-цикл с ответом
+    агента), затем в той же папке запускается ``opencode run -s <sid>``
+    (скрытый режим). PID steering-процесса регистрируется в
+    ``active_stream.steer_pid`` — POST /cancel убивает и его."""
+    text = str(payload.text or "").strip()
+    if not text:
+        raise HTTPException(400, "Пустой вопрос к агенту.")
+    global_settings = load_settings()
+    is_local = is_local_request(request)
+    is_trusted = is_trusted_device(request, global_settings)
+    if not (is_local or is_trusted):
+        raise HTTPException(
+            403,
+            "Steering CLI-агента доступен только локальному ПК или доверенному устройству.",
+        )
+    try:
+        command = resolve_harness_command(global_settings, "$prompt")
+    except HarnessError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not _OPENCODE_RUN_CHECK_RE.search(command):
+        raise HTTPException(
+            409, "Вклиниться можно только в сессию opencode (текущий пресет — не opencode)."
+        )
+    workspace = workspace_dir_for(chat_id)
+    if workspace is None:
+        raise HTTPException(409, "У чата нет рабочей папки CLI-агента.")
+
+    active = _ACTIVE_STREAMS.get(chat_id)
+
+    # 1) sid из payload (строгая валидация — уходит в аргументы командной строки).
+    sid = ""
+    candidate = str(payload.sessionId or "").strip()
+    if candidate and _HARNESS_STEER_SID_RE.match(candidate):
+        sid = candidate
+    # 2) sid активного стрима (обнаружен во время запуска харнеса).
+    if not sid and active is not None and active.harness_session_id:
+        candidate = str(active.harness_session_id).strip()
+        if _HARNESS_STEER_SID_RE.match(candidate):
+            sid = candidate
+    # 3) последняя сессия рабочей папки (агент уже завершился/остановлен).
+    if not sid:
+        found = await run_in_threadpool(find_opencode_session, workspace, 0.0)
+        if found and _HARNESS_STEER_SID_RE.match(found):
+            sid = found
+    if not sid:
+        raise HTTPException(
+            409, "Сессия opencode не найдена — агент ещё не запускался в этой папке."
+        )
+
+    # Основной харнес ещё работает? Убиваем его дерево, чтобы два агента не
+    # писали в одну папку одновременно. cancel-флаг НЕ выставляем: основная
+    # генерация увидит завершение запуска и продолжит ReAct-цикл — ответ
+    # steering-агента станет контекстом «продолжить основную задачу».
+    if active is not None and active.harness_pid:
+        await kill_process_tree(active.harness_pid)
+        active.harness_pid = None
+
+    # Скрытый режим: steering-ответ живёт в карточке, отдельное окно терминала
+    # не нужно (и не должно перекрывать основное окно харнеса).
+    steer_settings = {**global_settings, "harnessShowTerminal": False}
+    steer_cancel = asyncio.Event()
+
+    def _note_steer_pid(pid: int) -> None:
+        if active is not None:
+            active.steer_pid = pid
+
+    async def event_stream():
+        yield _sse({"type": "steer_start", "sessionId": sid})
+        success = True
+        try:
+            async for line in stream_harness(
+                text,
+                workspace,
+                is_local=is_local,
+                is_trusted=is_trusted,
+                cancel_event=steer_cancel,
+                settings=steer_settings,
+                process_callback=_note_steer_pid,
+                extra_args=f"-s {sid}",
+            ):
+                yield _sse({"type": "steer_log", "line": line})
+        except HarnessError as exc:
+            success = False
+            yield _sse({"type": "error", "message": str(exc)})
+        except Exception as exc:  # noqa: BLE001 — сбой процесса не роняет поток
+            success = False
+            yield _sse({"type": "error", "message": f"Сбой steering-запуска: {exc}"})
+        finally:
+            steer_cancel.set()
+            if active is not None and _ACTIVE_STREAMS.get(chat_id) is active:
+                active.steer_pid = None
+        yield _sse({"type": "steer_done", "success": success, "sessionId": sid})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

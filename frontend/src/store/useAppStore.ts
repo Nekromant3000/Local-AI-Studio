@@ -1560,6 +1560,21 @@ export const useAppStore = create<AppState>()((set, get) => ({
               });
               return;
             }
+            if (event.type === "harness_session") {
+              // Обнаружен session_id opencode запуска: сохраняем в карточку —
+              // панель «Вклиниться в агента» использует его для продолжения.
+              set((state) => {
+                if (!state.streaming) return {};
+                const prev = state.streaming.harnessRuns;
+                const idx = prev.findIndex((r) => r.attempt === event.attempt);
+                if (idx < 0) return {};
+                const harnessRuns = prev.map((r, i) =>
+                  i === idx ? { ...r, sessionId: event.sessionId } : r,
+                );
+                return { streaming: { ...state.streaming, harnessRuns } };
+              });
+              return;
+            }
             if (event.type === "harness_result") {
               set((state) => {
                 if (!state.streaming) return {};

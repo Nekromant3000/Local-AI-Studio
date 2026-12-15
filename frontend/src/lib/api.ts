@@ -7,6 +7,7 @@ import type {
   DeviceRecord,
   GenerateEvent,
   HarnessSettings,
+  HarnessSteerEvent,
   LocalApiSettings,
   ModelInfo,
   PythonMode,
@@ -925,6 +926,97 @@ export async function streamGenerate(
     }
     callbacks.onEvent(event);
     if (event.type === "done" || event.type === "error" || event.type === "steered") finished = true;
+  };
+
+  try {
+    while (!finished) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let match: RegExpExecArray | null;
+      const separator = /\r?\n\r?\n/g;
+      let consumed = 0;
+      while ((match = separator.exec(buffer)) !== null) {
+        processBlock(buffer.slice(consumed, match.index));
+        consumed = match.index + match[0].length;
+      }
+      if (consumed > 0) buffer = buffer.slice(consumed);
+    }
+    buffer += decoder.decode();
+    if (!finished && buffer.trim()) processBlock(buffer);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/**
+ * «Вклиниться в агента» (Harness Steering): вопрос в текущую сессию opencode.
+ * SSE-поток steer_start / steer_log / steer_done (+ error). Тот же паттерн
+ * чтения, что у streamGenerate, но события отдельного типа.
+ */
+export async function streamHarnessSteer(
+  chatId: string,
+  payload: { text: string; sessionId?: string | null },
+  callbacks: { onEvent: (event: HarnessSteerEvent) => void },
+  signal?: AbortSignal,
+): Promise<void> {
+  let response: Response;
+  try {
+    const streamHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    };
+    const streamPin = getAccessPin();
+    if (streamPin) streamHeaders["X-Access-Pin"] = streamPin;
+    response = await fetch(`${API_BASE}/chats/${encodeURIComponent(chatId)}/harness-steer`, {
+      method: "POST",
+      headers: streamHeaders,
+      body: JSON.stringify(payload),
+      signal,
+    });
+  } catch (error) {
+    if ((error as DOMException)?.name === "AbortError") throw error;
+    throw new ApiError("Не удалось связаться с агентом. Backend недоступен.");
+  }
+  if (!response.ok) {
+    const text = await response.text();
+    let detail = `HTTP ${response.status}`;
+    try {
+      const parsed = JSON.parse(text);
+      detail =
+        formatErrorDetail(parsed && typeof parsed === "object" ? parsed.detail ?? parsed : parsed) ||
+        detail;
+    } catch {
+      if (text) detail = text.slice(0, 500);
+    }
+    throw new ApiError(detail, response.status);
+  }
+  if (!response.body) {
+    throw new ApiError("Браузер не поддерживает потоковый ответ");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finished = false;
+
+  const processBlock = (block: string) => {
+    if (!block.trim()) return;
+    const dataLines: string[] = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    }
+    if (!dataLines.length) return;
+    const raw = dataLines.join("\n");
+    if (!raw || raw === "[DONE]") return;
+    let event: HarnessSteerEvent;
+    try {
+      event = JSON.parse(raw) as HarnessSteerEvent;
+    } catch {
+      return;
+    }
+    callbacks.onEvent(event);
+    if (event.type === "steer_done" || event.type === "error") finished = true;
   };
 
   try {

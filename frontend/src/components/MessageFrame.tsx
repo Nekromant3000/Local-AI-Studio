@@ -380,7 +380,7 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
 
       {/* CLI-агент (Харнес): сохранённые запуски внешнего агента этого ответа */}
       {mainChunk?.harnessRuns?.length ? (
-        <HarnessRunFrames runs={mainChunk.harnessRuns} />
+        <HarnessRunFrames runs={mainChunk.harnessRuns} chatId={chatId} />
       ) : null}
 
       {mainChunk?.executableCode?.code ? (

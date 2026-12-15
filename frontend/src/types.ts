@@ -676,6 +676,9 @@ export interface HarnessRun {
   finishedAt?: string;
   /** Живой статус генерации: true — запуск идёт, лог ещё пишется. */
   running?: boolean;
+  /** Обнаруженный session_id opencode этого запуска (событие harness_session /
+   *  поле harness_result): нужен для steering «Вклиниться в агента». */
+  sessionId?: string | null;
 }
 
 /** CLI-агент готов к работе (инструкция <harness_agent> добавлена в запрос). */
@@ -700,6 +703,13 @@ export interface HarnessLogEvent {
   type: "harness_log";
   attempt: number;
   line: string;
+}
+
+/** Обнаруженный session_id opencode запуска (для «Вклиниться в агента»). */
+export interface HarnessSessionEvent {
+  type: "harness_session";
+  attempt: number;
+  sessionId: string;
 }
 
 /** Завершение запуска CLI-агента — итоговый хвост вывода того же запуска. */
@@ -759,7 +769,15 @@ export type GenerateEvent =
   | HarnessReadyEvent
   | HarnessStartEvent
   | HarnessLogEvent
+  | HarnessSessionEvent
   | HarnessResultEvent;
+
+/** События SSE steering-потока «Вклиниться в агента» (POST /harness-steer). */
+export type HarnessSteerEvent =
+  | { type: "steer_start"; sessionId: string }
+  | { type: "steer_log"; line: string }
+  | { type: "steer_done"; success: boolean; sessionId: string }
+  | { type: "error"; message: string };
 
 export interface DisplayTurn {
   id: string;

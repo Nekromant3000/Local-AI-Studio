@@ -157,7 +157,7 @@ export default function StreamingMessage() {
 
         {/* CLI-агент (Харнес): живые запуски внешнего агента — до текста ответа */}
         {streaming.harnessRuns.length ? (
-          <HarnessRunFrames runs={streaming.harnessRuns} />
+          <HarnessRunFrames runs={streaming.harnessRuns} chatId={activeId ?? undefined} />
         ) : null}
 
         {hasContent ? (

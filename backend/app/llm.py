@@ -1520,7 +1520,10 @@ async def iter_completion_with_python(
     не выполнялся, независимо от текста ответа модели.
     События: обычные
     ``content_delta``/``reasoning_delta`` плюс ``python_ready``/``python_start``/
-    ``python_result``; финальный ``final`` несёт ``pythonRuns`` и ``pythonWarning``.
+    ``python_result``; для CLI-агента — ``harness_ready``/``harness_start``/
+    ``harness_log``/``harness_session`` (обнаруженный session_id opencode для
+    steering)/``harness_result``; финальный ``final`` несёт ``pythonRuns``,
+    ``harnessRuns`` и предупреждения.
     """
     mode = normalize_python_mode(python_mode)
     files: list[tuple[str, bytes]] = []
@@ -1662,6 +1665,18 @@ async def iter_completion_with_python(
                     lines: list[str] = []
                     harness_error = ""
                     harness_success = True
+                    # session_id opencode этого запуска: stream_harness обнаруживает
+                    # его фоновой задачей опроса БД opencode (session_callback).
+                    # Событие harness_session отдаём оппортунистически на каждой
+                    # строке вывода (в молчании — не чаще хартбита, ~20 с): роутер
+                    # сохраняет sid для steering «Вклиниться в агента» mid-run.
+                    session_holder: list[str] = []
+                    session_emitted = False
+
+                    def _note_harness_session(sid: str) -> None:
+                        if not session_holder:
+                            session_holder.append(str(sid))
+
                     try:
                         async for line in stream_harness(
                             harness_prompt,
@@ -1671,6 +1686,7 @@ async def iter_completion_with_python(
                             cancel_event=cancel_event,
                             settings=harness_settings,
                             process_callback=harness_process_callback,
+                            session_callback=_note_harness_session,
                         ):
                             # Служебные хартбиты молчания («⏳ …») показываем в
                             # живом логе UI, но НЕ включаем в отчёт вывода:
@@ -1678,6 +1694,13 @@ async def iter_completion_with_python(
                             if not is_heartbeat_line(line):
                                 lines.append(line)
                             yield {"type": "harness_log", "attempt": harness_attempts, "line": line}
+                            if session_holder and not session_emitted:
+                                session_emitted = True
+                                yield {
+                                    "type": "harness_session",
+                                    "attempt": harness_attempts,
+                                    "sessionId": session_holder[0],
+                                }
                     except HarnessError as exc:
                         harness_success = False
                         harness_error = str(exc)
@@ -1685,6 +1708,15 @@ async def iter_completion_with_python(
                         harness_success = False
                         harness_error = f"Сбой запуска CLI-агента: {exc}"
                     cancelled = bool(cancel_event is not None and cancel_event.is_set())
+                    if session_holder and not session_emitted:
+                        # Сессия обнаружена, но строк вывода после этого не было —
+                        # отдаём событие сейчас (steering нужен и для тихих ранов).
+                        session_emitted = True
+                        yield {
+                            "type": "harness_session",
+                            "attempt": harness_attempts,
+                            "sessionId": session_holder[0],
+                        }
                     output = "\n".join(lines[-HARNESS_LOG_MAX_LINES:])
                     if len(output) > HARNESS_OUTPUT_MAX_CHARS:
                         output = output[-HARNESS_OUTPUT_MAX_CHARS:]
@@ -1697,6 +1729,9 @@ async def iter_completion_with_python(
                         "cancelled": cancelled,
                         "error": harness_error,
                         "output": output,
+                        # sid сессии opencode: сохраняется в чанк сообщения, чтобы
+                        # «Вклиниться в агента» работал и после завершения/остановки.
+                        "sessionId": session_holder[0] if session_holder else None,
                         "durationMs": int((time.monotonic() - t0) * 1000),
                         "startedAt": started_at,
                         "finishedAt": utc_now_iso(),

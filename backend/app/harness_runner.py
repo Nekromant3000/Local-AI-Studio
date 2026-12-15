@@ -56,6 +56,12 @@
   строку «⏳ …» (в терминальном режиме — прямо в лог-файл, поэтому её видят
   И окно, И SSE-карточка). Хартбиты не попадают в отчёт вывода агента
   (``is_heartbeat_line``) и НЕ сбрасывают stall-таймер watchdog.
+* Обнаружение session_id opencode (steering «Вклиниться в агента»): для команд
+  ``opencode run`` фоновая задача опрашивает общий SQLite opencode
+  (``session_v2``: id/directory/time_created — строка появляется ~1 с после
+  старта процесса) и зовёт ``session_callback(sid)``; роутер сохраняет sid и
+  может продолжить ту же сессию вопросом через ``stream_harness(...,
+  extra_args="-s <sid>")`` mid-run или после остановки/таймаута.
 * ``kill_process_tree(pid)`` — публичный помощник принудительной зачистки
   дерева процессов (CIM-обход потомков + ``taskkill /F /T``): используется и
   раннером (watchdog/отмена), и роутером POST /cancel, чтобы кнопка
@@ -77,12 +83,14 @@ import contextlib
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import quote
 
 from .config import (
     CHAT_DIR,
@@ -125,6 +133,19 @@ HARNESS_TIMEOUT_MESSAGE = (
 # первого шага модели, долгие рассуждения, тихие файловые операции).
 HARNESS_HEARTBEAT_INTERVAL_SEC = 20.0
 HARNESS_HEARTBEAT_PREFIX = "⏳"
+
+# ─── Обнаружение session_id opencode (steering «Вклиниться в агента») ────────
+# opencode (даже с --standalone) пишет сессии в общий SQLite
+# %USERPROFILE%\.local\share\opencode\opencode.db, таблица ``session_v2``:
+# ``id`` вида «ses_…», ``directory`` с ПРЯМЫМИ слэшами, ``time_created`` — мс
+# эпохи. Строка появляется ~1 с после старта процесса (замерено эмпирически) —
+# этого достаточно, чтобы найти сессию запущенного харнеса и продолжить её
+# вопросом через ``opencode run -s <session_id>`` mid-run или после остановки.
+OPENCODE_DB_PATH = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+OPENCODE_SESSION_POLL_INTERVAL_SEC = 0.5
+OPENCODE_SESSION_DISCOVERY_TIMEOUT_SEC = 180.0
+# Команды, для которых имеет смысл искать сессию в БД opencode.
+_OPENCODE_RUN_RE = re.compile(r"\bopencode\s+run\b", re.IGNORECASE)
 
 
 def _heartbeat_line(silent_sec: float) -> str:
@@ -585,9 +606,14 @@ def _write_tail_script(log_file: Path, exit_file: Path, workspace: Path, agent_n
 
     Окно НЕ запускает агента само (иначе opencode/конвейер перехватывает буфер
     экрана и окно выглядит чёрным): оно только инкрементально стримит UTF-8
-    лог-файл в консоль (``ReadAllText`` + сдвиг смещения по последнему переводу
-    строки — без ``Start-Job``/``Get-Content -Wait``, которые были медленнее и
-    ломались). В цикле опроса печатаются новые строки (ANSI-коды вырезаются),
+    лог-файл в консоль (явный ``FileStream`` с ``FileShare.ReadWrite`` + сдвиг
+    смещения по последнему переводу строки — без ``Start-Job``/``Get-Content
+    -Wait``, которые были медленнее и ломались). ВАЖНО (замерено эмпирически):
+    ``[System.IO.File]::ReadAllText`` открывает файл с ``FileShare.Read`` и
+    КАЖДЫЙ раз падает с ``IOException`` («файл используется другим процессом»),
+    пока раннер держит лог открытым для записи агента — из-за ``SilentlyContinue``
+    окно молчало и показывало всё пачкой только после завершения процесса.
+    В цикле опроса печатаются новые строки (ANSI-коды вырезаются),
     ждётся файл-сентинель ``<log>.exit``, который раннер пишет после завершения
     процесса агента. После сентинеля: долив хвоста лога, автозакрытие (успех,
     код 0) либо пауза ``Read-Host`` (ошибка). В конце окно само удаляет лог,
@@ -606,12 +632,23 @@ def _write_tail_script(log_file: Path, exit_file: Path, workspace: Path, agent_n
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()\n"
         f"$logFile = '{safe_log}'\n"
         f"$exitFile = '{safe_exit}'\n"
+        "function Read-LogText {\n"
+        "    # FileStream с FileShare.ReadWrite — единственный способ читать лог,\n"
+        "    # пока агент держит его открытым для записи (ReadAllText падает).\n"
+        "    try {\n"
+        "        $fs = [System.IO.File]::Open($logFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)\n"
+        "        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)\n"
+        "        $t = $sr.ReadToEnd()\n"
+        "        $sr.Close(); $fs.Close()\n"
+        "        return $t\n"
+        "    } catch { return '' }\n"
+        "}\n"
         f"Write-Host '=== {safe_agent} — Local-AI-Studio ===' -ForegroundColor Cyan\n"
         f"Write-Host ('Рабочая папка: {safe_workspace}')\n"
         "Write-Host 'Живой лог CLI-агента — строки появляются в реальном времени.'\n"
         "$offset = 0\n"
         "while (-not (Test-Path -LiteralPath $exitFile)) {\n"
-        "    $text = [System.IO.File]::ReadAllText($logFile, [System.Text.Encoding]::UTF8)\n"
+        "    $text = Read-LogText\n"
         "    if ($text.Length -gt $offset) {\n"
         "        $new = $text.Substring($offset)\n"
         "        $cut = $new.LastIndexOf([char]10)\n"
@@ -625,7 +662,7 @@ def _write_tail_script(log_file: Path, exit_file: Path, workspace: Path, agent_n
         "    }\n"
         "    Start-Sleep -Milliseconds 300\n"
         "}\n"
-        "$text = [System.IO.File]::ReadAllText($logFile, [System.Text.Encoding]::UTF8)\n"
+        "$text = Read-LogText\n"
         "if ($text.Length -gt $offset) {\n"
         "    foreach ($line in ($text.Substring($offset) -split \"`r?`n\")) {\n"
         "        if ($line.Trim()) { Write-Host ($line -replace '\\x1b\\[[0-9;]*[a-zA-Z]', '') }\n"
@@ -831,6 +868,59 @@ async def _stream_with_terminal(
                     script_path.unlink(missing_ok=True)
 
 
+# ─── Обнаружение session_id opencode ─────────────────────────────────────────
+
+
+def find_opencode_session(directory: str | Path, since_ms: float) -> str | None:
+    """Ищет session_id opencode, созданную в ``directory`` не раньше ``since_ms``.
+
+    Читает общий SQLite opencode (``OPENCODE_DB_PATH``, таблица ``session_v2``)
+    в режиме ``mode=ro`` — чужую БД не блокируем и не пишем. Критерий: каталог
+    совпадает (нормализуем слэши и регистр: в БД они ПРЯМЫЕ, у нас обратные)
+    и ``time_created >= since_ms``; из совпадений берём самую свежую.
+    Возвращает id вида ``ses_…`` или ``None``."""
+    db = OPENCODE_DB_PATH
+    if not db.exists():
+        return None
+    target = str(directory).replace("\\", "/").rstrip("/").lower()
+    try:
+        uri = "file:" + quote(str(db).replace("\\", "/")) + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=1.0)
+    except (OSError, sqlite3.Error):
+        return None
+    try:
+        rows = con.execute(
+            "SELECT id, directory FROM session_v2 "
+            "WHERE time_created >= ? ORDER BY time_created DESC LIMIT 20",
+            (int(since_ms),),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    for sid, dir_path in rows:
+        if str(dir_path or "").replace("\\", "/").rstrip("/").lower() == target:
+            return str(sid)
+    return None
+
+
+async def _discover_opencode_session(
+    directory: Path, start_ms: float, callback: Callable[[str], None]
+) -> None:
+    """Фоновый опрос БД opencode: как только сессия появится — зовём ``callback``.
+
+    Запускается из ``stream_harness`` только для команд ``opencode run``;
+    живёт максимум ``OPENCODE_SESSION_DISCOVERY_TIMEOUT_SEC`` (если агент не
+    создал сессию — например, упал на старте — опрос прекращается)."""
+    deadline = time.monotonic() + OPENCODE_SESSION_DISCOVERY_TIMEOUT_SEC
+    while time.monotonic() < deadline:
+        sid = await asyncio.to_thread(find_opencode_session, directory, start_ms)
+        if sid:
+            callback(sid)
+            return
+        await asyncio.sleep(OPENCODE_SESSION_POLL_INTERVAL_SEC)
+
+
 # ─── Публичный API ──────────────────────────────────────────────────────────
 
 
@@ -843,12 +933,21 @@ async def stream_harness(
     cancel_event: asyncio.Event | None = None,
     settings: dict[str, Any] | None = None,
     process_callback: Callable[[int], None] | None = None,
+    session_callback: Callable[[str], None] | None = None,
+    extra_args: str | None = None,
 ) -> AsyncIterator[str]:
     """Потоковый запуск CLI-агента в ``workspace_dir``: даёт строки вывода
     (stdout+stderr) по мере появления.
 
     Бросает ``HarnessError`` при отказе в запуске (гость, пустая/защищённая
     папка, неизвестный пресет, пустой промпт).
+
+    ``session_callback(sid)`` — колбэк обнаружения session_id opencode: для
+    команд ``opencode run`` фоновая задача опрашивает БД opencode и зовёт его,
+    как только появится сессия этого запуска (для steering «Вклиниться в агента»).
+
+    ``extra_args`` — дополнительные аргументы командной строки, дописываемые к
+    разрешённой команде (steering-запуск использует ``-s <session_id>``).
 
     Watchdog-защита от зависания: внутренний генератор стриминга крутится
     фоновой задачей-накачкой в ``asyncio.Queue``, а здесь строки расходуются
@@ -907,6 +1006,23 @@ async def stream_harness(
         with contextlib.suppress(OSError):
             prompt_file.unlink(missing_ok=True)
         raise
+    # Steering-запуск продолжает существующую сессию: `-s <session_id>` дописывается
+    # в конец команды (sid — только [A-Za-z0-9_], кавычки не нужны).
+    extra = str(extra_args or "").strip()
+    if extra:
+        command = f"{command} {extra}"
+
+    # Обнаружение session_id opencode: фоновый опрос БД, колбэк — синхронный.
+    discover_task: asyncio.Task[None] | None = None
+    if session_callback is not None and _OPENCODE_RUN_RE.search(command):
+        start_ms = time.time() * 1000.0
+        discover_task = asyncio.create_task(
+            _discover_opencode_session(workspace, start_ms, session_callback)
+        )
+        # Реестр фоновых задач: как и pump_task, защита от сборки мусора при
+        # разрыве соединения хоста-генератора.
+        _BACKGROUND_TASKS.add(discover_task)
+        discover_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     pump_task = asyncio.create_task(_pump())
     # Ссылка в реестре фоновых задач: если хост-генератор будет уничтожен
@@ -941,6 +1057,11 @@ async def stream_harness(
                 last_line_at = time.monotonic()
             yield item
     finally:
+        # Задача обнаружения сессии больше не нужна: отменяем без await (она
+        # спит в asyncio.sleep и умрёт на следующей итерации; реестр
+        # _BACKGROUND_TASKS удерживает ссылку до завершения).
+        if discover_task is not None and not discover_task.done():
+            discover_task.cancel()
         # Отмена задачи накачки проталкивает CancelledError во внутренний
         # генератор — его finally убивает процесс CLI-агента.
         #
