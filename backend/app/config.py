@@ -111,12 +111,18 @@ DEFAULT_SEARCH_MODE = "auto"
 # ТОЛЬКО локальным ПК или доверенным устройством (is_local or is_trusted).
 HARNESS_PRESETS = ("opencode", "claude", "gemini", "custom")
 DEFAULT_HARNESS_PRESET = "opencode"
+# Флаги opencode (проверено по `opencode run --help`):
+# * --standalone — приватный сервер вместо фонового сервиса: генерация идёт в
+#   прямых дочерних процессах обёртки, которые надёжно убиваются taskkill /F /T
+#   (фоновый opencode.exe переживал смерть обёртки и жёг токены в LM Studio);
+# * --thinking — стримит блоки размышлений в stdout в реальном времени, чтобы
+#   watchdog харнеса не срабатывал во время долгого рассуждения локальной модели.
 HARNESS_PRESET_COMMANDS: dict[str, str] = {
-    "opencode": 'opencode run "{prompt}"',
+    "opencode": 'opencode run --standalone --thinking "{prompt}"',
     "claude": 'claude -p "{prompt}"',
     "gemini": 'gemini -p "{prompt}"',
 }
-DEFAULT_HARNESS_CUSTOM_CMD = 'opencode run "{prompt}"'
+DEFAULT_HARNESS_CUSTOM_CMD = 'opencode run --standalone --thinking "{prompt}"'
 
 # Deep Research: адаптивная многораундовая проверка фактов (аналог Perplexity).
 # Раунд 1 — широкие запросы (до SEARCH_DEEP_ROUND1_QUERIES); раунд 2 — уточнения

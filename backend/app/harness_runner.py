@@ -38,9 +38,14 @@
 * ``harnessShowTerminal == false``: запуск через ``asyncio``-процесс PowerShell
   с построчным захватом ``stdout``/``stderr`` и поддержкой отмены.
 * Watchdog (обе режима): если агент не выдаёт ни одной новой строки дольше
-  ``HARNESS_STALL_TIMEOUT_SEC`` (150 с) или превышен общий лимит
-  ``HARNESS_TOTAL_TIMEOUT_SEC`` (420 с), процесс принудительно завершается,
-  а в поток отдаётся сообщение об обрыве по таймауту.
+  ``HARNESS_STALL_TIMEOUT_SEC`` (420 с) или превышен общий лимит
+  ``HARNESS_TOTAL_TIMEOUT_SEC`` (900 с), процесс принудительно завершается,
+  а в поток отдаётся сообщение об обрыве по таймауту. Лимиты подняты под
+  локальные reasoning-модели (Qwen4 в LM Studio может рассуждать минутами);
+  дополнительно пресет opencode запускается с ``--thinking`` (стрим блоков
+  размышлений в stdout — watchdog не срабатывает во время рассуждений) и
+  ``--standalone`` (приватный сервер вместо фонового сервиса — генерация идёт
+  в дочерних процессах обёртки, которые надёжно убиваются при отмене).
 """
 
 from __future__ import annotations
@@ -79,9 +84,11 @@ WATCHDOG_POLL_INTERVAL = 1.0
 # Watchdog-защита от зависания CLI-агента: если агент не выдаёт ни одной новой
 # строки вывода дольше HARNESS_STALL_TIMEOUT_SEC секунд (или превышен общий
 # лимит HARNESS_TOTAL_TIMEOUT_SEC), процесс принудительно завершается и в
-# поток отдаётся сообщение об обрыве по таймауту.
-HARNESS_STALL_TIMEOUT_SEC = 150.0
-HARNESS_TOTAL_TIMEOUT_SEC = 420.0
+# поток отдаётся сообщение об обрыве по таймауту. Лимиты подняты под локальные
+# reasoning-модели: Qwen4 в LM Studio может молчать (рассуждать) минутами, а
+# длинная генерация с инструментами легко превышает прежние 150/420 секунд.
+HARNESS_STALL_TIMEOUT_SEC = 420.0
+HARNESS_TOTAL_TIMEOUT_SEC = 900.0
 
 # Сообщение об обрыве по таймауту (уходит и в SSE-поток, и в output харнеса).
 HARNESS_TIMEOUT_MESSAGE = (
@@ -126,6 +133,32 @@ class HarnessError(RuntimeError):
 # ─── Разрешение команды и проверка безопасности ─────────────────────────────
 
 
+# Команда пресета/кастома «opencode run …» (с учётом opencode.exe на Windows).
+_OPENCODE_RUN_RE = re.compile(r"(?i)^(\s*opencode(?:\.exe)?\s+run\b)")
+
+
+def _ensure_opencode_flags(command: str) -> str:
+    """Дописывает ``--standalone`` и ``--thinking`` в команду ``opencode run``.
+
+    Нужно и для дефолтных шаблонов, и для команд, уже сохранённых в
+    settings.json до этого фикса:
+    * ``--standalone`` — приватный сервер вместо фонового сервиса opencode:
+      генерация выполняется в прямых дочерних процессах обёртки, которые
+      ``taskkill /F /T`` надёжно убивает (фоновый opencode.exe переживал смерть
+      обёртки и продолжал жечь токены в LM Studio после «Остановить»/таймаута);
+    * ``--thinking`` — стримит блоки размышлений в stdout в реальном времени,
+      чтобы watchdog не срабатывал во время долгого рассуждения локальной модели.
+    Флаги вставляются сразу после ``run``, до аргумента-промпта."""
+    match = _OPENCODE_RUN_RE.match(command)
+    if not match:
+        return command
+    head, rest = command[: match.end()], command[match.end():]
+    for flag in ("--standalone", "--thinking"):
+        if flag not in rest:
+            head += f" {flag}"
+    return head + rest
+
+
 def resolve_harness_command(settings: dict[str, Any], prompt_token: str) -> str:
     """Собирает командную строку из пресета/кастомной команды, подставляя
     ``{prompt}`` в шаблон.
@@ -148,7 +181,7 @@ def resolve_harness_command(settings: dict[str, Any], prompt_token: str) -> str:
         )
     if not template.strip():
         raise HarnessError("Шаблон команды CLI-агента пуст.")
-    return template.replace("{prompt}", prompt_token)
+    return _ensure_opencode_flags(template.replace("{prompt}", prompt_token))
 
 
 def write_prompt_file(prompt_text: str) -> Path:
@@ -175,23 +208,69 @@ def _ps_quote(path: Path) -> str:
     return str(path).replace("'", "''")
 
 
+# PowerShell-скрипт надёжной зачистки дерева процессов на Windows:
+# 1) рекурсивно обходит ВСЕХ потомков root по Win32_Process.ParentProcessId
+#    (CIM) и убивает каждого Stop-Process -Force — taskkill /F /T по одному
+#    корню может промахнуться по потомку, который к моменту смерти обёртки
+#    уже был репарентирован (отвязался от дерева);
+# 2) затем taskkill /F /T /PID для корня — страховка на случай, если CIM
+#    недоступен или обход не успел.
+_KILL_TREE_PS_TEMPLATE = (
+    "$root = {pid};"
+    "$seen = @{{}};"
+    "$queue = New-Object System.Collections.Queue;"
+    "[void]$queue.Enqueue([int]$root);"
+    "while ($queue.Count -gt 0) {{"
+    "  $p = [int]$queue.Dequeue();"
+    "  if ($seen.ContainsKey($p)) {{ continue }};"
+    "  $seen[$p] = $true;"
+    "  try {{ Get-CimInstance Win32_Process -Filter \"ParentProcessId=$p\" "
+    "-ErrorAction SilentlyContinue | ForEach-Object {{ [void]$queue.Enqueue([int]$_.ProcessId) }} }} catch {{}}"
+    "}};"
+    "foreach ($p in @($seen.Keys)) {{"
+    "  if ($p -ne $root) {{ Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }}"
+    "}};"
+    "taskkill /F /T /PID $root 2>$null | Out-Null"
+)
+
+
 async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
     """Принудительно завершает процесс CLI-агента (watchdog / отмена).
 
-    На Windows убивается ВЕСЬ ДЕРЕВО процессов (``taskkill /F /T``): команда
-    выполняется через PowerShell-обёртку, и без /T дочерний opencode/claude
-    переживёт смерть обёртки и продолжит висеть, удерживая лог-файл."""
+    На Windows — двухступенчатая зачистка, чтобы отвязанный дочерний
+    opencode.exe НЕ переживал запуск и GPU освобождался мгновенно:
+
+    1. Рекурсивный обход потомков через CIM (``Win32_Process.ParentProcessId``)
+       с убийством каждого ``Stop-Process -Force``: команда выполняется через
+       PowerShell-обёртку, а ``taskkill /F /T`` по одному корню может не
+       зацепить процесс, который к моменту смерти обёртки уже репарентирован.
+    2. ``taskkill /F /T /PID`` для корня + ``proc.kill()`` как фолбэк.
+
+    Дополнительно пресет opencode запускается с ``--standalone`` (приватный
+    сервер вместо фонового сервиса), поэтому генерация идёт в прямых дочерних
+    процессах обёртки, которые зачистка гарантированно находит."""
     if proc.returncode is not None:
         return
     if IS_WINDOWS and proc.pid:
+        # Ступень 1+2а: CIM-обход потомков + taskkill /T одним вызовом PowerShell.
         with contextlib.suppress(Exception):
             killer = await asyncio.create_subprocess_exec(
+                "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                _KILL_TREE_PS_TEMPLATE.format(pid=proc.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(killer.wait(), timeout=20)
+        # Ступень 2б: прямой taskkill /F /T — если PowerShell не успел/не смог.
+        with contextlib.suppress(Exception):
+            fallback = await asyncio.create_subprocess_exec(
                 "taskkill", "/F", "/T", "/PID", str(proc.pid),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(killer.wait(), timeout=10)
+                await asyncio.wait_for(fallback.wait(), timeout=10)
     with contextlib.suppress(ProcessLookupError):
         proc.kill()
 
