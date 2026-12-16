@@ -194,6 +194,9 @@ interface AppState {
   pauseForThread: () => Promise<void>;
   /** Этап 2: «▶ Продолжить основную задачу» после мини-обсуждения. */
   resumeThinkingThread: () => Promise<void>;
+  /** Харнес: «▷ Продолжить в чате» — продолжить ответ основной модели LAS с
+   *  учётом отчёта CLI-агента (user-чанк с отчётом + регенерация от него). */
+  continueAfterAgentReport: (reportText: string) => Promise<void>;
   refreshActive: () => Promise<void>;
 }
 
@@ -1816,6 +1819,46 @@ export const useAppStore = create<AppState>()((set, get) => ({
       return;
     }
     await get().regenerateFrom(lastUser);
+  },
+
+  continueAfterAgentReport: async (reportText) => {
+    const doc = get().doc;
+    if (!doc) return;
+    if (get().generating) {
+      set({ notice: "Дождитесь завершения текущей генерации — отчёт агента будет учтён" });
+      return;
+    }
+    const report = (reportText ?? "").trim();
+    const text = report
+      ? `Продолжи основную задачу с учётом отчёта CLI-агента:\n\n${report}`
+      : "Продолжи основную задачу.";
+    const chunks = doc.chat.chunkedPrompt?.chunks ?? [];
+    const chunk: Chunk = {
+      role: "user",
+      text,
+      createTime: new Date().toISOString(),
+      tokenCount: estimateTokens(text),
+      // Компактная плашка «▶ Продолжение после ответа CLI-агента» вместо
+      // пузыря «Вы» (та же механика, что у resume из мыслей).
+      isSteer: true,
+      steerLabel: "Продолжение после ответа CLI-агента",
+      steerKind: "resume",
+    };
+    get().updateChat(
+      (chat) => {
+        if (!chat.chunkedPrompt) chat.chunkedPrompt = { chunks: [] };
+        chat.chunkedPrompt.chunks = [...(chat.chunkedPrompt.chunks ?? []), chunk];
+      },
+      { save: false },
+    );
+    const ok = await get().saveNow();
+    if (!ok) {
+      set({ error: get().error || "Не удалось сохранить отчёт агента перед продолжением" });
+      return;
+    }
+    // Регенерация от нового user-чанка: основная модель продолжает ответ,
+    // видя отчёт CLI-агента в истории сообщений.
+    await get().regenerateFrom(chunks.length);
   },
 
   refreshActive: async () => {

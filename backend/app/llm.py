@@ -1690,6 +1690,9 @@ async def iter_completion_with_python(
                             process_callback=harness_process_callback,
                             session_callback=_note_harness_session,
                             window_callback=harness_window_callback,
+                            # Уровень мышления чата → `opencode run --variant`
+                            # (off/low → low, high → high, xhigh → xhigh).
+                            thinking_level=thinking_level,
                         ):
                             # Служебные хартбиты молчания («⏳ …») показываем в
                             # живом логе UI, но НЕ включаем в отчёт вывода:

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Bot, Check, FolderOpen, Loader2, Send, X } from "lucide-react";
 import type { HarnessRun } from "../types";
 import { pauseHarness, stopHarness, streamHarnessSteer } from "../lib/api";
+import { useAppStore } from "../store/useAppStore";
 
 interface HarnessRunFramesProps {
   runs: HarnessRun[];
@@ -162,13 +163,18 @@ interface SteerExchange {
  * контекст задачи. Обмен вопрос/ответ живёт только здесь (в чанк не пишется);
  * основная генерация после этого продолжает свой ReAct-цикл.
  *
- * «⏸ Пауза» (пока агент работает): POST /harness-pause убивает процесс агента
- * И мягко останавливает основную генерацию (модель не делегирует заново) —
- * GPU свободен, пока пользователь формулирует вопрос. Окно терминала
- * остаётся открытым (жёлтый разделитель «ожидание вопроса…»): вопрос и ответ
- * агента дописываются в ТОТ ЖЕ лог — весь диалог в одном окне. Панель НЕ
- * закрывается, session_id остаётся активным: «Спросить» продолжит ту же
- * сессию opencode. «■ Завершить» закрывает окно сразу (POST /cancel).
+ * «⏸ Пауза» доступна при ЛЮБОМ активном выполнении агента — и во время
+ * основного запуска, и во время ответа на вопрос из «Вклиниться в агента»:
+ * POST /harness-pause убивает процесс агента (основного или steering) И мягко
+ * останавливает основную генерацию (модель не делегирует заново) — GPU
+ * свободен, пока пользователь формулирует вопрос. Окно терминала остаётся
+ * открытым (жёлтый разделитель «ожидание вопроса…»): вопрос и ответ агента
+ * дописываются в ТОТ ЖЕ лог — весь диалог в одном окне. Панель НЕ закрывается,
+ * session_id остаётся активным: «Спросить» продолжит ту же сессию opencode.
+ * «■ Завершить» закрывает окно сразу (POST /cancel).
+ *
+ * После успешного ответа агента — кнопка «▷ Продолжить в чате»: основная
+ * модель LAS продолжает ответ в текущем сообщении с учётом отчёта CLI-агента.
  */
 function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun }) {
   const [question, setQuestion] = useState("");
@@ -182,9 +188,12 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
   const [stopped, setStopped] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const answerRef = useRef<HTMLPreElement>(null);
+  // «▷ Продолжить в чате»: продолжить ответ основной модели с отчётом агента.
+  const continueInChat = useAppStore((state) => state.continueAfterAgentReport);
 
   const pause = async () => {
-    if (busy) return;
+    // БЕЗ блокировки по busy: кнопка «⏸ Пауза» обязана работать и во время
+    // ответа агента на steering-вопрос (убивает и дерево steering-запуска).
     try {
       await pauseHarness(chatId);
       setPaused(true);
@@ -296,13 +305,12 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
           {busy ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
           Спросить
         </button>
-        {run.running && !paused ? (
+        {(run.running || busy) && !paused ? (
           <button
             type="button"
             onClick={() => void pause()}
-            disabled={busy}
             title="Остановить агента: GPU освободится, сессия сохранится — можно спокойно сформулировать вопрос"
-            className="inline-flex flex-none items-center gap-1 rounded-lg border border-amber-300/25 bg-amber-300/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-300/20 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex flex-none items-center gap-1 rounded-lg border border-amber-300/25 bg-amber-300/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-300/20"
           >
             ⏸ Пауза
           </button>
@@ -350,8 +358,18 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
           {exchange.error ? (
             <div className="px-0.5 text-[10.5px] text-rose-300">{exchange.error}</div>
           ) : exchange.done ? (
-            <div className="px-0.5 text-[9.5px] text-emerald-300">
-              ✓ агент ответил — основную задачу можно продолжать
+            <div className="flex flex-wrap items-center gap-2 px-0.5">
+              <span className="text-[9.5px] text-emerald-300">
+                ✓ агент ответил — основную задачу можно продолжать
+              </span>
+              <button
+                type="button"
+                onClick={() => void continueInChat(exchange.lines.join("\n"))}
+                title="Продолжить ответ основной модели в текущем сообщении с учётом отчёта CLI-агента"
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300/25 bg-emerald-300/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-300/20"
+              >
+                ▷ Продолжить в чате
+              </button>
             </div>
           ) : null}
         </div>

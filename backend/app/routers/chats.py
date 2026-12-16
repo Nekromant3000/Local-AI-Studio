@@ -1714,6 +1714,12 @@ class HarnessSteerBody(BaseModel):
 _HARNESS_STEER_SID_RE = re.compile(r"^ses_[A-Za-z0-9]+$")
 # Команда харнеса должна быть opencode-основанной: `-s <sid>` — его флаг.
 _OPENCODE_RUN_CHECK_RE = re.compile(r"\bopencode\s+run\b", re.IGNORECASE)
+# Строгая пометка уточняющего вопроса: во время Q&A агент отвечает кратко и НЕ
+# трогает файлы, пока пользователь явно не даст команду продолжить.
+STEER_QUESTION_MARKER = (
+    "[Режим вопроса: ответь кратко только на вопрос пользователя, "
+    "не изменяй и не создавай файлы, пока пользователь не даст команду продолжить]"
+)
 
 
 @router.post("/{chat_id}/harness-steer")
@@ -1738,6 +1744,9 @@ async def harness_steer(
     text = str(payload.text or "").strip()
     if not text:
         raise HTTPException(400, "Пустой вопрос к агенту.")
+    # Строгая пометка режима вопроса: агент отвечает кратко и не изменяет файлы,
+    # пока пользователь явно не даст команду продолжить основную задачу.
+    text = f"{STEER_QUESTION_MARKER}\n{text}"
     global_settings = load_settings()
     is_local = is_local_request(request)
     is_trusted = is_trusted_device(request, global_settings)
@@ -1825,6 +1834,10 @@ async def harness_steer(
                 process_callback=_note_steer_pid,
                 extra_args=f"-s {sid}",
                 append_log=append_log,
+                # Уточняющий вопрос — всегда минимальный уровень мышления:
+                # `opencode run --variant low` (краткий ответ, без долгих
+                # рассуждений и без изменения файлов).
+                thinking_level="LOW",
             ):
                 yield _sse({"type": "steer_log", "line": line})
         except HarnessError as exc:
@@ -1879,28 +1892,55 @@ async def harness_pause(chat_id: str) -> dict[str, Any]:
     стримить тот же лог — «Спросить» дописывает вопрос и ответ агента в этот
     же файл (весь диалог в одном окне). ``session_id`` остаётся активным:
     «Спросить» продолжит ту же сессию opencode через ``-s <sid>`` (панель
-    вклинивания при этом НЕ закрывается)."""
+    вклинивания при этом НЕ закрывается).
+
+    Кнопка «⏸ Пауза» доступна при ЛЮБОМ активном выполнении агента: убивается
+    и дерево основного харнеса, и дерево steering-запуска («Спросить» во время
+    ответа на вопрос) — GPU освобождается в обоих случаях."""
     active = _ACTIVE_STREAMS.get(chat_id)
-    if active is None:
+    win = _HARNESS_WINDOWS.get(chat_id)
+    if active is None and win is None:
         raise HTTPException(409, "Нет активного запуска CLI-агента.")
     # PAUSE-маркер ПЕРЕД убийством дерева: окно успевает увидеть его раньше
     # кода возврата раннера и не закрывается (раннер в finally пишет код
     # только при пустом сентинеле).
-    win = _HARNESS_WINDOWS.get(chat_id)
     if win is not None:
         write_harness_sentinel(win.exit_file, f"PAUSE:{_sentinel_nonce()}")
         win.paused = True
-    # Мягкая остановка ReAct-цикла: llm.py выйдет из цикла на ближайшей проверке
-    # cancel_event и НЕ будет делегировать агенту заново — GPU свободен.
-    if active.harness_cancel_event is not None:
-        active.harness_cancel_event.set()
     killed = False
-    pid = active.harness_pid
-    if pid:
-        killed = await kill_process_tree(pid)
-        active.harness_pid = None
+    if active is not None:
+        # Мягкая остановка ReAct-цикла: llm.py выйдет из цикла на ближайшей
+        # проверке cancel_event и НЕ будет делегировать агенту заново — GPU
+        # свободен.
+        if active.harness_cancel_event is not None:
+            active.harness_cancel_event.set()
+        pid = active.harness_pid
+        if pid:
+            killed = await kill_process_tree(pid)
+            active.harness_pid = None
+    # Дерево steering-запуска («Спросить» во время ответа агента): убиваем наравне,
+    # чтобы «⏸ Пауза» работала и во время Q&A-ответа CLI-агента.
+    steer_pids = {
+        pid
+        for pid in (
+            active.steer_pid if active is not None else None,
+            win.steer_pid if win is not None else None,
+        )
+        if pid
+    }
+    for pid in steer_pids:
+        steer_killed = await kill_process_tree(pid)
+        killed = killed or steer_killed
+    if active is not None:
+        active.steer_pid = None
+    if win is not None:
+        win.steer_pid = None
     # harness_session_id НЕ сбрасываем — sid остаётся активным для «Спросить».
-    return {"ok": True, "killed": killed, "sessionId": active.harness_session_id}
+    return {
+        "ok": True,
+        "killed": killed,
+        "sessionId": active.harness_session_id if active is not None else None,
+    }
 
 
 # ---------------------------------------------------------------------------

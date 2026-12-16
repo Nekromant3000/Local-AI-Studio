@@ -239,9 +239,38 @@ class HarnessError(RuntimeError):
 # Команда пресета/кастома «opencode run …» (с учётом opencode.exe на Windows).
 _OPENCODE_RUN_RE = re.compile(r"(?i)^(\s*opencode(?:\.exe)?\s+run\b)")
 
+# ─── opencode --variant: уровень мышления чата → вариант размышлений ─────────
+# Выбранный в чате thinking_level (канон NONE/LOW/MEDIUM/HIGH/EXTRA_HIGH)
+# пробрасывается в запуск ``opencode run --variant <v>``: off/low → low,
+# high → high, xhigh → xhigh. Для не-opencode команд флаг не добавляется
+# (проверка в ``_ensure_opencode_flags``).
+OPENCODE_VARIANT_BY_THINKING_LEVEL: dict[str, str] = {
+    "NONE": "low",
+    "LOW": "low",
+    "MEDIUM": "medium",
+    "HIGH": "high",
+    "EXTRA_HIGH": "xhigh",
+}
+# Алиасы неканонических значений (имена уровней из API моделей: off/xhigh).
+_THINKING_LEVEL_VARIANT_ALIASES = {"OFF": "NONE", "XHIGH": "EXTRA_HIGH"}
 
-def _ensure_opencode_flags(command: str) -> str:
-    """Дописывает ``--standalone`` и ``--thinking`` в команду ``opencode run``.
+
+def opencode_variant_for_thinking_level(thinking_level: str | None) -> str | None:
+    """Карта thinking_level чата в значение ``opencode run --variant``.
+
+    Возвращает ``None``, если уровень не задан или неизвестен — тогда флаг
+    ``--variant`` в командную строку НЕ добавляется (opencode работает со
+    своим вариантом по умолчанию)."""
+    text = str(thinking_level or "").strip().upper()
+    if not text:
+        return None
+    text = _THINKING_LEVEL_VARIANT_ALIASES.get(text, text)
+    return OPENCODE_VARIANT_BY_THINKING_LEVEL.get(text)
+
+
+def _ensure_opencode_flags(command: str, variant: str | None = None) -> str:
+    """Дописывает ``--standalone``, ``--thinking`` и (опционально) ``--variant``
+    в команду ``opencode run``.
 
     Нужно и для дефолтных шаблонов, и для команд, уже сохранённых в
     settings.json до этого фикса:
@@ -250,7 +279,9 @@ def _ensure_opencode_flags(command: str) -> str:
       ``taskkill /F /T`` надёжно убивает (фоновый opencode.exe переживал смерть
       обёртки и продолжал жечь токены в LM Studio после «Остановить»/таймаута);
     * ``--thinking`` — стримит блоки размышлений в stdout в реальном времени,
-      чтобы watchdog не срабатывал во время долгого рассуждения локальной модели.
+      чтобы watchdog не срабатывал во время долгого рассуждения локальной модели;
+    * ``--variant <v>`` — уровень мышления чата (low/high/xhigh): если уже
+      передан свой ``--variant``, не дублируем.
     Флаги вставляются сразу после ``run``, до аргумента-промпта."""
     match = _OPENCODE_RUN_RE.match(command)
     if not match:
@@ -259,10 +290,14 @@ def _ensure_opencode_flags(command: str) -> str:
     for flag in ("--standalone", "--thinking"):
         if flag not in rest:
             head += f" {flag}"
+    if variant and "--variant" not in rest:
+        head += f" --variant {variant}"
     return head + rest
 
 
-def resolve_harness_command(settings: dict[str, Any], prompt_token: str) -> str:
+def resolve_harness_command(
+    settings: dict[str, Any], prompt_token: str, thinking_level: str | None = None
+) -> str:
     """Собирает командную строку из пресета/кастомной команды, подставляя
     ``{prompt}`` в шаблон.
 
@@ -270,7 +305,11 @@ def resolve_harness_command(settings: dict[str, Any], prompt_token: str) -> str:
     переменная PowerShell ``$prompt``, содержимое которой читается из
     временного UTF-8 файла). Прямая подстановка многострочного текста с
     кавычками ломает парсер PowerShell/cmd, поэтому промпт передаётся файлом.
-    """
+
+    ``thinking_level`` — уровень мышления чата (NONE/LOW/MEDIUM/HIGH/
+    EXTRA_HIGH): для opencode-основанных команд подставляется
+    ``--variant low/high/xhigh`` (см. ``opencode_variant_for_thinking_level``);
+    для остальных пресетов игнорируется."""
     preset = str(settings.get("harnessPreset") or DEFAULT_HARNESS_PRESET)
     preset = preset.strip().lower()
     if preset == "custom":
@@ -284,7 +323,8 @@ def resolve_harness_command(settings: dict[str, Any], prompt_token: str) -> str:
         )
     if not template.strip():
         raise HarnessError("Шаблон команды CLI-агента пуст.")
-    return _ensure_opencode_flags(template.replace("{prompt}", prompt_token))
+    variant = opencode_variant_for_thinking_level(thinking_level)
+    return _ensure_opencode_flags(template.replace("{prompt}", prompt_token), variant=variant)
 
 
 def write_prompt_file(prompt_text: str) -> Path:
@@ -1122,12 +1162,17 @@ async def stream_harness(
     extra_args: str | None = None,
     window_callback: Callable[[Path, Path], None] | None = None,
     append_log: Path | None = None,
+    thinking_level: str | None = None,
 ) -> AsyncIterator[str]:
     """Потоковый запуск CLI-агента в ``workspace_dir``: даёт строки вывода
     (stdout+stderr) по мере появления.
 
     Бросает ``HarnessError`` при отказе в запуске (гость, пустая/защищённая
     папка, неизвестный пресет, пустой промпт).
+
+    ``thinking_level`` — уровень мышления чата: для opencode-основанных команд
+    подставляется ``--variant low/high/xhigh`` в запуск ``opencode run``
+    (steering-вопросы всегда используют ``LOW`` → ``--variant low``).
 
     ``session_callback(sid)`` — колбэк обнаружения session_id opencode: для
     команд ``opencode run`` фоновая задача опрашивает БД opencode и зовёт его,
@@ -1207,7 +1252,7 @@ async def stream_harness(
             queue.put_nowait(done_marker)
 
     try:
-        command = resolve_harness_command(current, "$prompt")
+        command = resolve_harness_command(current, "$prompt", thinking_level=thinking_level)
     except HarnessError:
         with contextlib.suppress(OSError):
             prompt_file.unlink(missing_ok=True)
