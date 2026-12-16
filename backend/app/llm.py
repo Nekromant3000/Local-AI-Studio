@@ -11,6 +11,7 @@ import time
 from collections.abc import AsyncIterator
 from datetime import datetime
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -1491,6 +1492,7 @@ async def iter_completion_with_python(
     harness_settings: dict[str, Any] | None = None,
     harness_preset: str = DEFAULT_HARNESS_PRESET,
     harness_process_callback: Callable[[int], None] | None = None,
+    harness_window_callback: Callable[[Path, Path], None] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Стриминг генерации с ReAct-циклом Python-песочницы.
 
@@ -1687,6 +1689,7 @@ async def iter_completion_with_python(
                             settings=harness_settings,
                             process_callback=harness_process_callback,
                             session_callback=_note_harness_session,
+                            window_callback=harness_window_callback,
                         ):
                             # Служебные хартбиты молчания («⏳ …») показываем в
                             # живом логе UI, но НЕ включаем в отчёт вывода:

@@ -949,6 +949,50 @@ export async function streamGenerate(
   }
 }
 
+/** Результат «⏸ Пауза» (POST /chats/{id}/harness-pause). */
+export interface HarnessPauseResult {
+  ok: boolean;
+  /** Дерево процессов агента действительно убито. */
+  killed: boolean;
+  /** Активный session_id opencode (для продолжения через «Спросить»). */
+  sessionId: string | null;
+}
+
+/**
+ * «⏸ Пауза» в панели «Вклиниться в агента»: мгновенно останавливает процесс
+ * CLI-агента и основную генерацию (GPU освобождается), но session_id остаётся
+ * активным — панель не закрывается, пользователь спокойно формулирует вопрос
+ * и жмёт «Спросить», продолжив ту же сессию opencode.
+ */
+export async function pauseHarness(chatId: string): Promise<HarnessPauseResult> {
+  return request<HarnessPauseResult>(`/chats/${encodeURIComponent(chatId)}/harness-pause`, {
+    method: "POST",
+  });
+}
+
+/** Результат «■ Завершить» (POST /chats/{id}/cancel). */
+export interface HarnessStopResult {
+  ok: boolean;
+  /** Была активная генерация (после паузы её уже нет — только окно). */
+  active: boolean;
+  /** Дерево процессов агента/steering убито. */
+  killed: boolean;
+  /** Окно живого лога закрыто STOP-маркером. */
+  windowClosed?: boolean;
+}
+
+/**
+ * «■ Завершить» в панели паузы: закрывает окно живого лога CLI-агента
+ * (STOP-маркер — окно закрывается сразу, без Read-Host) и добивает дерево
+ * процессов steering-запуска, если оно ещё работает. Работает и после
+ * завершения генерации (панель «Спросить» остаётся открыта в паузе).
+ */
+export async function stopHarness(chatId: string): Promise<HarnessStopResult> {
+  return request<HarnessStopResult>(`/chats/${encodeURIComponent(chatId)}/cancel`, {
+    method: "POST",
+  });
+}
+
 /**
  * «Вклиниться в агента» (Harness Steering): вопрос в текущую сессию opencode.
  * SSE-поток steer_start / steer_log / steer_done (+ error). Тот же паттерн

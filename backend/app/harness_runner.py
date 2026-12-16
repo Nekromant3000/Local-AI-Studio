@@ -34,7 +34,11 @@
   (``Write-Host``: агент, рабочая папка, статус) — чёрного экрана нет; после
   завершения процесса окно закрывается автоматически (успех) или удерживается
   открытым (``Read-Host`` при ошибке). Раннер параллельно читает те же новые
-  строки из лога и отдаёт их в SSE-поток.
+  строки из лога и отдаёт их в SSE-поток. Состояние окна управляется файлом-
+  сентинелем ``<log>.exit`` (см. ``write_harness_sentinel``): «⏸ Пауза» пишет
+  ``PAUSE:<nonce>`` — окно печатает разделитель и ПРОДОЛЖАЕТ стримить тот же
+  лог (вопрос «Спросить» дописывается в него же через ``append_log``);
+  «Остановить/Завершить» пишет ``STOP:<nonce>`` — окно закрывается сразу.
 * ``harnessShowTerminal == false``: запуск через ``asyncio``-процесс PowerShell
   с построчным захватом ``stdout``/``stderr`` и поддержкой отмены.
 * Watchdog (обе режима): если агент не выдаёт ни одной новой строки дольше
@@ -160,6 +164,41 @@ def is_heartbeat_line(line: str) -> bool:
     """True для служебной heartbeat-строки: такие строки показываются в UI, но
     НЕ включаются в отчёт вывода агента (``output`` харнеса, уходящий модели)."""
     return str(line).startswith(HARNESS_HEARTBEAT_PREFIX)
+
+
+# ─── Сентинель состояния окна живого лога (<log>.exit) ───────────────────────
+# Протокол состояний файла-сентинеля (читается tail-скриптом окна):
+#   отсутствует          — агент работает, окно просто стримит лог;
+#   ``PAUSE:<nonce>``    — «⏸ Пауза»: окно печатает жёлтый разделитель и
+#                          ПРОДОЛЖАЕТ стримить тот же лог (диалог с агентом
+#                          через «Спросить» дописывается в этот же файл);
+#   ``STOP:<nonce>``     — «Остановить/Завершить»: окно печатает сообщение и
+#                          закрывается сразу (~2 с), БЕЗ Read-Host;
+#   ``<int>``            — legacy-завершение процесса: 0 → автозакрытие через
+#                          3 с, ненулевой → красная ошибка + Read-Host.
+# Nonce (мс эпохи) делает каждую запись уникальной: tail-скрипт печатает
+# разделитель только при СМЕНЕ значения, поэтому повторная запись
+# ``PAUSE:<новый nonce>`` после steering снова выводит разделитель в окно.
+
+
+def write_harness_sentinel(exit_file: Path, state: str) -> None:
+    """Пишет состояние сентинеля окна (``PAUSE:…``/``STOP:…``/код возврата).
+
+    Best-effort: ошибки диска не должны ронять раннер/роутер."""
+    with contextlib.suppress(OSError):
+        exit_file.write_text(state, encoding="utf-8")
+
+
+def read_harness_sentinel(exit_file: Path) -> str:
+    """Читает состояние сентинеля окна; ``""`` — файла нет (агент работает).
+
+    Значение может быть записано не полностью (write_text = truncate+write):
+    вызывающий код должен сверять его регулярным выражением и при расхождении
+    повторить чтение на следующем опросе."""
+    try:
+        return exit_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 # Кодовая страница 65001 (UTF-8) + UTF-8 для ввода/вывода консоли: без этого
 # PowerShell на Windows пишет в лог-файл и перенаправление в OEM/UTF-16LE,
@@ -613,11 +652,19 @@ def _write_tail_script(log_file: Path, exit_file: Path, workspace: Path, agent_n
     КАЖДЫЙ раз падает с ``IOException`` («файл используется другим процессом»),
     пока раннер держит лог открытым для записи агента — из-за ``SilentlyContinue``
     окно молчало и показывало всё пачкой только после завершения процесса.
-    В цикле опроса печатаются новые строки (ANSI-коды вырезаются),
-    ждётся файл-сентинель ``<log>.exit``, который раннер пишет после завершения
-    процесса агента. После сентинеля: долив хвоста лога, автозакрытие (успех,
-    код 0) либо пауза ``Read-Host`` (ошибка). В конце окно само удаляет лог,
-    сентинель и свой скрипт.
+
+    Конечный автомат состояний файла-сентинеля ``<log>.exit`` (см. протокол у
+    ``write_harness_sentinel``):
+      * сентинель нет / не распознан — окно стримит лог и продолжает опрос
+        (нечёткое/частичное содержимое игнорируется: write_text может быть
+        прочитан на середине записи);
+      * ``PAUSE:<nonce>`` — жёлтый разделитель «Пауза: ожидание вопроса…»
+        ОДИН раз на каждое новое значение; окно ПРОДОЛЖАЕТ стримить тот же лог
+        (steering-вопрос и ответ агента дописываются в него же);
+      * ``STOP:<nonce>`` — сообщение + закрытие через ~2 с, БЕЗ Read-Host;
+      * ``<int>`` — legacy: долив хвоста, автозакрытие (0) либо красная ошибка
+        + ``Read-Host`` (ненулевой код — настоящая ошибка агента).
+    При закрытии окно само удаляет лог, сентинель и свой скрипт.
 
     Кодировка — UTF-8 С BOM (``utf-8-sig``): PowerShell 5.1 читает .ps1 без BOM
     как ANSI (windows-1251), кириллица в заголовках превращается в кракозябры и
@@ -643,41 +690,82 @@ def _write_tail_script(log_file: Path, exit_file: Path, workspace: Path, agent_n
         "        return $t\n"
         "    } catch { return '' }\n"
         "}\n"
+        "function Print-NewLines {\n"
+        "    # Печатает только ЗАВЕРШЁННЫЕ строки (до последнего \\n): недописанная\n"
+        "    # строка подождёт следующего опроса — иначе рваный вывод при записи.\n"
+        "    param([string]$text, [ref]$offsetRef)\n"
+        "    if ($text.Length -le $offsetRef.Value) { return }\n"
+        "    $new = $text.Substring($offsetRef.Value)\n"
+        "    $cut = $new.LastIndexOf([char]10)\n"
+        "    if ($cut -lt 0) { return }\n"
+        "    $complete = $new.Substring(0, $cut + 1)\n"
+        "    $offsetRef.Value = $text.Length - $new.Substring($cut + 1).Length\n"
+        "    foreach ($line in ($complete -split \"`r?`n\")) {\n"
+        "        if ($line.Trim()) { Write-Host ($line -replace '\\x1b\\[[0-9;]*[a-zA-Z]', '') }\n"
+        "    }\n"
+        "}\n"
+        "function Flush-LogTail {\n"
+        "    # Дочитывает лог ПОЛНОСТЬЮ (включая недописанную строку) — финальный долив.\n"
+        "    param([ref]$offsetRef)\n"
+        "    $text = Read-LogText\n"
+        "    if ($text.Length -gt $offsetRef.Value) {\n"
+        "        foreach ($line in ($text.Substring($offsetRef.Value) -split \"`r?`n\")) {\n"
+        "            if ($line.Trim()) { Write-Host ($line -replace '\\x1b\\[[0-9;]*[a-zA-Z]', '') }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "function Close-Window {\n"
+        "    # Самоочистка: лог, сентинель и скрипт удаляет само окно.\n"
+        "    Remove-Item -LiteralPath $logFile, $exitFile -Force\n"
+        "    Remove-Item -LiteralPath $PSCommandPath -Force\n"
+        "}\n"
         f"Write-Host '=== {safe_agent} — Local-AI-Studio ===' -ForegroundColor Cyan\n"
         f"Write-Host ('Рабочая папка: {safe_workspace}')\n"
         "Write-Host 'Живой лог CLI-агента — строки появляются в реальном времени.'\n"
         "$offset = 0\n"
-        "while (-not (Test-Path -LiteralPath $exitFile)) {\n"
+        "$lastSentinel = ''\n"
+        "while ($true) {\n"
         "    $text = Read-LogText\n"
-        "    if ($text.Length -gt $offset) {\n"
-        "        $new = $text.Substring($offset)\n"
-        "        $cut = $new.LastIndexOf([char]10)\n"
-        "        if ($cut -ge 0) {\n"
-        "            $complete = $new.Substring(0, $cut + 1)\n"
-        "            $offset = $text.Length - $new.Substring($cut + 1).Length\n"
-        "            foreach ($line in ($complete -split \"`r?`n\")) {\n"
-        "                if ($line.Trim()) { Write-Host ($line -replace '\\x1b\\[[0-9;]*[a-zA-Z]', '') }\n"
-        "            }\n"
+        "    Print-NewLines $text ([ref]$offset)\n"
+        "    # Сентинель состояния окна: строгое сопоставление — частичная запись\n"
+        "    # (write_text = truncate+write) или мусорное содержимое игнорируются,\n"
+        "    # состояние перечитается на следующем опросе.\n"
+        "    $state = ''\n"
+        "    if (Test-Path -LiteralPath $exitFile) {\n"
+        "        try { $state = ([System.IO.File]::ReadAllText($exitFile)).Trim() } catch { $state = '' }\n"
+        "    }\n"
+        "    if ($state -match '^PAUSE:\\d+$') {\n"
+        "        if ($state -ne $lastSentinel) {\n"
+        "            $lastSentinel = $state\n"
+        "            Write-Host ''\n"
+        "            Write-Host '--- [Пауза: ожидание вопроса пользователя...] ---' -ForegroundColor Yellow\n"
+        "            Write-Host 'Окно остаётся открытым: вопрос и ответ агента продолжатся в этом же логе.' -ForegroundColor Yellow\n"
         "        }\n"
+        "        Start-Sleep -Milliseconds 300\n"
+        "        continue\n"
+        "    }\n"
+        "    if ($state -match '^STOP:\\d+$') {\n"
+        "        Flush-LogTail ([ref]$offset)\n"
+        "        Write-Host ''\n"
+        "        Write-Host 'Остановлено пользователем. Окно закрывается.' -ForegroundColor Red\n"
+        "        Start-Sleep -Seconds 2\n"
+        "        Close-Window\n"
+        "        break\n"
+        "    }\n"
+        "    if ($state -match '^\\d+$') {\n"
+        "        Flush-LogTail ([ref]$offset)\n"
+        "        if ($state -ne '0') {\n"
+        "            Write-Host ('CLI-агент завершился с ошибкой (код ' + $state + ').') -ForegroundColor Red\n"
+        "            Read-Host 'Нажмите Enter, чтобы закрыть окно'\n"
+        "        } else {\n"
+        "            Write-Host 'Готово. Окно закроется автоматически через 3 секунды.' -ForegroundColor Green\n"
+        "            Start-Sleep -Seconds 3\n"
+        "        }\n"
+        "        Close-Window\n"
+        "        break\n"
         "    }\n"
         "    Start-Sleep -Milliseconds 300\n"
         "}\n"
-        "$text = Read-LogText\n"
-        "if ($text.Length -gt $offset) {\n"
-        "    foreach ($line in ($text.Substring($offset) -split \"`r?`n\")) {\n"
-        "        if ($line.Trim()) { Write-Host ($line -replace '\\x1b\\[[0-9;]*[a-zA-Z]', '') }\n"
-        "    }\n"
-        "}\n"
-        "$code = (Get-Content -Raw -LiteralPath $exitFile)\n"
-        "if ($code -and $code.Trim() -ne '0') {\n"
-        "    Write-Host ('CLI-агент завершился с ошибкой (код ' + $code.Trim() + ').') -ForegroundColor Red\n"
-        "    Read-Host 'Нажмите Enter, чтобы закрыть окно'\n"
-        "} else {\n"
-        "    Write-Host 'Готово. Окно закроется автоматически через 3 секунды.' -ForegroundColor Green\n"
-        "    Start-Sleep -Seconds 3\n"
-        "}\n"
-        "Remove-Item -LiteralPath $logFile, $exitFile -Force\n"
-        "Remove-Item -LiteralPath $PSCommandPath -Force\n"
     )
     script_path = log_file.with_name(log_file.name + ".tail.ps1")
     script_path.write_text(script, encoding="utf-8-sig", newline="\r\n")
@@ -720,6 +808,7 @@ async def _stream_with_terminal(
     cancel_event: asyncio.Event | None,
     agent_name: str = "CLI-агент",
     process_callback: Callable[[int], None] | None = None,
+    window_callback: Callable[[Path, Path], None] | None = None,
 ) -> AsyncIterator[str]:
     """Настоящее живое окно логов на ПК (Windows).
 
@@ -734,7 +823,13 @@ async def _stream_with_terminal(
 
     Раннер параллельно читает те же новые строки из лога и отдаёт их в
     SSE-поток. После завершения процесса пишется файл-сентинель с кодом возврата,
-    дочитывается остаток лога, временные файлы удаляются."""
+    дочитывается остаток лога, временные файлы удаляются.
+
+    ``window_callback(log_file, exit_file)`` — зовётся сразу после успешного
+    запуска окна: роутер регистрирует окно в реестре чата (пауза/стоп пишут
+    состояния сентинеля напрямую). Код возврата пишется в сентинель ТОЛЬКО если
+    он ещё пуст: маркеры ``PAUSE:``/``STOP:``, выставленные роутером до убийства
+    дерева, не перезаписываются."""
     fd, log_path = tempfile.mkstemp(prefix="las-harness-", suffix=".log")
     os.close(fd)
     log_file = Path(log_path)
@@ -781,6 +876,13 @@ async def _stream_with_terminal(
                     stdin=subprocess.DEVNULL,
                 )
                 tail_launched = True
+                # Реестр окон чата (chats.py): лог + сентинель этого окна —
+                # «⏸ Пауза»/«Завершить» пишут состояния сентинеля напрямую.
+                if window_callback is not None:
+                    try:
+                        window_callback(log_file, exit_file)
+                    except Exception:  # noqa: BLE001 — сбой реестра не роняет стрим
+                        pass
             except OSError:
                 # Окно не открылось — лог всё равно уходит в SSE-поток.
                 tail_proc = None
@@ -847,9 +949,13 @@ async def _stream_with_terminal(
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await waiter
             # Сентинель с кодом возврата: видимое окно по нему закрывается/жмёт паузу.
+            # ВАЖНО: если роутер уже выставил PAUSE:/STOP: (пауза или «Завершить»
+            # пишут маркер ДО убийства дерева) — НЕ перезаписываем: окно живёт по
+            # своему состоянию (PAUSE продолжает стримить лог, STOP закрывается).
             exit_code = proc.returncode if proc.returncode is not None else -1
-            with contextlib.suppress(OSError):
-                exit_file.write_text(str(exit_code), encoding="utf-8")
+            if not read_harness_sentinel(exit_file):
+                with contextlib.suppress(OSError):
+                    exit_file.write_text(str(exit_code), encoding="utf-8")
             # Очистка: если окно живого лога открыто, оно само дочитает лог и
             # удалит лог, сентинель и свой .ps1 (после Read-Host при ошибке —
             # когда пользователь закроет окно). Раннер НЕ удаляет лог сразу:
@@ -869,6 +975,85 @@ async def _stream_with_terminal(
 
 
 # ─── Обнаружение session_id opencode ─────────────────────────────────────────
+
+
+async def _stream_append_log(
+    command: str,
+    prompt_file: Path,
+    workspace: Path,
+    cancel_event: asyncio.Event | None,
+    log_file: Path,
+    process_callback: Callable[[int], None] | None = None,
+) -> AsyncIterator[str]:
+    """Steering-режим «в тот же лог»: вывод агента дописывается в СУЩЕСТВУЮЩИЙ
+    файл живого окна (пауза «⏸» + «Спросить»).
+
+    Отличия от ``_stream_with_terminal``:
+      * заголовок вопроса пишется в лог ПЕРЕД стартом процесса — окно сразу
+        показывает, что началось продолжение диалога;
+      * НОВОЕ окно не открывается и сентинель НЕ пишется (состоянием окна
+        управляет роутер: после steering он возвращает ``PAUSE:<новый nonce>``);
+      * чтение лога начинается со смещения ПОСЛЕ заголовка — строки, напечатанные
+        до паузы, не дублируются;
+      * хартбиты молчания сохраняются (окно и SSE-карточка не выглядят «зависшими»)."""
+    header = "--- [Вопрос пользователя] ---\n"
+    with log_file.open("ab", buffering=0) as handle:
+        handle.write(header.encode("utf-8"))
+    # Смещение = размер лога после заголовка: окно и раннер читают только НОВОЕ.
+    offset = log_file.stat().st_size
+    with log_file.open("ab", buffering=0) as log_handle:
+        proc = await asyncio.create_subprocess_exec(
+            *_run_argv(command, prompt_file),
+            cwd=str(workspace),
+            stdout=log_handle,
+            stderr=asyncio.subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        if process_callback is not None and proc.pid:
+            process_callback(proc.pid)
+        waiter = asyncio.create_task(proc.wait())
+        last_output_at = time.monotonic()
+        next_heartbeat_at = last_output_at + HARNESS_HEARTBEAT_INTERVAL_SEC
+        hb_handle = None
+        try:
+            while True:
+                new_lines, offset = _read_new_lines(log_file, offset)
+                for line in new_lines:
+                    yield line
+                if any(not is_heartbeat_line(line) for line in new_lines):
+                    last_output_at = time.monotonic()
+                    next_heartbeat_at = last_output_at + HARNESS_HEARTBEAT_INTERVAL_SEC
+                if waiter.done():
+                    new_lines, offset = _read_new_lines(log_file, offset)
+                    for line in new_lines:
+                        yield line
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                now = time.monotonic()
+                if now >= next_heartbeat_at:
+                    try:
+                        if hb_handle is None:
+                            hb_handle = log_file.open("ab", buffering=0)
+                        hb_handle.write(
+                            (_heartbeat_line(now - last_output_at) + "\n").encode("utf-8")
+                        )
+                    except OSError:
+                        pass
+                    next_heartbeat_at = now + HARNESS_HEARTBEAT_INTERVAL_SEC
+                await asyncio.sleep(LOG_POLL_INTERVAL)
+        finally:
+            if hb_handle is not None:
+                with contextlib.suppress(OSError):
+                    hb_handle.close()
+            # Отмена/закрытие потребителя: убиваем дерево процесса steering-агента.
+            _kill_tree_nowait(proc.pid)
+            try:
+                await _terminate_process(proc)
+            except (asyncio.CancelledError, Exception):
+                pass
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await waiter
 
 
 def find_opencode_session(directory: str | Path, since_ms: float) -> str | None:
@@ -935,6 +1120,8 @@ async def stream_harness(
     process_callback: Callable[[int], None] | None = None,
     session_callback: Callable[[str], None] | None = None,
     extra_args: str | None = None,
+    window_callback: Callable[[Path, Path], None] | None = None,
+    append_log: Path | None = None,
 ) -> AsyncIterator[str]:
     """Потоковый запуск CLI-агента в ``workspace_dir``: даёт строки вывода
     (stdout+stderr) по мере появления.
@@ -948,6 +1135,14 @@ async def stream_harness(
 
     ``extra_args`` — дополнительные аргументы командной строки, дописываемые к
     разрешённой команде (steering-запуск использует ``-s <session_id>``).
+
+    ``window_callback(log_file, exit_file)`` — зовётся после открытия видимого
+    окна живого лога (реестр окон чата в роутере: пауза/стоп пишут состояния
+    сентинеля напрямую).
+
+    ``append_log`` — steering-режим «в тот же лог» (пауза + «Спросить»): вывод
+    агента дописывается в этот файл вместо открытия нового окна; сентинель не
+    пишется. Игнорирует ``harnessShowTerminal``.
 
     Watchdog-защита от зависания: внутренний генератор стриминга крутится
     фоновой задачей-накачкой в ``asyncio.Queue``, а здесь строки расходуются
@@ -980,7 +1175,17 @@ async def stream_harness(
         """Фоновая накачка строк внутреннего генератора в очередь."""
         nonlocal pump_error
         try:
-            if show_terminal and IS_WINDOWS:
+            if append_log is not None:
+                # Steering «в тот же лог» (пауза + «Спросить»): без нового окна.
+                inner = _stream_append_log(
+                    command,
+                    prompt_file,
+                    workspace,
+                    cancel_event,
+                    append_log,
+                    process_callback,
+                )
+            elif show_terminal and IS_WINDOWS:
                 inner = _stream_with_terminal(
                     command,
                     prompt_file,
@@ -988,6 +1193,7 @@ async def stream_harness(
                     cancel_event,
                     agent_name=str(current.get("harnessPreset") or "").strip() or "CLI-агент",
                     process_callback=process_callback,
+                    window_callback=window_callback,
                 )
             else:
                 inner = _stream_hidden(

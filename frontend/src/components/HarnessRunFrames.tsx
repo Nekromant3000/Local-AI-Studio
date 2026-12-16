@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Bot, Check, FolderOpen, Loader2, Send, X } from "lucide-react";
 import type { HarnessRun } from "../types";
-import { streamHarnessSteer } from "../lib/api";
+import { pauseHarness, stopHarness, streamHarnessSteer } from "../lib/api";
 
 interface HarnessRunFramesProps {
   runs: HarnessRun[];
@@ -161,13 +161,48 @@ interface SteerExchange {
  * работает, и запускает `opencode run -s <sid>` в той же папке — агент помнит
  * контекст задачи. Обмен вопрос/ответ живёт только здесь (в чанк не пишется);
  * основная генерация после этого продолжает свой ReAct-цикл.
+ *
+ * «⏸ Пауза» (пока агент работает): POST /harness-pause убивает процесс агента
+ * И мягко останавливает основную генерацию (модель не делегирует заново) —
+ * GPU свободен, пока пользователь формулирует вопрос. Окно терминала
+ * остаётся открытым (жёлтый разделитель «ожидание вопроса…»): вопрос и ответ
+ * агента дописываются в ТОТ ЖЕ лог — весь диалог в одном окне. Панель НЕ
+ * закрывается, session_id остаётся активным: «Спросить» продолжит ту же
+ * сессию opencode. «■ Завершить» закрывает окно сразу (POST /cancel).
  */
 function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun }) {
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
   const [exchange, setExchange] = useState<SteerExchange | null>(null);
+  // «⏸ Пауза»: агент остановлен, GPU свободен — пользователь формулирует
+  // вопрос без спешки; session_id остаётся активным для «Спросить».
+  const [paused, setPaused] = useState(false);
+  const [pauseErr, setPauseErr] = useState("");
+  // «■ Завершить»: окно живого лога закрыто — панель больше не нужна.
+  const [stopped, setStopped] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const answerRef = useRef<HTMLPreElement>(null);
+
+  const pause = async () => {
+    if (busy) return;
+    try {
+      await pauseHarness(chatId);
+      setPaused(true);
+      setPauseErr("");
+    } catch (error) {
+      setPauseErr(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const stop = async () => {
+    if (busy) return;
+    try {
+      await stopHarness(chatId);
+      setStopped(true);
+    } catch (error) {
+      setPauseErr(error instanceof Error ? error.message : String(error));
+    }
+  };
 
   // Прерываем летящий steering-запрос при размонтировании карточки.
   useEffect(() => () => abortRef.current?.abort(), []);
@@ -175,6 +210,10 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
   useEffect(() => {
     if (answerRef.current) answerRef.current.scrollTop = answerRef.current.scrollHeight;
   }, [exchange?.lines.length, busy]);
+
+  // Панель закрыта после «■ Завершить» — карточка запуска остаётся в ленте.
+  // (Ранний возврат ПОСЛЕ всех хуков — правила хуков React соблюдены.)
+  if (stopped) return null;
 
   const send = async (text: string) => {
     const q = text.trim();
@@ -257,7 +296,36 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
           {busy ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
           Спросить
         </button>
+        {run.running && !paused ? (
+          <button
+            type="button"
+            onClick={() => void pause()}
+            disabled={busy}
+            title="Остановить агента: GPU освободится, сессия сохранится — можно спокойно сформулировать вопрос"
+            className="inline-flex flex-none items-center gap-1 rounded-lg border border-amber-300/25 bg-amber-300/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-300/20 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            ⏸ Пауза
+          </button>
+        ) : null}
+        {paused ? (
+          <button
+            type="button"
+            onClick={() => void stop()}
+            title="Завершить: закрыть окно терминала и остановить все процессы агента"
+            className="inline-flex flex-none items-center gap-1 rounded-lg border border-rose-300/25 bg-rose-300/10 px-2.5 py-1.5 text-[11px] font-medium text-rose-200 hover:bg-rose-300/20 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            ■ Завершить
+          </button>
+        ) : null}
       </div>
+      {paused ? (
+        <div className="rounded-lg border border-amber-300/20 bg-amber-300/[0.06] px-2.5 py-1.5 text-[10.5px] text-amber-200">
+          ⏸ Агент остановлен — GPU свободен, сессия сохранена. Окно терминала остаётся
+          открытым: вопрос и ответ агента продолжатся в нём (весь диалог — в одном окне).
+          Сформулируйте вопрос и нажмите «Спросить»; «■ Завершить» закроет окно.
+        </div>
+      ) : null}
+      {pauseErr ? <div className="px-1 text-[10px] text-rose-300">{pauseErr}</div> : null}
       <button
         type="button"
         onClick={() => void send(QUICK_STUCK_QUESTION)}

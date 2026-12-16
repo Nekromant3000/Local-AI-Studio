@@ -7,7 +7,9 @@ import contextlib
 import copy
 import json
 import re
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -35,8 +37,10 @@ from ..harness_runner import (
     HarnessError,
     find_opencode_session,
     kill_process_tree,
+    read_harness_sentinel,
     resolve_harness_command,
     stream_harness,
+    write_harness_sentinel,
 )
 from ..llm import (
     DEFAULT_PYTHON_MODE,
@@ -210,6 +214,39 @@ class _ActiveStream:
 
 # Реестр активных генераций по chat_id (в памяти процесса).
 _ACTIVE_STREAMS: dict[str, _ActiveStream] = {}
+
+
+class _HarnessWindow:
+    """Видимое окно живого лога CLI-агента чата (tail-скрипт ``.ps1``).
+
+    Регистрируется колбэком ``window_callback`` сразу после открытия окна
+    (``_stream_with_terminal`` в harness_runner). «⏸ Пауза» и «Завершить»
+    пишут состояния сентинеля (``PAUSE:<nonce>``/``STOP:<nonce>``) напрямую в
+    ``exit_file`` — окно живёт по своему протоколу состояний: PAUSE печатает
+    разделитель и продолжает стримить тот же лог, STOP закрывается сразу."""
+
+    def __init__(self, log_file: Path, exit_file: Path) -> None:
+        self.log_file = log_file
+        self.exit_file = exit_file
+        # True после «⏸ Пауза»: окно открыто, ждём вопроса пользователя;
+        # steering дописывает ответ агента в тот же лог (append_log).
+        self.paused = False
+        # PID дерева процессов steering-запуска этого окна (/harness-steer):
+        # /cancel убивает его наравне с основным харнесом.
+        self.steer_pid: int | None = None
+
+
+# Реестр окон живого лога по chat_id (в памяти процесса).
+_HARNESS_WINDOWS: dict[str, _HarnessWindow] = {}
+
+
+def _sentinel_nonce() -> str:
+    """Уникальный nonce для состояний сентинеля окна (мс эпохи).
+
+    Каждое состояние уникально: tail-скрипт печатает разделитель паузы только
+    при СМЕНЕ значения, поэтому повторный ``PAUSE:<новый nonce>`` после
+    steering снова выводит разделитель в окно."""
+    return str(int(time.time() * 1000))
 
 
 class GenerateBody(BaseModel):
@@ -1057,6 +1094,15 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
         def _note_harness_pid(pid: int) -> None:
             active_stream.harness_pid = pid
 
+        def _note_harness_window(log_file: Path, exit_file: Path) -> None:
+            # Реестр окон живого лога: новое окно этого чата. Если предыдущая
+            # пауза («⏸») оставила окно открытым — закрываем его сироту STOP-ом,
+            # чтобы в окне всегда был ровно один актуальный лог.
+            old = _HARNESS_WINDOWS.get(chat_id)
+            if old is not None and old.paused:
+                write_harness_sentinel(old.exit_file, f"STOP:{_sentinel_nonce()}")
+            _HARNESS_WINDOWS[chat_id] = _HarnessWindow(log_file, exit_file)
+
         async def _harness_cancel_bridge() -> None:
             while not active_stream.cancel:
                 await asyncio.sleep(0.1)
@@ -1094,6 +1140,7 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             harness_settings=global_settings,
             harness_preset=harness_preset,
             harness_process_callback=_note_harness_pid,
+            harness_window_callback=_note_harness_window,
         )
         try:
             async for event in completion:
@@ -1501,6 +1548,13 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             active_stream.partial_done.set()
             if _ACTIVE_STREAMS.get(chat_id) is active_stream:
                 del _ACTIVE_STREAMS[chat_id]
+            # Реестр окон живого лога: запись убираем, НО окно «⏸ Пауза»
+            # остаётся в реестре — генерация завершена, а окно продолжает
+            # стримить лог и ждёт вопроса («Спросить» дописывает его в тот же
+            # файл; «Завершить» закрывает окно STOP-маркером).
+            win = _HARNESS_WINDOWS.get(chat_id)
+            if win is not None and not win.paused:
+                _HARNESS_WINDOWS.pop(chat_id, None)
 
     return StreamingResponse(
         tracked_event_stream(),
@@ -1581,38 +1635,62 @@ async def steer_chat(chat_id: str, payload: SteerBody) -> dict[str, Any]:
 
 @router.post("/{chat_id}/cancel")
 async def cancel_chat(chat_id: str) -> dict[str, Any]:
-    """Мгновенная остановка генерации по кнопке «Остановить».
+    """Мгновенная остановка генерации по кнопке «Остановить»/«■ Завершить».
 
     Фронтенд шлёт этот POST параллельно с abort() SSE-соединения (keepalive),
     потому что обрыв сокета Uvicorn может дойти до генератора с задержкой.
-    Здесь мы НЕ ждём ни моста ``_harness_cancel_bridge``, ни GC: сразу
-    выставляем cancel-флаг, ``harness_cancel_event`` и принудительно убиваем
-    ВЕСЬ ДЕРЕВО процессов CLI-агента (``kill_process_tree``: CIM-обход потомков
-    + ``taskkill /F /T``), если оно известно. Голый ``taskkill /F /T`` по корню
-    мог промахнуться по репарентированному потомку — приватный сервер opencode
-    переживал «Остановить» и продолжал жечь токены в LM Studio."""
+    Здесь мы НЕ ждём ни моста ``_harness_cancel_bridge``, ни GC: сначала пишем
+    STOP-маркер в сентинель окна живого лога (окно закрывается СРАЗУ, без
+    Read-Host), затем выставляем cancel-флаг, ``harness_cancel_event`` и
+    принудительно убиваем ВЕСЬ ДЕРЕВО процессов CLI-агента
+    (``kill_process_tree``: CIM-обход потомков + ``taskkill /F /T``), если оно
+    известно. Голый ``taskkill /F /T`` по корню мог промахнуться по
+    репарентированному потомку — приватный сервер opencode переживал
+    «Остановить» и продолжал жечь токены в LM Studio.
+
+    Работает и БЕЗ активной генерации: после «⏸ Пауза» стрим уже завершился
+    (done), но окно живого лога открыто — этот вызов закрывает его STOP-ом."""
     active = _ACTIVE_STREAMS.get(chat_id)
-    if active is None:
+    win = _HARNESS_WINDOWS.get(chat_id)
+    if active is None and win is None:
         # Генерации нет (или уже завершилась) — ответ ok, фронтенду нечего отменять.
         return {"ok": True, "active": False}
-    active.cancel = True
-    if active.harness_cancel_event is not None:
-        active.harness_cancel_event.set()
+    window_closed = False
+    if win is not None:
+        # STOP-маркер ПЕРЕД убийством дерева: раннер в своём finally пишет код
+        # возврата только при пустом сентинеле — окно гарантированно закроется
+        # по STOP (сообщение + ~2 с), а не по legacy-коду с Read-Host.
+        write_harness_sentinel(win.exit_file, f"STOP:{_sentinel_nonce()}")
+        if win.steer_pid:
+            # Дерево steering-запуска («Спросить» в паузе) убиваем наравне.
+            await kill_process_tree(win.steer_pid)
+            win.steer_pid = None
+        _HARNESS_WINDOWS.pop(chat_id, None)
+        window_closed = True
     killed = False
-    pid = active.harness_pid
-    if pid:
-        # Принудительная смерть дерева процессов харнеса — не дожидаясь, пока
-        # stream_harness заметит cancel_event на своём цикле опроса.
-        killed = await kill_process_tree(pid)
-        active.harness_pid = None
-    steer_pid = active.steer_pid
-    if steer_pid:
-        # Дерево steering-запуска («Вклиниться в агента») убивается наравне
-        # с основным харнесом.
-        steer_killed = await kill_process_tree(steer_pid)
-        killed = killed or steer_killed
-        active.steer_pid = None
-    return {"ok": True, "active": True, "killed": killed}
+    if active is not None:
+        active.cancel = True
+        if active.harness_cancel_event is not None:
+            active.harness_cancel_event.set()
+        pid = active.harness_pid
+        if pid:
+            # Принудительная смерть дерева процессов харнеса — не дожидаясь, пока
+            # stream_harness заметит cancel_event на своём цикле опроса.
+            killed = await kill_process_tree(pid)
+            active.harness_pid = None
+        steer_pid = active.steer_pid
+        if steer_pid:
+            # Дерево steering-запуска («Вклиниться в агента») убивается наравне
+            # с основным харнесом.
+            steer_killed = await kill_process_tree(steer_pid)
+            killed = killed or steer_killed
+            active.steer_pid = None
+    return {
+        "ok": True,
+        "active": active is not None,
+        "killed": killed,
+        "windowClosed": window_closed,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1649,9 +1727,14 @@ async def harness_steer(
     чата в БД opencode (после остановки/таймаута/перезагрузки страницы). Если
     основной харнес ещё работает, его дерево процессов убивается (cancel-флаг
     НЕ выставляется — основная генерация продолжит ReAct-цикл с ответом
-    агента), затем в той же папке запускается ``opencode run -s <sid>``
-    (скрытый режим). PID steering-процесса регистрируется в
-    ``active_stream.steer_pid`` — POST /cancel убивает и его."""
+    агента), затем в той же папке запускается ``opencode run -s <sid>``.
+
+    Если окно живого лога чата в паузе («⏸») — режим «в тот же лог»: заголовок
+    вопроса и вывод агента дописываются в ТОТ ЖЕ файл (весь диалог в одном
+    окне), после завершения окно возвращается в состояние PAUSE (разделитель
+    печатается заново). PID steering-процесса регистрируется в
+    ``active_stream.steer_pid`` и ``_HarnessWindow.steer_pid`` — POST /cancel
+    убивает и его."""
     text = str(payload.text or "").strip()
     if not text:
         raise HTTPException(400, "Пустой вопрос к агенту.")
@@ -1705,14 +1788,28 @@ async def harness_steer(
         await kill_process_tree(active.harness_pid)
         active.harness_pid = None
 
-    # Скрытый режим: steering-ответ живёт в карточке, отдельное окно терминала
-    # не нужно (и не должно перекрывать основное окно харнеса).
+    # Режим «в тот же лог»: окно живого лога этого чата в паузе («⏸») — вопрос
+    # и ответ агента дописываются в ТОТ ЖЕ файл (весь диалог в одном окне).
+    # Строгая проверка сентинеля: частичная запись игнорируется (не append).
+    win = _HARNESS_WINDOWS.get(chat_id)
+    append_log: Path | None = None
+    if (
+        win is not None
+        and win.paused
+        and re.match(r"^PAUSE:\d+$", read_harness_sentinel(win.exit_file))
+        and win.log_file.exists()
+    ):
+        append_log = win.log_file
+
     steer_settings = {**global_settings, "harnessShowTerminal": False}
     steer_cancel = asyncio.Event()
 
     def _note_steer_pid(pid: int) -> None:
+        # /cancel убивает дерево steering-запуска из обоих реестров.
         if active is not None:
             active.steer_pid = pid
+        if win is not None:
+            win.steer_pid = pid
 
     async def event_stream():
         yield _sse({"type": "steer_start", "sessionId": sid})
@@ -1727,6 +1824,7 @@ async def harness_steer(
                 settings=steer_settings,
                 process_callback=_note_steer_pid,
                 extra_args=f"-s {sid}",
+                append_log=append_log,
             ):
                 yield _sse({"type": "steer_log", "line": line})
         except HarnessError as exc:
@@ -1739,6 +1837,18 @@ async def harness_steer(
             steer_cancel.set()
             if active is not None and _ACTIVE_STREAMS.get(chat_id) is active:
                 active.steer_pid = None
+            if win is not None:
+                win.steer_pid = None
+                # Возврат окна в состояние паузы: СВЕЖИЙ nonce — tail-скрипт
+                # печатает разделитель заново («ожидание вопроса…»). Если пока
+                # шёл steering пользователь нажал «Завершить» (STOP) — не
+                # перезаписываем: окно закрывается.
+                if append_log is not None and win.paused:
+                    current = read_harness_sentinel(win.exit_file)
+                    if re.match(r"^PAUSE:\d+$", current):
+                        write_harness_sentinel(
+                            win.exit_file, f"PAUSE:{_sentinel_nonce()}"
+                        )
         yield _sse({"type": "steer_done", "success": success, "sessionId": sid})
 
     return StreamingResponse(
@@ -1750,6 +1860,47 @@ async def harness_steer(
             "Connection": "keep-alive",
         },
     )
+
+
+@router.post("/{chat_id}/harness-pause")
+async def harness_pause(chat_id: str) -> dict[str, Any]:
+    """«⏸ Пауза» в панели «Вклиниться в агента»: мгновенно освобождает GPU.
+
+    Убивает дерево процессов текущего харнеса (``kill_process_tree``) и мягко
+    останавливает основную генерацию (``harness_cancel_event``): проверки
+    ``cancel_event`` в ReAct-цикле (llm.py) выведут его БЕЗ повторной делегации
+    агенту — стрим штатно завершится событием ``final``/``done``, карточка с
+    ``session_id`` останется в чате. ВАЖНО: ``active.cancel`` НЕ выставляется —
+    этот флаг уводит стрим в ветку «мягкого прерывания» (steer), где нет
+    события ``done`` и карточка исчезает из живого UI.
+
+    Окно живого лога переводится в состояние PAUSE (маркер ПЕРЕД убийством
+    дерева): печатает жёлтый разделитель «ожидание вопроса…» и ПРОДОЛЖАЕТ
+    стримить тот же лог — «Спросить» дописывает вопрос и ответ агента в этот
+    же файл (весь диалог в одном окне). ``session_id`` остаётся активным:
+    «Спросить» продолжит ту же сессию opencode через ``-s <sid>`` (панель
+    вклинивания при этом НЕ закрывается)."""
+    active = _ACTIVE_STREAMS.get(chat_id)
+    if active is None:
+        raise HTTPException(409, "Нет активного запуска CLI-агента.")
+    # PAUSE-маркер ПЕРЕД убийством дерева: окно успевает увидеть его раньше
+    # кода возврата раннера и не закрывается (раннер в finally пишет код
+    # только при пустом сентинеле).
+    win = _HARNESS_WINDOWS.get(chat_id)
+    if win is not None:
+        write_harness_sentinel(win.exit_file, f"PAUSE:{_sentinel_nonce()}")
+        win.paused = True
+    # Мягкая остановка ReAct-цикла: llm.py выйдет из цикла на ближайшей проверке
+    # cancel_event и НЕ будет делегировать агенту заново — GPU свободен.
+    if active.harness_cancel_event is not None:
+        active.harness_cancel_event.set()
+    killed = False
+    pid = active.harness_pid
+    if pid:
+        killed = await kill_process_tree(pid)
+        active.harness_pid = None
+    # harness_session_id НЕ сбрасываем — sid остаётся активным для «Спросить».
+    return {"ok": True, "killed": killed, "sessionId": active.harness_session_id}
 
 
 # ---------------------------------------------------------------------------
