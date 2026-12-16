@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import re
 import shlex
@@ -239,11 +240,13 @@ class HarnessError(RuntimeError):
 # Команда пресета/кастома «opencode run …» (с учётом opencode.exe на Windows).
 _OPENCODE_RUN_RE = re.compile(r"(?i)^(\s*opencode(?:\.exe)?\s+run\b)")
 
-# ─── opencode --variant: уровень мышления чата → вариант размышлений ─────────
+# ─── opencode -m provider/model#variant: уровень мышления чата ────────────────
 # Выбранный в чате thinking_level (канон NONE/LOW/MEDIUM/HIGH/EXTRA_HIGH)
-# пробрасывается в запуск ``opencode run --variant <v>``: off/low → low,
-# high → high, xhigh → xhigh. Для не-opencode команд флаг не добавляется
-# (проверка в ``_ensure_opencode_flags``).
+# пробрасывается в запуск ``opencode run`` как вариант модели: off/low → low,
+# high → high, xhigh → xhigh. Отдельного флага ``--variant`` в нашей версии
+# opencode нет — вариант задаётся суффиксом ``#variant`` у ``-m/--model``
+# (проверка в ``_ensure_opencode_flags``). Для не-opencode команд ничего не
+# добавляется.
 OPENCODE_VARIANT_BY_THINKING_LEVEL: dict[str, str] = {
     "NONE": "low",
     "LOW": "low",
@@ -256,11 +259,11 @@ _THINKING_LEVEL_VARIANT_ALIASES = {"OFF": "NONE", "XHIGH": "EXTRA_HIGH"}
 
 
 def opencode_variant_for_thinking_level(thinking_level: str | None) -> str | None:
-    """Карта thinking_level чата в значение ``opencode run --variant``.
+    """Карта thinking_level чата в значение варианта модели (``#variant``).
 
-    Возвращает ``None``, если уровень не задан или неизвестен — тогда флаг
-    ``--variant`` в командную строку НЕ добавляется (opencode работает со
-    своим вариантом по умолчанию)."""
+    Возвращает ``None``, если уровень не задан или неизвестен — тогда суффикс
+    ``#variant`` в командную строку НЕ добавляется (opencode работает со своим
+    вариантом по умолчанию)."""
     text = str(thinking_level or "").strip().upper()
     if not text:
         return None
@@ -268,9 +271,44 @@ def opencode_variant_for_thinking_level(thinking_level: str | None) -> str | Non
     return OPENCODE_VARIANT_BY_THINKING_LEVEL.get(text)
 
 
-def _ensure_opencode_flags(command: str, variant: str | None = None) -> str:
-    """Дописывает ``--standalone``, ``--thinking`` и (опционально) ``--variant``
-    в команду ``opencode run``.
+_MODEL_FLAG_RE = re.compile(r"(?<!\S)(--model|-m)(?:=|\s+)(\S+)")
+
+
+def _read_opencode_model(workspace: str | None) -> str:
+    """Читает базовую модель (``provider/model``) из opencode.json: сначала
+    локальный конфиг workspace, затем глобальный. Пустая строка, если нигде
+    не задана."""
+    candidates = []
+    if workspace:
+        candidates.append(os.path.join(workspace, "opencode.json"))
+    candidates.append(
+        os.path.join(os.path.expanduser("~"), ".config", "opencode", "opencode.json")
+    )
+    for path in candidates:
+        try:
+            # utf-8-sig: opencode пишет opencode.json с BOM — обычный utf-8
+            # на нём падает с JSONDecodeError.
+            with open(path, "r", encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+            model = str(data.get("model") or "").strip()
+            if model:
+                return model
+        except (OSError, ValueError):
+            continue
+    return ""
+
+
+def _with_model_variant(model: str, variant: str) -> str:
+    """``provider/model`` + ``#variant``; если вариант уже задан — заменяем его."""
+    base = model.split("#", 1)[0]
+    return f"{base}#{variant}"
+
+
+def _ensure_opencode_flags(
+    command: str, variant: str | None = None, workspace: str | None = None
+) -> str:
+    """Дописывает ``--standalone``, ``--thinking`` и (опционально) вариант
+    мышления через ``-m provider/model#variant`` в команду ``opencode run``.
 
     Нужно и для дефолтных шаблонов, и для команд, уже сохранённых в
     settings.json до этого фикса:
@@ -280,23 +318,36 @@ def _ensure_opencode_flags(command: str, variant: str | None = None) -> str:
       обёртки и продолжал жечь токены в LM Studio после «Остановить»/таймаута);
     * ``--thinking`` — стримит блоки размышлений в stdout в реальном времени,
       чтобы watchdog не срабатывал во время долгого рассуждения локальной модели;
-    * ``--variant <v>`` — уровень мышления чата (low/high/xhigh): если уже
-      передан свой ``--variant``, не дублируем.
+    * вариант мышления чата (low/high/xhigh) — отдельного флага ``--variant``
+      в нашей версии opencode нет, он задаётся суффиксом ``#variant`` у
+      ``-m/--model``: если флаг уже есть в команде — переписываем его значение,
+      иначе читаем базовую модель из локального/глобального opencode.json.
     Флаги вставляются сразу после ``run``, до аргумента-промпта."""
     match = _OPENCODE_RUN_RE.match(command)
     if not match:
         return command
     head, rest = command[: match.end()], command[match.end():]
+    if variant and "--variant" not in rest:
+        flag_match = _MODEL_FLAG_RE.search(rest)
+        if flag_match:
+            # Свой -m/--model в команде: заменяем/дописываем #variant у значения.
+            new_value = _with_model_variant(flag_match.group(2), variant)
+            rest = rest[: flag_match.start(2)] + new_value + rest[flag_match.end(2) :]
+        else:
+            model = _read_opencode_model(workspace)
+            if model:
+                head += f' -m "{_with_model_variant(model, variant)}"'
     for flag in ("--standalone", "--thinking"):
         if flag not in rest:
             head += f" {flag}"
-    if variant and "--variant" not in rest:
-        head += f" --variant {variant}"
     return head + rest
 
 
 def resolve_harness_command(
-    settings: dict[str, Any], prompt_token: str, thinking_level: str | None = None
+    settings: dict[str, Any],
+    prompt_token: str,
+    thinking_level: str | None = None,
+    workspace: str | None = None,
 ) -> str:
     """Собирает командную строку из пресета/кастомной команды, подставляя
     ``{prompt}`` в шаблон.
@@ -307,9 +358,12 @@ def resolve_harness_command(
     кавычками ломает парсер PowerShell/cmd, поэтому промпт передаётся файлом.
 
     ``thinking_level`` — уровень мышления чата (NONE/LOW/MEDIUM/HIGH/
-    EXTRA_HIGH): для opencode-основанных команд подставляется
-    ``--variant low/high/xhigh`` (см. ``opencode_variant_for_thinking_level``);
-    для остальных пресетов игнорируется."""
+    EXTRA_HIGH): для opencode-основанных команд подставляется вариант модели
+    через ``-m provider/model#variant`` (см. ``opencode_variant_for_thinking_level``);
+    для остальных пресетов игнорируется.
+
+    ``workspace`` — папка workspace чата: в ней первым ищется opencode.json с
+    базовой моделью для суффикса ``#variant``."""
     preset = str(settings.get("harnessPreset") or DEFAULT_HARNESS_PRESET)
     preset = preset.strip().lower()
     if preset == "custom":
@@ -324,7 +378,9 @@ def resolve_harness_command(
     if not template.strip():
         raise HarnessError("Шаблон команды CLI-агента пуст.")
     variant = opencode_variant_for_thinking_level(thinking_level)
-    return _ensure_opencode_flags(template.replace("{prompt}", prompt_token), variant=variant)
+    return _ensure_opencode_flags(
+        template.replace("{prompt}", prompt_token), variant=variant, workspace=workspace
+    )
 
 
 def write_prompt_file(prompt_text: str) -> Path:
@@ -1171,8 +1227,8 @@ async def stream_harness(
     папка, неизвестный пресет, пустой промпт).
 
     ``thinking_level`` — уровень мышления чата: для opencode-основанных команд
-    подставляется ``--variant low/high/xhigh`` в запуск ``opencode run``
-    (steering-вопросы всегда используют ``LOW`` → ``--variant low``).
+    подставляется вариант модели через ``-m provider/model#variant`` в запуск
+    ``opencode run`` (steering-вопросы всегда используют ``LOW`` → ``#low``).
 
     ``session_callback(sid)`` — колбэк обнаружения session_id opencode: для
     команд ``opencode run`` фоновая задача опрашивает БД opencode и зовёт его,
@@ -1252,7 +1308,9 @@ async def stream_harness(
             queue.put_nowait(done_marker)
 
     try:
-        command = resolve_harness_command(current, "$prompt", thinking_level=thinking_level)
+        command = resolve_harness_command(
+            current, "$prompt", thinking_level=thinking_level, workspace=str(workspace)
+        )
     except HarnessError:
         with contextlib.suppress(OSError):
             prompt_file.unlink(missing_ok=True)
