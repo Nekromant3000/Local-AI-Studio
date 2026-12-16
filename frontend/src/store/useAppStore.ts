@@ -62,6 +62,14 @@ export interface YoutubeVideoEntry {
   video: YoutubeVideo | null;
 }
 
+/** Один ход Q&A панели «Вклиниться в агента» (вопрос + строки ответа агента). */
+export interface SteerTurn {
+  question: string;
+  lines: string[];
+  done: boolean;
+  error?: string;
+}
+
 interface AppState {
   chats: ChatSummary[];
   folder: string;
@@ -97,6 +105,18 @@ interface AppState {
   /** Эфемерный флаг «Авто/Выкл» (localStorage, по образцу pythonMode). */
   harnessEnabled: boolean;
   setHarnessEnabled: (enabled: boolean) => void;
+  /** История Q&A панели «Вклиниться в агента» по chatId: ходы НЕ перезаписывают,
+   *  а накапливаются в скроллящейся ленте; живёт в store, чтобы переживать
+   *  перемонтирование карточки (стриминг → сохранённое сообщение). */
+  steerHistory: Record<string, SteerTurn[]>;
+  /** Добавляет пустой ход с вопросом, возвращает его индекс в истории чата. */
+  appendSteerTurn: (chatId: string, question: string) => number;
+  /** Точечный патч хода (строки ответа / done / error) по индексу. */
+  patchSteerTurn: (
+    chatId: string,
+    index: number,
+    patch: (turn: SteerTurn) => SteerTurn,
+  ) => void;
   /** Состояние PIN-доступа (GET /api/auth/status): isLocal/isTrusted для UI. */
   authStatus: AuthStatus | null;
   /** Пресет CLI-агента из /api/settings/harness (null — гость/не загружено). */
@@ -442,6 +462,28 @@ export const useAppStore = create<AppState>()((set, get) => ({
     localStorage.setItem(HARNESS_ENABLED_KEY, enabled ? "on" : "off");
     set({ harnessEnabled: enabled });
   },
+  steerHistory: {},
+  appendSteerTurn: (chatId, question) => {
+    const index = (get().steerHistory[chatId] ?? []).length;
+    set((state) => ({
+      steerHistory: {
+        ...state.steerHistory,
+        [chatId]: [...(state.steerHistory[chatId] ?? []), { question, lines: [], done: false }],
+      },
+    }));
+    return index;
+  },
+  patchSteerTurn: (chatId, index, patch) =>
+    set((state) => {
+      const list = state.steerHistory[chatId];
+      if (!list || !list[index]) return {};
+      return {
+        steerHistory: {
+          ...state.steerHistory,
+          [chatId]: list.map((turn, i) => (i === index ? patch(turn) : turn)),
+        },
+      };
+    }),
   authStatus: null,
   harnessPreset: null,
 
@@ -1829,8 +1871,14 @@ export const useAppStore = create<AppState>()((set, get) => ({
       return;
     }
     const report = (reportText ?? "").trim();
+    // Явная директива: агент УЖЕ завершил работу — модель подытоживает отчёт и
+    // отвечает обычным текстом, НЕ делегируя задачу CLI-агенту заново (иначе
+    // «Продолжить в чате» зациклило бы запуски харнеса вместо финального ответа).
     const text = report
-      ? `Продолжи основную задачу с учётом отчёта CLI-агента:\n\n${report}`
+      ? `Продолжи основную задачу с учётом отчёта CLI-агента:\n\n${report}\n\n` +
+        "Кратко подытожь проделанную агентом работу и ответь пользователю обычным текстом. " +
+        "НЕ вызывай CLI-агента заново (не присылай блок <harness>): отчёт выше — уже итог " +
+        "завершённой работы, новых запусков агента не требуется."
       : "Продолжи основную задачу.";
     const chunks = doc.chat.chunkedPrompt?.chunks ?? [];
     const chunk: Chunk = {

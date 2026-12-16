@@ -854,8 +854,8 @@ def _write_tail_script(log_file: Path, exit_file: Path, workspace: Path, agent_n
         "            Write-Host ('CLI-агент завершился с ошибкой (код ' + $state + ').') -ForegroundColor Red\n"
         "            Read-Host 'Нажмите Enter, чтобы закрыть окно'\n"
         "        } else {\n"
-        "            Write-Host 'Готово. Окно закроется автоматически через 3 секунды.' -ForegroundColor Green\n"
-        "            Start-Sleep -Seconds 3\n"
+        "            Write-Host 'Готово. Окно закроется автоматически через 2 секунды.' -ForegroundColor Green\n"
+        "            Start-Sleep -Seconds 2\n"
         "        }\n"
         "        Close-Window\n"
         "        break\n"
@@ -1080,19 +1080,25 @@ async def _stream_append_log(
     cancel_event: asyncio.Event | None,
     log_file: Path,
     process_callback: Callable[[int], None] | None = None,
+    steer_question: str | None = None,
 ) -> AsyncIterator[str]:
     """Steering-режим «в тот же лог»: вывод агента дописывается в СУЩЕСТВУЮЩИЙ
     файл живого окна (пауза «⏸» + «Спросить»).
 
     Отличия от ``_stream_with_terminal``:
       * заголовок вопроса пишется в лог ПЕРЕД стартом процесса — окно сразу
-        показывает, что началось продолжение диалога;
+        показывает, что началось продолжение диалога; если передан
+        ``steer_question`` (сырой текст вопроса БЕЗ служебной пометки режима),
+        он дописывается строкой под заголовком — в окне виден сам вопрос;
       * НОВОЕ окно не открывается и сентинель НЕ пишется (состоянием окна
         управляет роутер: после steering он возвращает ``PAUSE:<новый nonce>``);
       * чтение лога начинается со смещения ПОСЛЕ заголовка — строки, напечатанные
         до паузы, не дублируются;
       * хартбиты молчания сохраняются (окно и SSE-карточка не выглядят «зависшими»)."""
     header = "--- [Вопрос пользователя] ---\n"
+    question_text = str(steer_question or "").strip()
+    if question_text:
+        header += f"{question_text}\n"
     with log_file.open("ab", buffering=0) as handle:
         handle.write(header.encode("utf-8"))
     # Смещение = размер лога после заголовка: окно и раннер читают только НОВОЕ.
@@ -1219,6 +1225,7 @@ async def stream_harness(
     window_callback: Callable[[Path, Path], None] | None = None,
     append_log: Path | None = None,
     thinking_level: str | None = None,
+    steer_question: str | None = None,
 ) -> AsyncIterator[str]:
     """Потоковый запуск CLI-агента в ``workspace_dir``: даёт строки вывода
     (stdout+stderr) по мере появления.
@@ -1244,6 +1251,10 @@ async def stream_harness(
     ``append_log`` — steering-режим «в тот же лог» (пауза + «Спросить»): вывод
     агента дописывается в этот файл вместо открытия нового окна; сентинель не
     пишется. Игнорирует ``harnessShowTerminal``.
+
+    ``steer_question`` — сырой текст steering-вопроса (без служебной пометки
+    режима): пишется строкой под заголовком «--- [Вопрос пользователя] ---» в
+    лог ``append_log``, чтобы в окне терминала был виден сам вопрос.
 
     Watchdog-защита от зависания: внутренний генератор стриминга крутится
     фоновой задачей-накачкой в ``asyncio.Queue``, а здесь строки расходуются
@@ -1285,6 +1296,7 @@ async def stream_harness(
                     cancel_event,
                     append_log,
                     process_callback,
+                    steer_question=steer_question,
                 )
             elif show_terminal and IS_WINDOWS:
                 inner = _stream_with_terminal(

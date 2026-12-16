@@ -10,7 +10,7 @@ import {
   Timer,
 } from "lucide-react";
 import { formatElapsed } from "../lib/format";
-import { stripHarnessBlocks } from "../lib/harnessText";
+import { stripRawBlocks } from "../lib/harnessText";
 import { useAppStore } from "../store/useAppStore";
 import type { SearchProgress } from "../types";
 import MarkdownView from "./MarkdownView";
@@ -48,10 +48,10 @@ export default function StreamingMessage() {
 
   if (!streaming) return null;
   const hasReasoning = Boolean(streaming.reasoning);
-  // Сырой <harness>…</harness> (в т.ч. незакрытый открывающий тег во время
-  // стриминга) вырезается из текста: ТЗ и вывод уже идут в карточке
-  // «CLI-агент» (HarnessRunFrames) выше.
-  const content = stripHarnessBlocks(streaming.content);
+  // Сырые <harness>…</harness> и <python>…</python> блоки (в т.ч. незакрытые
+  // открывающие теги во время стриминга) вырезаются из текста: ТЗ и вывод уже
+  // идут в карточке «CLI-агент» (HarnessRunFrames), Python-код — в PythonRunFrames.
+  const content = stripRawBlocks(streaming.content);
   const hasContent = Boolean(content);
   const search = streaming.search;
   const searchActive = search && search.phase !== "done" && search.phase !== "error";

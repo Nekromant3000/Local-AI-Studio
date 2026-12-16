@@ -149,19 +149,14 @@ function HarnessRunCard({ run, chatId }: { run: HarnessRun; chatId?: string }) {
 /** Быстрый вопрос чипса «На чём застрял?» — формулировка для агента. */
 const QUICK_STUCK_QUESTION = "На чём ты застрял? Ответь ровно в 3 фразах.";
 
-interface SteerExchange {
-  question: string;
-  lines: string[];
-  done: boolean;
-  error?: string;
-}
-
 /**
  * «💬 Вклиниться в агента»: вопрос в ТЕКУЩУЮ сессию opencode этого запуска.
  * Бэкенд (POST /harness-steer) убивает дерево основного харнеса, если тот ещё
  * работает, и запускает `opencode run -s <sid>` в той же папке — агент помнит
- * контекст задачи. Обмен вопрос/ответ живёт только здесь (в чанк не пишется);
- * основная генерация после этого продолжает свой ReAct-цикл.
+ * контекст задачи. История вопросов/ответов (steerHistory) живёт в store по
+ * chatId и НЕ перезаписывается: каждый ход добавляется в одну скроллящуюся
+ * ленту (в чанк не пишется); основная генерация после этого продолжает свой
+ * ReAct-цикл.
  *
  * «⏸ Пауза» доступна при ЛЮБОМ активном выполнении агента — и во время
  * основного запуска, и во время ответа на вопрос из «Вклиниться в агента»:
@@ -174,12 +169,18 @@ interface SteerExchange {
  * «■ Завершить» закрывает окно сразу (POST /cancel).
  *
  * После успешного ответа агента — кнопка «▷ Продолжить в чате»: основная
- * модель LAS продолжает ответ в текущем сообщении с учётом отчёта CLI-агента.
+ * модель LAS продолжает ответ в текущем сообщении с учётом отчёта CLI-агента
+ * (берётся отчёт ПОСЛЕДНЕГО хода ленты).
  */
 function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun }) {
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
-  const [exchange, setExchange] = useState<SteerExchange | null>(null);
+  // История Q&A чата: массив ходов в store (переживает перемонтирование
+  // карточки при переходе стриминг → сохранённое сообщение).
+  const steerHistory = useAppStore((state) => state.steerHistory[chatId]);
+  const appendSteerTurn = useAppStore((state) => state.appendSteerTurn);
+  const patchSteerTurn = useAppStore((state) => state.patchSteerTurn);
+  const turns = steerHistory ?? [];
   // «⏸ Пауза»: агент остановлен, GPU свободен — пользователь формулирует
   // вопрос без спешки; session_id остаётся активным для «Спросить».
   const [paused, setPaused] = useState(false);
@@ -187,7 +188,7 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
   // «■ Завершить»: окно живого лога закрыто — панель больше не нужна.
   const [stopped, setStopped] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
-  const answerRef = useRef<HTMLPreElement>(null);
+  const feedRef = useRef<HTMLDivElement>(null);
   // «▷ Продолжить в чате»: продолжить ответ основной модели с отчётом агента.
   const continueInChat = useAppStore((state) => state.continueAfterAgentReport);
 
@@ -215,10 +216,11 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
 
   // Прерываем летящий steering-запрос при размонтировании карточки.
   useEffect(() => () => abortRef.current?.abort(), []);
-  // Автопрокрутка ответа к последней строке.
+  // Автопрокрутка ленты Q&A к последнему ходу (новый вопрос/строки ответа).
   useEffect(() => {
-    if (answerRef.current) answerRef.current.scrollTop = answerRef.current.scrollHeight;
-  }, [exchange?.lines.length, busy]);
+    const feed = feedRef.current;
+    if (feed) feed.scrollTop = feed.scrollHeight;
+  }, [steerHistory, busy]);
 
   // Панель закрыта после «■ Завершить» — карточка запуска остаётся в ленте.
   // (Ранний возврат ПОСЛЕ всех хуков — правила хуков React соблюдены.)
@@ -228,7 +230,8 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
     const q = text.trim();
     if (!q || busy) return;
     setBusy(true);
-    setExchange({ question: q, lines: [], done: false });
+    // Новый ход ДОБАВЛЯЕТСЯ в историю (предыдущие вопросы/ответы остаются).
+    const index = appendSteerTurn(chatId, q);
     const controller = new AbortController();
     abortRef.current = controller;
     try {
@@ -237,34 +240,32 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
         { text: q, sessionId: run.sessionId ?? null },
         {
           onEvent: (event) => {
-            setExchange((prev) => {
-              if (!prev) return prev;
-              if (event.type === "steer_log") {
-                return { ...prev, lines: [...prev.lines, event.line] };
-              }
-              if (event.type === "steer_done") {
-                return { ...prev, done: true };
-              }
-              if (event.type === "error") {
-                return { ...prev, done: true, error: event.message };
-              }
-              return prev; // steer_start — служебное, отдельного отображения не требует
-            });
+            if (event.type === "steer_log") {
+              patchSteerTurn(chatId, index, (turn) => ({
+                ...turn,
+                lines: [...turn.lines, event.line],
+              }));
+            } else if (event.type === "steer_done") {
+              patchSteerTurn(chatId, index, (turn) => ({ ...turn, done: true }));
+            } else if (event.type === "error") {
+              patchSteerTurn(chatId, index, (turn) => ({
+                ...turn,
+                done: true,
+                error: event.message,
+              }));
+            }
+            // steer_start — служебное, отдельного отображения не требует
           },
         },
         controller.signal,
       );
     } catch (error) {
       if ((error as DOMException)?.name === "AbortError") return;
-      setExchange((prev) =>
-        prev
-          ? {
-              ...prev,
-              done: true,
-              error: error instanceof Error ? error.message : String(error),
-            }
-          : prev,
-      );
+      patchSteerTurn(chatId, index, (turn) => ({
+        ...turn,
+        done: true,
+        error: error instanceof Error ? error.message : String(error),
+      }));
     } finally {
       setBusy(false);
       abortRef.current = null;
@@ -342,36 +343,56 @@ function HarnessSteerPanel({ chatId, run }: { chatId: string; run: HarnessRun })
       >
         ❓ На чём застрял? (в 3 фразах)
       </button>
-      {exchange ? (
-        <div className="space-y-1 rounded-lg border border-white/[0.06] bg-black/20 p-2">
-          <div className="px-0.5 text-[10.5px] text-ink-400">🧑 {exchange.question}</div>
-          {exchange.lines.length ? (
-            <pre
-              ref={answerRef}
-              className="max-h-56 overflow-auto whitespace-pre-wrap px-0.5 font-mono text-[11px] leading-relaxed text-ink-300"
-            >
-              {exchange.lines.join("\n")}
-            </pre>
-          ) : busy ? (
-            <div className="px-0.5 text-[10.5px] italic text-ink-500">Агент думает…</div>
-          ) : null}
-          {exchange.error ? (
-            <div className="px-0.5 text-[10.5px] text-rose-300">{exchange.error}</div>
-          ) : exchange.done ? (
-            <div className="flex flex-wrap items-center gap-2 px-0.5">
-              <span className="text-[9.5px] text-emerald-300">
-                ✓ агент ответил — основную задачу можно продолжать
-              </span>
-              <button
-                type="button"
-                onClick={() => void continueInChat(exchange.lines.join("\n"))}
-                title="Продолжить ответ основной модели в текущем сообщении с учётом отчёта CLI-агента"
-                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300/25 bg-emerald-300/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-300/20"
+      {turns.length ? (
+        // Лента Q&A: ВСЕ ходы в одном скроллящемся блоке (max-h + overflow-y-auto,
+        // автопрокрутка вниз); последний завершённый ход — с «▷ Продолжить в чате».
+        <div
+          ref={feedRef}
+          className="max-h-56 space-y-1 overflow-y-auto rounded-lg border border-white/[0.06] bg-black/20 p-2"
+        >
+          {turns.map((turn, index) => {
+            const isLast = index === turns.length - 1;
+            return (
+              <div
+                key={index}
+                className={
+                  index > 0 ? "space-y-1 border-t border-white/[0.06] pt-1" : "space-y-1"
+                }
               >
-                ▷ Продолжить в чате
-              </button>
-            </div>
-          ) : null}
+                <div className="px-0.5 text-[10.5px] text-ink-400">🧑 {turn.question}</div>
+                {turn.lines.length ? (
+                  <pre className="whitespace-pre-wrap px-0.5 font-mono text-[11px] leading-relaxed text-ink-300">
+                    {turn.lines.join("\n")}
+                  </pre>
+                ) : busy && isLast ? (
+                  <div className="px-0.5 text-[10.5px] italic text-ink-500">Агент думает…</div>
+                ) : null}
+                {turn.error ? (
+                  <div className="px-0.5 text-[10.5px] text-rose-300">{turn.error}</div>
+                ) : turn.done ? (
+                  isLast ? (
+                    <div className="flex flex-wrap items-center gap-2 px-0.5">
+                      <span className="text-[9.5px] text-emerald-300">
+                        ✓ агент ответил — основную задачу можно продолжать
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void continueInChat(turn.lines.join("\n"))}
+                        title="Продолжить ответ основной модели в текущем сообщении с учётом отчёта CLI-агента (без повторного запуска агента)"
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-300/25 bg-emerald-300/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-300/20"
+                      >
+                        ▷ Продолжить в чате
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="px-0.5 text-[9.5px] text-emerald-300/60">
+                      ✓ агент ответил
+                    </div>
+                  )
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       ) : null}
     </div>

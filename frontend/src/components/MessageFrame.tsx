@@ -20,7 +20,7 @@ import type { DisplayTurn, GroundingMetadata } from "../types";
 import { formatDateTime } from "../lib/format";
 import { isThought } from "../lib/frames";
 import { api, extractErrorMessage } from "../lib/api";
-import { stripHarnessBlocks } from "../lib/harnessText";
+import { stripRawBlocks } from "../lib/harnessText";
 import { useAppStore } from "../store/useAppStore";
 import AttachmentGrid from "./AttachmentGrid";
 import CodeBlock from "./CodeBlock";
@@ -126,11 +126,12 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
   };
 
   const mainChunk = turn.chunks.find((entry) => entry.index === turn.mainIndex)?.chunk;
-  // Сырые блоки <harness>…</harness> вырезаются из основного текста: ТЗ и вывод
-  // CLI-агента уже показаны в спойлере карточки «CLI-агент» (HarnessRunFrames).
-  // В исходнике (draft редактирования) текст остаётся нетронутым.
+  // Сырые блоки <harness>…</harness> и <python>…</python> вырезаются из основного
+  // текста: ТЗ и вывод CLI-агента уже показаны в спойлере карточки «CLI-агент»
+  // (HarnessRunFrames), код Python — в карточках PythonRunFrames. В исходнике
+  // (draft редактирования) текст остаётся нетронутым.
   const displayText = useMemo(
-    () => (isUser ? turn.text : stripHarnessBlocks(turn.text)),
+    () => (isUser ? turn.text : stripRawBlocks(turn.text)),
     [isUser, turn.text],
   );
   // Этап 2: чанк, сохранённый при мягком прерывании (steer) — бейдж «↳ Перебито»

@@ -1744,6 +1744,8 @@ async def harness_steer(
     text = str(payload.text or "").strip()
     if not text:
         raise HTTPException(400, "Пустой вопрос к агенту.")
+    # Сырой текст вопроса — для заголовка в логе живого окна (режим «в тот же лог»).
+    raw_question = text
     # Строгая пометка режима вопроса: агент отвечает кратко и не изменяет файлы,
     # пока пользователь явно не даст команду продолжить основную задачу.
     text = f"{STEER_QUESTION_MARKER}\n{text}"
@@ -1834,6 +1836,9 @@ async def harness_steer(
                 process_callback=_note_steer_pid,
                 extra_args=f"-s {sid}",
                 append_log=append_log,
+                # Сырой вопрос под заголовком «--- [Вопрос пользователя] ---»
+                # в логе: в окне терминала виден сам вопрос (без пометки режима).
+                steer_question=raw_question,
                 # Уточняющий вопрос — всегда минимальный уровень мышления:
                 # `opencode run --variant low` (краткий ответ, без долгих
                 # рассуждений и без изменения файлов).
