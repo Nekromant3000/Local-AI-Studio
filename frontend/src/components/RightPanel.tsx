@@ -17,7 +17,9 @@ import {
   MessageSquare,
   Network,
   PenLine,
+  Pencil,
   Pin,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -25,6 +27,7 @@ import {
   Search,
   Send,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
   Upload,
@@ -44,25 +47,81 @@ interface RightPanelProps {
   overlay?: boolean;
 }
 
-/** Пресет движка локального API: встроенный или пользовательский. */
+/** Пресет движка локального API: встроенный или пользовательский.
+ *  startCommand/processName — для удалённого запуска/остановки процесса
+ *  движка (backend/app/routers/system.py :: /api/settings/engine/*). */
 interface EnginePreset {
   id: string;
   label: string;
   baseUrl: string;
   apiKey?: string;
+  startCommand?: string;
+  processName?: string;
 }
 
 const BUILTIN_PRESETS: EnginePreset[] = [
-  { id: "basalt", label: "Basalt", baseUrl: "http://localhost:8080/v1", apiKey: "basalt-local" },
-  { id: "lmstudio", label: "LM Studio", baseUrl: "http://localhost:1234/v1" },
-  { id: "strata", label: "Strata", baseUrl: "http://localhost:47831/v1", apiKey: "strata-local" },
-  { id: "ollama", label: "Ollama", baseUrl: "http://localhost:11434/v1" },
-  { id: "llamacpp", label: "llama.cpp", baseUrl: "http://localhost:8080/v1" },
+  {
+    id: "basalt",
+    label: "Basalt (Обычный)",
+    baseUrl: "http://localhost:8080/v1",
+    apiKey: "basalt-local",
+    startCommand: "C:\\Tools\\Basalt\\start_basalt.bat",
+    processName: "basalt.exe",
+  },
+  {
+    id: "basalt-uncensored",
+    label: "Basalt (Без цензуры)",
+    baseUrl: "http://localhost:8080/v1",
+    apiKey: "basalt-local",
+    startCommand: "C:\\Tools\\Basalt\\start_basalt_uncensored.bat",
+    processName: "basalt.exe",
+  },
+  {
+    id: "lmstudio",
+    label: "LM Studio",
+    baseUrl: "http://localhost:1234/v1",
+    processName: "LM Studio.exe",
+  },
+  {
+    id: "strata",
+    label: "Strata",
+    baseUrl: "http://localhost:47831/v1",
+    apiKey: "strata-local",
+  },
 ];
 
 // Пользовательские пресеты движков живут в localStorage (не в data/settings.json:
 // это чисто UI-удобство, бэкенд о них ничего не знает).
 const ENGINE_PRESETS_STORAGE_KEY = "las-engine-presets";
+
+// Правки встроенных пресетов (команда запуска / имя процесса) храним как
+// overrides поверх BUILTIN_PRESETS — исходный список в коде не меняем.
+const ENGINE_PRESET_OVERRIDES_STORAGE_KEY = "las-engine-preset-overrides";
+
+type EnginePresetOverride = Partial<
+  Pick<EnginePreset, "label" | "baseUrl" | "apiKey" | "startCommand" | "processName">
+>;
+type EnginePresetOverrides = Record<string, EnginePresetOverride>;
+
+function loadEnginePresetOverrides(): EnginePresetOverrides {
+  try {
+    const raw = window.localStorage.getItem(ENGINE_PRESET_OVERRIDES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as EnginePresetOverrides;
+  } catch {
+    return {};
+  }
+}
+
+function persistEnginePresetOverrides(overrides: EnginePresetOverrides) {
+  try {
+    window.localStorage.setItem(ENGINE_PRESET_OVERRIDES_STORAGE_KEY, JSON.stringify(overrides));
+  } catch {
+    // localStorage может быть недоступен (приватный режим) — не роняем панель.
+  }
+}
 
 function loadCustomEnginePresets(): EnginePreset[] {
   try {
@@ -82,6 +141,14 @@ function loadCustomEnginePresets(): EnginePreset[] {
         label: item.label,
         baseUrl: item.baseUrl,
         apiKey: typeof item.apiKey === "string" && item.apiKey ? item.apiKey : undefined,
+        startCommand:
+          typeof item.startCommand === "string" && item.startCommand
+            ? item.startCommand
+            : undefined,
+        processName:
+          typeof item.processName === "string" && item.processName
+            ? item.processName
+            : undefined,
       }));
   } catch {
     return [];
@@ -93,7 +160,14 @@ function persistCustomEnginePresets(presets: EnginePreset[]) {
     window.localStorage.setItem(
       ENGINE_PRESETS_STORAGE_KEY,
       JSON.stringify(
-        presets.map(({ id, label, baseUrl, apiKey }) => ({ id, label, baseUrl, apiKey: apiKey ?? "" })),
+        presets.map(({ id, label, baseUrl, apiKey, startCommand, processName }) => ({
+          id,
+          label,
+          baseUrl,
+          apiKey: apiKey ?? "",
+          startCommand: startCommand ?? "",
+          processName: processName ?? "",
+        })),
       ),
     );
   } catch {
@@ -293,9 +367,35 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [importingPresets, setImportingPresets] = useState(false);
   const presetSaveSeq = useRef(0);
 
-  // Пресеты движков локального API: встроенные + пользовательские (localStorage).
+  // Пресеты движков локального API: встроенные (правятся через overrides в
+  // localStorage) + пользовательские (localStorage).
   const [customEnginePresets, setCustomEnginePresets] = useState<EnginePreset[]>(loadCustomEnginePresets);
+  const [presetOverrides, setPresetOverrides] = useState<EnginePresetOverrides>(loadEnginePresetOverrides);
   const [opencodeSyncing, setOpencodeSyncing] = useState(false);
+  // Выбранный в селекте пресет — по id: оба Basalt-пресета делят один URL,
+  // поэтому для управления движком (старт/стоп) одного URL-совпадения мало.
+  const [enginePresetId, setEnginePresetId] = useState<string | null>(null);
+  // Редактор пресета движка (создание / правка): команда запуска и процесс —
+  // для любого пресета; название/URL/ключ — только для пользовательских.
+  const [presetModal, setPresetModal] = useState<{
+    mode: "create" | "edit";
+    presetId: string | null;
+    isBuiltin: boolean;
+    label: string;
+    baseUrl: string;
+    apiKey: string;
+    startCommand: string;
+    processName: string;
+  } | null>(null);
+  // Удалённый старт/стоп движка (▶/⏹): состояние кнопок + строка статуса.
+  const [engineAction, setEngineAction] = useState<"idle" | "starting" | "stopping">("idle");
+  const [engineStatus, setEngineStatus] = useState<{
+    kind: "ok" | "warn" | "error" | "info";
+    text: string;
+  } | null>(null);
+  // Чекбокс «Сделать моделью по умолчанию» для «Применить к OpenCode»
+  // (по умолчанию выключен: модель только добавляется в provider.<id>.models).
+  const [makeDefaultModel, setMakeDefaultModel] = useState(false);
 
   // Сетевой доступ (Tailscale / LAN): тумблер хоста + PIN для внешних устройств.
   const networkAccessEnabled = useAppStore((state) => state.settings.networkAccessEnabled ?? true);
@@ -840,9 +940,19 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     }
   };
 
+  // Встроенные пресеты с учётом пользовательских правок (overrides):
+  // команда запуска / имя процесса редактируются для ЛЮБОГО пресета.
+  const mergedBuiltinPresets = useMemo<EnginePreset[]>(
+    () =>
+      BUILTIN_PRESETS.map((preset) => {
+        const override = presetOverrides[preset.id];
+        return override ? { ...preset, ...override } : preset;
+      }),
+    [presetOverrides],
+  );
   const allEnginePresets = useMemo(
-    () => [...BUILTIN_PRESETS, ...customEnginePresets],
-    [customEnginePresets],
+    () => [...mergedBuiltinPresets, ...customEnginePresets],
+    [mergedBuiltinPresets, customEnginePresets],
   );
   // Активный пресет = тот, чей URL совпадает с текущим settings.baseUrl
   // (127.0.0.1 и localhost считаются одним адресом).
@@ -850,6 +960,15 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     const norm = normalizeUrlForCompare(settings.baseUrl);
     return allEnginePresets.find((preset) => normalizeUrlForCompare(preset.baseUrl) === norm) ?? null;
   }, [allEnginePresets, settings.baseUrl]);
+  // Пресет, которым управляем (▶/⏹ и редактор): явно выбранный в селекте —
+  // приоритетнее URL-совпадения (оба Basalt-пресета делят один URL).
+  const controlEnginePreset = useMemo(() => {
+    if (enginePresetId) {
+      const selected = allEnginePresets.find((item) => item.id === enginePresetId);
+      if (selected) return selected;
+    }
+    return activeEnginePreset;
+  }, [enginePresetId, allEnginePresets, activeEnginePreset]);
 
   const applyEnginePreset = async (preset: EnginePreset) => {
     setBaseUrl(preset.baseUrl);
@@ -866,26 +985,94 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     if (!urlChanged || keySaved) await loadModels(true, true);
   };
 
-  const saveCurrentAsEnginePreset = () => {
+  // «+ Пресет»: полноценный редактор вместо window.prompt — название, URL,
+  // ключ, команда запуска и имя процесса (последние два — для ▶/⏹ управления).
+  const openCreatePresetModal = () => {
     const url = baseUrl.trim();
     if (!url) {
       setNotice("Сначала укажите Base URL, потом сохраняйте пресет");
       return;
     }
-    const label = window.prompt("Название пресета:", "")?.trim() ?? "";
-    if (!label) return;
-    // Ключом считаем то, что введено в поле API Key на момент сохранения.
-    const apiKey = keyDraft.trim() || undefined;
-    const preset: EnginePreset = {
-      id: `custom-${Date.now().toString(36)}`,
-      label,
+    setPresetModal({
+      mode: "create",
+      presetId: null,
+      isBuiltin: false,
+      label: "",
       baseUrl: url,
-      apiKey,
-    };
-    const next = [...customEnginePresets, preset];
-    setCustomEnginePresets(next);
-    persistCustomEnginePresets(next);
-    setNotice(`Пресет «${label}» сохранён (${url})`);
+      // Ключом считаем то, что введено в поле API Key на момент создания.
+      apiKey: keyDraft.trim(),
+      startCommand: "",
+      processName: "",
+    });
+  };
+
+  const openEditPresetModal = (preset: EnginePreset) => {
+    const isBuiltin = BUILTIN_PRESETS.some((item) => item.id === preset.id);
+    setPresetModal({
+      mode: "edit",
+      presetId: preset.id,
+      isBuiltin,
+      label: preset.label,
+      baseUrl: preset.baseUrl,
+      apiKey: preset.apiKey ?? "",
+      startCommand: preset.startCommand ?? "",
+      processName: preset.processName ?? "",
+    });
+  };
+
+  const savePresetModal = () => {
+    const draft = presetModal;
+    if (!draft) return;
+    const label = draft.label.trim();
+    const url = draft.baseUrl.trim();
+    const startCommand = draft.startCommand.trim();
+    const processName = draft.processName.trim();
+    if (draft.mode === "create") {
+      if (!label || !url) {
+        setNotice("Укажите название и Base URL пресета");
+        return;
+      }
+      const preset: EnginePreset = {
+        id: `custom-${Date.now().toString(36)}`,
+        label,
+        baseUrl: url,
+        apiKey: draft.apiKey.trim() || undefined,
+        startCommand: startCommand || undefined,
+        processName: processName || undefined,
+      };
+      const next = [...customEnginePresets, preset];
+      setCustomEnginePresets(next);
+      persistCustomEnginePresets(next);
+      setEnginePresetId(preset.id);
+      setNotice(`Пресет «${label}» сохранён (${url})`);
+    } else if (draft.isBuiltin && draft.presetId) {
+      // Правки встроенного пресета — как overrides поверх BUILTIN_PRESETS;
+      // название/URL/ключ встроенных пресетов не редактируются.
+      const next: EnginePresetOverrides = {
+        ...presetOverrides,
+        [draft.presetId]: { startCommand: startCommand || undefined, processName: processName || undefined },
+      };
+      setPresetOverrides(next);
+      persistEnginePresetOverrides(next);
+      setNotice(`Пресет «${label}» обновлён: команда запуска и процесс сохранены`);
+    } else if (draft.presetId) {
+      const next = customEnginePresets.map((item) =>
+        item.id === draft.presetId
+          ? {
+              ...item,
+              label: label || item.label,
+              baseUrl: url || item.baseUrl,
+              apiKey: draft.apiKey.trim() || undefined,
+              startCommand: startCommand || undefined,
+              processName: processName || undefined,
+            }
+          : item,
+      );
+      setCustomEnginePresets(next);
+      persistCustomEnginePresets(next);
+      setNotice(`Пресет «${label}» обновлён`);
+    }
+    setPresetModal(null);
   };
 
   const deleteEnginePreset = (presetId: string) => {
@@ -896,6 +1083,80 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     setCustomEnginePresets(next);
     persistCustomEnginePresets(next);
     setNotice("Пресет движка удалён");
+  };
+
+  // ─── Удалённый старт/стоп движка (▶/⏹ под селектором пресетов) ────────────
+  // Бэкенд: POST /api/settings/engine/start|stop (PIN-защита). Команда
+  // запускается в новом окне консоли и переживает перезапуск сервера.
+
+  const startEngine = async () => {
+    const preset = controlEnginePreset;
+    if (!preset || engineAction !== "idle") return;
+    const command = (preset.startCommand ?? "").trim();
+    if (!command) {
+      setEngineStatus({
+        kind: "warn",
+        text: `У пресета «${preset.label}» нет команды запуска — заполните её в редакторе (карандаш)`,
+      });
+      return;
+    }
+    setEngineAction("starting");
+    setEngineStatus({ kind: "info", text: "Запускаю движок… жду готовности API (до 25 с)" });
+    try {
+      const result = await api.startEngine({
+        baseUrl: preset.baseUrl,
+        startCommand: command,
+        processName: (preset.processName ?? "").trim() || undefined,
+      });
+      if (result.ready) {
+        setEngineStatus({
+          kind: "ok",
+          text: `Движок готов: ${result.modelCount ?? 0} моделей${
+            result.stoppedPrevious ? " · предыдущий процесс остановлен" : ""
+          }`,
+        });
+        // Успешный старт — автоматически обновляем список моделей.
+        await loadModels(true, true);
+      } else {
+        setEngineStatus({
+          kind: "warn",
+          text: "Процесс запущен, но /v1/models не ответил за 25 с — движок ещё грузится; обновите список моделей позже",
+        });
+      }
+    } catch (error) {
+      setEngineStatus({ kind: "error", text: extractErrorMessage(error) });
+    } finally {
+      setEngineAction("idle");
+    }
+  };
+
+  const stopEngine = async () => {
+    const preset = controlEnginePreset;
+    if (!preset || engineAction !== "idle") return;
+    const processName = (preset.processName ?? "").trim();
+    if (!processName) {
+      setEngineStatus({
+        kind: "warn",
+        text: `У пресета «${preset.label}» не задано имя процесса — заполните его в редакторе (карандаш)`,
+      });
+      return;
+    }
+    setEngineAction("stopping");
+    setEngineStatus({ kind: "info", text: `Останавливаю ${processName}…` });
+    try {
+      const result = await api.stopEngine({ processName });
+      if (!result.wasRunning) {
+        setEngineStatus({ kind: "info", text: `${processName} не был запущен — останавливать нечего` });
+      } else if (result.resourcesReleased) {
+        setEngineStatus({ kind: "ok", text: `${processName} остановлен, ресурсы освобождены` });
+      } else {
+        setEngineStatus({ kind: "warn", text: `${processName} ещё не завершился — попробуйте ещё раз` });
+      }
+    } catch (error) {
+      setEngineStatus({ kind: "error", text: extractErrorMessage(error) });
+    } finally {
+      setEngineAction("idle");
+    }
   };
 
   // «↻ Применить к OpenCode»: активный Base URL / ключ / модель → opencode.json
@@ -919,11 +1180,15 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
         model,
         providerId: activeEnginePreset?.id ?? undefined,
         providerName: activeEnginePreset?.label ?? undefined,
+        // Чекбокс «Сделать моделью по умолчанию»: выключен — только добавляем
+        // модель в provider.<id>.models; включён — меняем ещё корневой "model".
+        setDefaultModel: makeDefaultModel,
       });
       const providers = result.patched.map((item) => item.provider).join(", ");
       // modelAdded: в конфиге не было такой модели — добавили полный шаблон
-      // (tool_call/reasoning/modalities/limit/variants). Иначе запись модели
-      // пользователя осталась нетронутой, обновили лишь корневой "model".
+      // (tool_call/reasoning/modalities/limit/variants). Существующая запись
+      // пользователя остаётся нетронутой; корневой "model" обновляется только
+      // по флагу «по умолчанию».
       const modelNote = !model
         ? ""
         : result.patched.every((item) => item.modelAdded)
@@ -931,8 +1196,13 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
           : result.patched.some((item) => item.modelAdded)
             ? ` · модель ${model} добавлена там, где не было`
             : ` · модель ${model} (существующая запись сохранена)`;
+      const defaultNote = !makeDefaultModel || !model
+        ? ""
+        : result.patched.some((item) => item.defaultModelChanged)
+          ? ` · модель по умолчанию: ${model}`
+          : ` · корневая модель уже "${model}" — не менялась`;
       setNotice(
-        `OpenCode синхронизирован: провайдер ${providers}${modelNote} (${result.patched.length} конфиг.${result.skipped.length ? `, пропущено: ${result.skipped.length}` : ""})`,
+        `OpenCode синхронизирован: провайдер ${providers}${modelNote}${defaultNote} (${result.patched.length} конфиг.${result.skipped.length ? `, пропущено: ${result.skipped.length}` : ""})`,
       );
     } catch (error) {
       setError(extractErrorMessage(error));
@@ -1240,8 +1510,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               <div className="mt-1.5 flex items-center gap-1.5">
                 <select
                   className="field flex-1 py-1 text-[10.5px]"
-                  value={activeEnginePreset?.id ?? ""}
+                  value={enginePresetId ?? activeEnginePreset?.id ?? ""}
                   onChange={(event) => {
+                    const nextId = event.target.value || null;
+                    setEnginePresetId(nextId);
                     const preset = allEnginePresets.find((item) => item.id === event.target.value);
                     if (preset) void applyEnginePreset(preset);
                   }}
@@ -1249,7 +1521,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 >
                   <option value="">— свой URL —</option>
                   <optgroup label="Встроенные">
-                    {BUILTIN_PRESETS.map((preset) => (
+                    {mergedBuiltinPresets.map((preset) => (
                       <option key={preset.id} value={preset.id}>
                         {preset.label}
                       </option>
@@ -1268,13 +1540,84 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 <button
                   type="button"
                   className="btn h-[30px] flex-none px-2 text-[10px]"
-                  onClick={saveCurrentAsEnginePreset}
-                  title="Сохранить текущий Base URL (+ введённый ключ) как пресет"
+                  onClick={openCreatePresetModal}
+                  title="Новый пресет движка: название, Base URL, ключ, команда запуска и имя процесса"
                 >
                   <Plus size={10} />
                   Пресет
                 </button>
+                <button
+                  type="button"
+                  className="icon-btn h-[30px] w-[30px] flex-none"
+                  onClick={() => controlEnginePreset && openEditPresetModal(controlEnginePreset)}
+                  disabled={!controlEnginePreset}
+                  title="Редактировать выбранный пресет: команда запуска и процесс — для любого; для своих — также название/URL/ключ"
+                >
+                  <Pencil size={11} />
+                </button>
               </div>
+
+              {/* Удалённый старт/стоп движка выбранного пресета (▶/⏹). */}
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className="btn flex-1 text-[10px]"
+                  onClick={() => void startEngine()}
+                  disabled={!controlEnginePreset || engineAction !== "idle"}
+                  title={
+                    controlEnginePreset
+                      ? "Остановит предыдущий процесс того же exe, запустит команду пресета в новом окне консоли (переживёт перезапуск LAS) и подождёт готовности /v1/models до 25 с"
+                      : "Сначала выберите пресет движка"
+                  }
+                >
+                  {engineAction === "starting" ? (
+                    <Loader2 size={11} className="spin" />
+                  ) : (
+                    <Play size={11} />
+                  )}
+                  Запустить движок
+                </button>
+                <button
+                  type="button"
+                  className="btn flex-1 text-[10px]"
+                  onClick={() => void stopEngine()}
+                  disabled={!controlEnginePreset || engineAction !== "idle"}
+                  title={
+                    controlEnginePreset
+                      ? "Остановит процесс пресета (taskkill /F /T /IM) и проверит, что ресурсы (GPU/память) реально освобождены"
+                      : "Сначала выберите пресет движка"
+                  }
+                >
+                  {engineAction === "stopping" ? (
+                    <Loader2 size={11} className="spin" />
+                  ) : (
+                    <Square size={11} />
+                  )}
+                  Остановить движок
+                </button>
+              </div>
+              {engineStatus ? (
+                <div
+                  className={clsx(
+                    "mt-1 flex items-center gap-1 text-[9px]",
+                    engineStatus.kind === "ok" && "text-emerald-300/90",
+                    engineStatus.kind === "warn" && "text-amber-300/90",
+                    engineStatus.kind === "error" && "text-rose-300/90",
+                    engineStatus.kind === "info" && "text-ink-400",
+                  )}
+                >
+                  {engineAction !== "idle" ? (
+                    <Loader2 size={10} className="flex-none spin" />
+                  ) : engineStatus.kind === "ok" ? (
+                    <Check size={10} className="flex-none" />
+                  ) : (
+                    <Info size={10} className="flex-none" />
+                  )}
+                  <span className="truncate" title={engineStatus.text}>
+                    {engineStatus.text}
+                  </span>
+                </div>
+              ) : null}
               {customEnginePresets.length ? (
                 <div className="mt-1 flex flex-wrap gap-1">
                   {customEnginePresets.map((preset) => (
@@ -1282,7 +1625,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                       key={preset.id}
                       className={clsx(
                         "inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] py-0.5 pl-2 pr-1 text-[9.5px] text-ink-300",
-                        activeEnginePreset?.id === preset.id &&
+                        controlEnginePreset?.id === preset.id &&
                           "border-accent-400/40 bg-accent-500/10 text-accent-200",
                       )}
                     >
@@ -1290,9 +1633,22 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                         type="button"
                         className="hover:text-white"
                         title={preset.baseUrl}
-                        onClick={() => void applyEnginePreset(preset)}
+                        onClick={() => {
+                          // Чип = тот же выбор, что и в селекте: ▶/⏹ и карандаш
+                          // редактора управляют controlEnginePreset.
+                          setEnginePresetId(preset.id);
+                          void applyEnginePreset(preset);
+                        }}
                       >
                         {preset.label}
+                      </button>
+                      <button
+                        type="button"
+                        className="rounded-full p-0.5 text-ink-500 hover:text-white"
+                        title="Редактировать пресет: URL, ключ, команда запуска и процесс"
+                        onClick={() => openEditPresetModal(preset)}
+                      >
+                        <Pencil size={9} />
                       </button>
                       <button
                         type="button"
@@ -1457,6 +1813,21 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
             </div>
 
             <div>
+              {/* «Сделать моделью по умолчанию» (по умолчанию выкл): без него
+                  модель только добавляется в provider.<id>.models, корневой
+                  "model" в opencode.json не меняется. */}
+              <label
+                className="mb-1.5 flex cursor-pointer items-center gap-1.5 text-[10px] text-ink-300"
+                title="Выключено: модель только добавляется в список провайдера. Включено: она ещё становится корневым «model» в обоих конфигах."
+              >
+                <input
+                  type="checkbox"
+                  className="h-3 w-3 flex-none accent-accent-400"
+                  checked={makeDefaultModel}
+                  onChange={(event) => setMakeDefaultModel(event.target.checked)}
+                />
+                Сделать моделью по умолчанию
+              </label>
               <button
                 type="button"
                 className="btn w-full text-[10.5px]"
@@ -1474,7 +1845,8 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               <div className="mt-1 text-[9px] text-ink-600">
                 Обновит провайдер с этим baseURL в opencode.json проекта и в
                 %USERPROFILE%\.config\opencode\opencode.json; остальные провайдеры
-                не меняются.
+                не меняются. Без чекбокса модель только добавляется в список
+                провайдера, корневая модель остаётся прежней.
               </div>
             </div>
           </div>
@@ -2400,6 +2772,143 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
           placeholder="Системная инструкция для этого чата…"
           spellCheck={false}
         />
+      </Modal>
+
+      {/* Редактор пресета движка: создание («+ Пресет») и правка (карандаш).
+          Команда запуска / имя процесса — для ЛЮБОГО пресета (▶/⏹ удалённый
+          старт/стоп); название/URL/ключ — только у своих, у встроенных они
+          фиксированы в коде. */}
+      <Modal
+        open={Boolean(presetModal)}
+        onClose={() => setPresetModal(null)}
+        icon={<Cpu size={16} />}
+        title={presetModal?.mode === "edit" ? "Пресет движка" : "Новый пресет движка"}
+        subtitle="Команда запуска и имя процесса нужны кнопкам ▶/⏹ — запуск и остановка движка с ноутбука или телефона"
+        size="sm"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn text-[10.5px]"
+              onClick={() => setPresetModal(null)}
+            >
+              Отмена
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary text-[10.5px]"
+              onClick={savePresetModal}
+            >
+              <Save size={12} />
+              Сохранить
+            </button>
+          </>
+        }
+      >
+        {presetModal ? (
+          <div className="space-y-2.5">
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Название
+              </label>
+              <input
+                className="field text-[11px]"
+                value={presetModal.label}
+                onChange={(event) =>
+                  setPresetModal((value) =>
+                    value ? { ...value, label: event.target.value } : value,
+                  )
+                }
+                placeholder="Например: Basalt ноутбук"
+                spellCheck={false}
+                disabled={presetModal.isBuiltin}
+                autoFocus={presetModal.mode === "create"}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Base URL
+              </label>
+              <input
+                className="field font-mono text-[11px]"
+                value={presetModal.baseUrl}
+                onChange={(event) =>
+                  setPresetModal((value) =>
+                    value ? { ...value, baseUrl: event.target.value } : value,
+                  )
+                }
+                placeholder="http://localhost:1234/v1"
+                spellCheck={false}
+                disabled={presetModal.isBuiltin}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                API Key
+              </label>
+              <input
+                type="password"
+                className="field font-mono text-[11px]"
+                value={presetModal.apiKey}
+                onChange={(event) =>
+                  setPresetModal((value) =>
+                    value ? { ...value, apiKey: event.target.value } : value,
+                  )
+                }
+                placeholder="необязательно"
+                autoComplete="off"
+                spellCheck={false}
+                disabled={presetModal.isBuiltin}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Команда запуска
+              </label>
+              <input
+                className="field font-mono text-[11px]"
+                value={presetModal.startCommand}
+                onChange={(event) =>
+                  setPresetModal((value) =>
+                    value ? { ...value, startCommand: event.target.value } : value,
+                  )
+                }
+                placeholder="C:\Tools\Basalt\start_basalt.bat или launch.cmd"
+                spellCheck={false}
+              />
+              <div className="mt-1 text-[9px] leading-relaxed text-ink-600">
+                Путь к .bat/.cmd или команда запуска. .bat/.cmd стартует через
+                cmd.exe в новом окне консоли и переживает перезапуск сервера.
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Имя процесса
+              </label>
+              <input
+                className="field font-mono text-[11px]"
+                value={presetModal.processName}
+                onChange={(event) =>
+                  setPresetModal((value) =>
+                    value ? { ...value, processName: event.target.value } : value,
+                  )
+                }
+                placeholder="basalt.exe"
+                spellCheck={false}
+              />
+              <div className="mt-1 text-[9px] leading-relaxed text-ink-600">
+                exe-имя для остановки (taskkill /F /T /IM). Перед запуском
+                предыдущий процесс с тем же именем останавливается.
+              </div>
+            </div>
+            {presetModal.isBuiltin ? (
+              <div className="rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2 text-[9px] leading-relaxed text-ink-500">
+                Название, URL и ключ встроенного пресета фиксированы в коде —
+                здесь редактируются только команда запуска и имя процесса.
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </Modal>
 
       <CompactionModal

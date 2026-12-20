@@ -53,6 +53,25 @@ export interface RemoteWorkspaceUploadResult {
   size: number;
 }
 
+/** Результат запуска/остановки локального движка (POST /api/settings/engine/*).
+ *  Требуется PIN-авторизация: гость без входа получит 401 PIN_REQUIRED. */
+export interface EngineActionResult {
+  ok: boolean;
+  /** Имя процесса, с которым сработал бэкенд (null — processName не задан). */
+  processName?: string | null;
+  /** start: предыдущий процесс того же exe был остановлен перед запуском. */
+  stoppedPrevious?: boolean;
+  /** start: /v1/models ответил — движок готов принимать запросы. */
+  ready?: boolean;
+  /** start: число моделей из ответа /v1/models (если ответ распарсился). */
+  modelCount?: number;
+  /** stop: процесс действительно был запущен. */
+  wasRunning?: boolean;
+  /** stop: процесс остановлен / ресурсы (GPU, память) освобождены. */
+  stopped?: boolean;
+  resourcesReleased?: boolean;
+}
+
 const API_BASE = "/api";
 
 // ─── PIN сетевого доступа (Tailscale / LAN) ────────────────────────────────
@@ -279,14 +298,45 @@ export const api = {
     });
   },
 
+  // ─── Удалённое управление локальным движком (старт/стоп процессов) ────────
+  // Пресеты движков живут во фронтенде (localStorage); бэкенд получает
+  // startCommand/processName/base_url в теле запроса. Оба эндпоинта под
+  // PIN-защитой: 401 PIN_REQUIRED без входа.
+
+  /** Запускает движок: если processName уже работает — сначала останавливает,
+   *  затем стартует startCommand в новом окне консоли (переживает перезапуск
+   *  сервера) и ждёт готовности /v1/models до 25 секунд. */
+  startEngine(payload: {
+    baseUrl: string;
+    startCommand: string;
+    processName?: string;
+  }): Promise<EngineActionResult> {
+    return request(`/settings/engine/start`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** Останавливает движок: taskkill /F /T /IM <processName> + проверка по
+   *  tasklist, что процесс реально исчез (статус освобождения ресурсов). */
+  stopEngine(payload: { processName: string }): Promise<EngineActionResult> {
+    return request(`/settings/engine/stop`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
   /** Синхронизация активного провайдера/URL и модели в opencode.json проекта
-   *  и глобальный конфиг opencode (только локальный ПК / доверенное устройство). */
+   *  и глобальный конфиг opencode (только локальный ПК / доверенное устройство).
+   *  setDefaultModel=true — менять ещё и корневой "model" («Сделать моделью
+   *  по умолчанию»); иначе модель только добавляется в provider.<id>.models. */
   syncOpenCode(payload: {
     baseUrl: string;
     apiKey?: string;
     model: string;
     providerId?: string;
     providerName?: string;
+    setDefaultModel?: boolean;
   }): Promise<{
     ok: boolean;
     patched: Array<{
@@ -295,6 +345,7 @@ export const api = {
       model: string;
       created: boolean;
       modelAdded?: boolean;
+      defaultModelChanged?: boolean;
     }>;
     skipped: string[];
   }> {

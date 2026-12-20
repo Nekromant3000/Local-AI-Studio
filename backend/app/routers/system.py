@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
@@ -34,7 +37,7 @@ from ..config import (
 )
 from .auth import auth_state
 from ..docx import docx_bytes_to_markdown
-from ..llm import MAX_TEXT_ATTACHMENT_CHARS, normalize_verbosity
+from ..llm import LLMError, MAX_TEXT_ATTACHMENT_CHARS, normalize_base_url, normalize_verbosity
 from ..python_executor import (
     WorkspaceError,
     _workspace_meta_file,
@@ -263,6 +266,228 @@ def update_harness_settings(
     return _harness_snapshot(saved)
 
 
+# ─── Удалённое управление процессами локального движка (старт/стоп) ─────────
+# Пресеты движков живут на фронтенде (localStorage); бэкенд stateless:
+# startCommand / processName / baseUrl приходят в теле запроса. Оба эндпоинта
+# защищены PIN-сессией: запустить или остановить процессы может только
+# аутентифицированный клиент (локальный ПК всегда; внешний — только с
+# валидным PIN: заголовок X-Access-Pin или cookie las_session).
+
+
+class EngineStartBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    baseUrl: str = ""
+    startCommand: str = ""
+    processName: str = ""
+
+
+class EngineStopBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    processName: str = ""
+
+
+def _require_engine_auth(request: Request) -> None:
+    """Управление процессами движка (старт/стоп) — только для
+    аутентифицированного клиента: локальный ПК аутентифицирован всегда,
+    внешний — только с валидным PIN (заголовок/cookie). Гость без входа
+    по PIN получает 401 PIN_REQUIRED."""
+    if not auth_state(request)["authenticated"]:
+        raise HTTPException(401, "PIN_REQUIRED")
+
+
+_PROCESS_NAME_RE = re.compile(r"^[A-Za-z0-9_.\- ]+$")
+
+
+def _sanitize_process_name(value: str) -> str:
+    """processName для taskkill/tasklist: только безопасные символы
+    (пробелы разрешены — имена вида «LM Studio.exe»). Пустая строка —
+    поле не задано (у пресета могут быть только label/baseUrl)."""
+    name = str(value or "").strip()
+    if not name:
+        return ""
+    if not _PROCESS_NAME_RE.match(name):
+        raise HTTPException(
+            400,
+            "Некорректное имя процесса (processName): допустимы буквы, "
+            "цифры, точка, дефис, подчёркивание и пробелы",
+        )
+    return name
+
+
+def _tasklist_running(process_name: str) -> bool:
+    """Запущен ли процесс: tasklist /FO CSV. Русскоязычный Windows при
+    пустом результате печатает «INFO: Нет задач…» вместо пустого списка —
+    поэтому разбираем только CSV-строки, начинающиеся с кавычки, и
+    сравниваем первое поле без учёта регистра (локаль не важна)."""
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {process_name}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    target = process_name.strip().lower()
+    for line in (result.stdout or "").splitlines():
+        match = re.match(r'^"([^"]*)"', line.strip())
+        if match and match.group(1).strip().lower() == target:
+            return True
+    return False
+
+
+def _kill_process_tree(process_name: str) -> None:
+    """taskkill /F /T /IM <processName>: убивает процесс и всё его дерево.
+    Код возврата не решаем (128 = уже не запущен) — результат проверки
+    отдельным вызовом _tasklist_running у вызывающей стороны."""
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/IM", process_name],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _wait_process_gone(process_name: str, timeout_s: float = 10.0) -> bool:
+    """Ждёт, пока процесс реально исчезнет из tasklist (до timeout_s секунд,
+    опрос каждые 0.5 с). True — ресурсы освобождены."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if not _tasklist_running(process_name):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+def _spawn_engine_console(command: str) -> None:
+    """Запускает движок в НОВОМ окне консоли (CREATE_NEW_CONSOLE): процесс
+    переживает и закрытие LAS, и перезапуск сервера. stdin/stdout/stderr
+    отключены (DEVNULL), чтобы дочерний процесс не блокировался на
+    переполнении pipe-буферов, которые никто не читает."""
+    cmd = command.strip()
+    if not cmd:
+        raise HTTPException(400, "Для пресета не задана команда запуска (startCommand)")
+    spawn_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "creationflags": getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+    }
+    try:
+        if cmd.strip('"').lower().endswith((".bat", ".cmd")):
+            subprocess.Popen(["cmd.exe", "/c", cmd], **spawn_kwargs)
+        else:
+            subprocess.Popen(cmd, shell=True, **spawn_kwargs)
+    except OSError as exc:
+        raise HTTPException(500, f"Не удалось запустить движок: {exc}") from exc
+
+
+ENGINE_READY_TIMEOUT_S = 25.0
+
+
+async def _wait_engine_ready(base_url: str) -> dict[str, Any]:
+    """Опрашивает <baseUrl>/models до 25 секунд (~раз в секунду, таймаут
+    запроса 2 с). Любой HTTP-ответ движка (даже 4xx/5xx) означает, что порт
+    уже слушает и движок поднялся; число моделей берём из JSON-массива
+    "data", если ответ парсится."""
+    models_url = f"{normalize_base_url(base_url)}/models"
+    deadline = time.monotonic() + ENGINE_READY_TIMEOUT_S
+    async with httpx.AsyncClient(timeout=httpx.Timeout(2.0)) as client:
+        while True:
+            try:
+                response = await client.get(models_url)
+                model_count = 0
+                try:
+                    payload = response.json()
+                    items = payload.get("data") if isinstance(payload, dict) else None
+                    if isinstance(items, list):
+                        model_count = len(items)
+                except ValueError:
+                    pass
+                return {"ready": True, "modelCount": model_count}
+            except httpx.HTTPError:
+                if time.monotonic() >= deadline:
+                    return {"ready": False, "modelCount": 0}
+                await asyncio.sleep(1.0)
+
+
+@router.post("/settings/engine/start")
+async def engine_start(payload: EngineStartBody, request: Request) -> dict[str, Any]:
+    """Запускает локальный движок: если процесс с таким processName уже
+    работает (например, обычный Basalt перед Uncensored), сначала
+    останавливаем его; затем стартуем startCommand в новом окне консоли
+    и ждём готовности /v1/models (до 25 с)."""
+    _require_engine_auth(request)
+    command = (payload.startCommand or "").strip()
+    if not command:
+        raise HTTPException(400, "Для пресета не задана команда запуска (startCommand)")
+    process_name = _sanitize_process_name(payload.processName or "")
+    base_url = (payload.baseUrl or "").strip()
+    if not base_url:
+        raise HTTPException(400, "Не задан Base URL движка")
+    try:
+        normalize_base_url(base_url)
+    except LLMError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    stopped_previous = False
+    if process_name:
+        if await run_in_threadpool(_tasklist_running, process_name):
+            await run_in_threadpool(_kill_process_tree, process_name)
+            stopped_previous = True
+            if not await run_in_threadpool(_wait_process_gone, process_name, 8.0):
+                raise HTTPException(
+                    500, f"Не удалось остановить {process_name} перед запуском нового движка"
+                )
+    await run_in_threadpool(_spawn_engine_console, command)
+    readiness = await _wait_engine_ready(base_url)
+    return {
+        "ok": True,
+        "processName": process_name or None,
+        "stoppedPrevious": stopped_previous,
+        "ready": readiness["ready"],
+        "modelCount": readiness["modelCount"],
+    }
+
+
+@router.post("/settings/engine/stop")
+async def engine_stop(payload: EngineStopBody, request: Request) -> dict[str, Any]:
+    """Останавливает локальный движок: taskkill /F /T /IM <processName>,
+    затем проверяет по tasklist, что процесс реально исчез, и сообщает
+    статус освобождения ресурсов (GPU/память)."""
+    _require_engine_auth(request)
+    process_name = _sanitize_process_name(payload.processName or "")
+    if not process_name:
+        raise HTTPException(400, "Для пресета не задано имя процесса (processName)")
+    if not await run_in_threadpool(_tasklist_running, process_name):
+        return {
+            "ok": True,
+            "wasRunning": False,
+            "stopped": False,
+            "resourcesReleased": True,
+        }
+    await run_in_threadpool(_kill_process_tree, process_name)
+    stopped = await run_in_threadpool(_wait_process_gone, process_name, 10.0)
+    return {
+        "ok": stopped,
+        "wasRunning": True,
+        "stopped": stopped,
+        "resourcesReleased": stopped,
+    }
+
+
 _FOLDER_PICKER_SCRIPT = """
 import sys
 try:
@@ -470,6 +695,10 @@ class OpenCodeSyncBody(BaseModel):
     model: str = ""
     providerId: str | None = None
     providerName: str | None = None
+    # Флаг «Сделать моделью по умолчанию» (чекбокс в UI): true — менять ещё
+    # и корневой "model" в конфиге; false (по умолчанию) — только добавлять
+    # модель в provider.<id>.models, корневую модель не трогать.
+    setDefaultModel: bool = False
 
 
 OPENCODE_GLOBAL_CONFIG = Path.home() / ".config" / "opencode" / "opencode.json"
@@ -515,13 +744,16 @@ def _opencode_model_entry(model: str) -> dict[str, Any]:
 def _patch_opencode_config(
     path: Path, base_url: str, api_key: str | None, model: str,
     provider_id: str | None, provider_name: str | None,
+    set_default_model: bool = False,
 ) -> dict[str, Any] | None:
     """Точечно патчит ОДИН провайдер в конфиге opencode (умная синхронизация):
     - все существующие провайдеры (basalt, lmstudio, strata, …) сохраняются;
     - запись УЖЕ существующей модели не перезаписывается — ручные variants/
       limit/name пользователя остаются нетронутыми;
-    - обновляются только top-level "model" и baseURL провайдера, когда он
-      реально отличается;apiKey — только если ключ передан;
+    - обновляется baseURL провайдера, когда он реально отличается;apiKey —
+      только если ключ передан;
+    - корневой "model" меняется ТОЛЬКО при set_default_model=True (чекбокс
+      «Сделать моделью по умолчанию»); иначе его не трогаем;
     - новой модели нет — добавляется полный шаблон (_opencode_model_entry);
     - новому провайдеру выдаётся npm/@ai-sdk/openai-compatible + options.
     ``None`` — файла нет."""
@@ -630,8 +862,15 @@ def _patch_opencode_config(
         # мультимодальность, лимиты). Существующую запись НЕ перезаписываем.
         models[model] = _opencode_model_entry(model)
         model_added = True
-    if model:
-        raw["model"] = f"{matched_id}/{model}"
+    # Корневой "model" трогаем ТОЛЬКО по флагу «Сделать моделью по умолчанию»:
+    # иначе синхронизация лишь добавляет модель в provider.<id>.models, а
+    # выбранная по умолчанию модель пользователя остаётся прежней.
+    default_model_changed = False
+    if model and set_default_model:
+        target_model = f"{matched_id}/{model}"
+        if raw.get("model") != target_model:
+            raw["model"] = target_model
+            default_model_changed = True
 
     atomic_write_json(path, raw)
     if had_bom:
@@ -642,6 +881,7 @@ def _patch_opencode_config(
         "model": model or raw.get("model") or "",
         "created": created,
         "modelAdded": model_added,
+        "defaultModelChanged": default_model_changed,
     }
 
 
@@ -649,7 +889,8 @@ def _patch_opencode_config(
 def opencode_sync(payload: OpenCodeSyncBody, request: Request) -> dict[str, Any]:
     """Синхронизирует активный Base URL / ключ / модель в opencode.json проекта
     и глобальный %USERPROFILE%\\.config\\opencode\\opencode.json. Только локальный
-    ПК / доверенное устройство. Остальные провайдеры в конфигах не меняются."""
+    ПК / доверенное устройство. Остальные провайдеры в конфигах не меняются.
+    Корневой "model" обновляется только при payload.setDefaultModel=true."""
     _require_trusted(request)
     base_url = (payload.baseUrl or "").strip()
     parsed = urlparse(base_url)
@@ -667,6 +908,7 @@ def opencode_sync(payload: OpenCodeSyncBody, request: Request) -> dict[str, Any]
         result = _patch_opencode_config(
             path, base_url, api_key, model,
             payload.providerId, payload.providerName,
+            payload.setDefaultModel,
         )
         if result is None:
             skipped.append(str(path))
