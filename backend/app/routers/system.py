@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +19,7 @@ from .. import compaction_service, gas_store
 from ..attachments import get_attachment_bytes, is_docx_attachment, is_text_attachment
 from ..config import (
     CHAT_DIR,
+    PROJECT_ROOT,
     ChatDirError,
     DEFAULT_HARNESS_CUSTOM_CMD,
     DEFAULT_HARNESS_PRESET,
@@ -56,7 +59,12 @@ from ..tokens import (
 )
 from ..url_context import gather_url_context
 from ..youtube_service import gather_video_frames, gather_youtube_context
-from ..utils import InvalidNameError, chat_id_decode, utc_now_iso
+from ..utils import (
+    InvalidNameError,
+    atomic_write_json,
+    chat_id_decode,
+    utc_now_iso,
+)
 
 router = APIRouter(prefix="/api", tags=["system"])
 
@@ -449,6 +457,180 @@ async def import_system_presets() -> dict[str, Any]:
         "presets": presets,
         "chatDir": str(CHAT_DIR),
     }
+
+
+# ─── Синхронизация провайдера в конфиги opencode (проект + глобальный) ──────
+
+
+class OpenCodeSyncBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    baseUrl: str = ""
+    apiKey: str | None = None
+    model: str = ""
+    providerId: str | None = None
+    providerName: str | None = None
+
+
+OPENCODE_GLOBAL_CONFIG = Path.home() / ".config" / "opencode" / "opencode.json"
+
+
+def _norm_provider_url(value: str) -> str:
+    """Сравнение URL провайдера: localhost и 127.0.0.1 — один адрес,
+    хвостовые слеши не важны."""
+    return (
+        str(value or "")
+        .strip()
+        .rstrip("/")
+        .lower()
+        .replace("//127.0.0.1", "//localhost")
+    )
+
+
+def _provider_slug(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
+    return slug or "local"
+
+
+def _patch_opencode_config(
+    path: Path, base_url: str, api_key: str | None, model: str,
+    provider_id: str | None, provider_name: str | None,
+) -> dict[str, Any] | None:
+    """Точечно патчит ОДИН провайдер в конфиге opencode: обновляет baseURL/apiKey,
+    при необходимости добавляет запись модели и ставит top-level "model".
+    Остальные провайдеры и ключи конфига не трогаются. ``None`` — файла нет."""
+    if not path.is_file():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise HTTPException(400, f"Не удалось прочитать {path}: {exc}") from exc
+    # Файлы opencode могут жить с UTF-8 BOM — сохраняем исходную кодировку.
+    had_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, f"Не удалось прочитать {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise HTTPException(400, f"Конфиг {path} не является JSON-объектом")
+
+    # В конфигах используется единственное число "provider"; "providers" — на всякий.
+    providers_key = "provider" if isinstance(raw.get("provider"), dict) else "providers"
+    providers = raw.get(providers_key)
+    if not isinstance(providers, dict):
+        providers = {}
+        raw[providers_key] = providers
+
+    norm_target = _norm_provider_url(base_url)
+    matched_id: str | None = None
+    for pid, provider in providers.items():
+        if not isinstance(provider, dict):
+            continue
+        options = provider.get("options")
+        if not isinstance(options, dict):
+            continue
+        if _norm_provider_url(str(options.get("baseURL") or "")) == norm_target:
+            matched_id = str(pid)
+            break
+
+    created = False
+    if matched_id is None:
+        # Провайдера с таким baseURL нет — создаём новый (slug из имени/ID/URL).
+        base_slug = _provider_slug(provider_id or provider_name or urlparse(base_url).netloc)
+        candidate = base_slug
+        suffix = 2
+        while candidate in providers:
+            existing = providers.get(candidate)
+            existing_url = (
+                _norm_provider_url(str((existing or {}).get("options", {}).get("baseURL") or ""))
+                if isinstance(existing, dict)
+                else ""
+            )
+            if existing_url == norm_target:
+                # Тот же URL уже встречается — такой ветки быть не должно
+                # (совпадение отфильтровано поиском выше), но страхуемся.
+                candidate = None
+                break
+            candidate = f"{base_slug}-{suffix}"
+            suffix += 1
+        if candidate is None:
+            raise HTTPException(500, f"Не удалось подобрать ключ провайдера в {path}")
+        matched_id = candidate
+        provider = {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": (provider_name or provider_id or matched_id).strip(),
+            "options": {"baseURL": base_url.strip(), "timeout": False},
+            "models": {},
+        }
+        if api_key:
+            provider["options"]["apiKey"] = api_key.strip()
+        providers[matched_id] = provider
+        created = True
+    else:
+        provider = providers[matched_id]
+        options = provider.setdefault("options", {})
+        if not isinstance(options, dict):
+            options = {}
+            provider["options"] = options
+        options["baseURL"] = base_url.strip()
+        if api_key:
+            options["apiKey"] = api_key.strip()
+        # timeout=False сохраняем при создании; существующий конфиг не ломаем.
+
+    models = provider.get("models")
+    if not isinstance(models, dict):
+        models = {}
+        provider["models"] = models
+    if model and model not in models:
+        models[model] = {
+            "name": model,
+            "tool_call": True,
+            "reasoning": True,
+        }
+    if model:
+        raw["model"] = f"{matched_id}/{model}"
+
+    atomic_write_json(path, raw)
+    if had_bom:
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+    return {
+        "path": str(path),
+        "provider": matched_id,
+        "model": model or raw.get("model") or "",
+        "created": created,
+    }
+
+
+@router.post("/system/opencode-sync")
+def opencode_sync(payload: OpenCodeSyncBody, request: Request) -> dict[str, Any]:
+    """Синхронизирует активный Base URL / ключ / модель в opencode.json проекта
+    и глобальный %USERPROFILE%\\.config\\opencode\\opencode.json. Только локальный
+    ПК / доверенное устройство. Остальные провайдеры в конфигах не меняются."""
+    _require_trusted(request)
+    base_url = (payload.baseUrl or "").strip()
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(400, "Base URL должен начинаться с http:// или https://")
+    model = (payload.model or "").strip()
+    api_key = (payload.apiKey or "").strip() or None
+
+    targets = [PROJECT_ROOT / "opencode.json", OPENCODE_GLOBAL_CONFIG]
+    patched: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for path in targets:
+        # Роут синхронный — FastAPI сам исполняет его в пуле воркеров,
+        # блочный файловый ввод-вывод event loop не блокирует.
+        result = _patch_opencode_config(
+            path, base_url, api_key, model,
+            payload.providerId, payload.providerName,
+        )
+        if result is None:
+            skipped.append(str(path))
+        else:
+            patched.append(result)
+    if not patched:
+        raise HTTPException(404, "Конфиги opencode.json не найдены (проект и глобальный)")
+    return {"ok": True, "patched": patched, "skipped": skipped}
 
 
 @router.post("/tokens/count")

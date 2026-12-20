@@ -279,6 +279,25 @@ export const api = {
     });
   },
 
+  /** Синхронизация активного провайдера/URL и модели в opencode.json проекта
+   *  и глобальный конфиг opencode (только локальный ПК / доверенное устройство). */
+  syncOpenCode(payload: {
+    baseUrl: string;
+    apiKey?: string;
+    model: string;
+    providerId?: string;
+    providerName?: string;
+  }): Promise<{
+    ok: boolean;
+    patched: Array<{ path: string; provider: string; model: string; created: boolean }>;
+    skipped: string[];
+  }> {
+    return request(`/system/opencode-sync`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
   // ─── Веб-проводник по папкам ПК и загрузка файлов с устройства ────────────
   browseFs(path?: string | null): Promise<FsBrowseResult> {
     const params = new URLSearchParams();

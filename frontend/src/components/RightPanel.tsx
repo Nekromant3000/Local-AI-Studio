@@ -18,6 +18,7 @@ import {
   Network,
   PenLine,
   Pin,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
@@ -43,14 +44,62 @@ interface RightPanelProps {
   overlay?: boolean;
 }
 
-const PRESETS = [
-  { id: "strata", label: "Strata", baseUrl: "http://localhost:47831/v1" },
+/** Пресет движка локального API: встроенный или пользовательский. */
+interface EnginePreset {
+  id: string;
+  label: string;
+  baseUrl: string;
+  apiKey?: string;
+}
+
+const BUILTIN_PRESETS: EnginePreset[] = [
+  { id: "basalt", label: "Basalt", baseUrl: "http://localhost:8080/v1", apiKey: "basalt-local" },
   { id: "lmstudio", label: "LM Studio", baseUrl: "http://localhost:1234/v1" },
+  { id: "strata", label: "Strata", baseUrl: "http://localhost:47831/v1", apiKey: "strata-local" },
   { id: "ollama", label: "Ollama", baseUrl: "http://localhost:11434/v1" },
   { id: "llamacpp", label: "llama.cpp", baseUrl: "http://localhost:8080/v1" },
 ];
 
-const STRATA_API_KEY = "strata-local";
+// Пользовательские пресеты движков живут в localStorage (не в data/settings.json:
+// это чисто UI-удобство, бэкенд о них ничего не знает).
+const ENGINE_PRESETS_STORAGE_KEY = "las-engine-presets";
+
+function loadCustomEnginePresets(): EnginePreset[] {
+  try {
+    const raw = window.localStorage.getItem(ENGINE_PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is EnginePreset =>
+          Boolean(item) &&
+          typeof (item as EnginePreset).label === "string" &&
+          typeof (item as EnginePreset).baseUrl === "string",
+      )
+      .map((item, index) => ({
+        id: String(item.id || `custom-${index}`),
+        label: item.label,
+        baseUrl: item.baseUrl,
+        apiKey: typeof item.apiKey === "string" && item.apiKey ? item.apiKey : undefined,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function persistCustomEnginePresets(presets: EnginePreset[]) {
+  try {
+    window.localStorage.setItem(
+      ENGINE_PRESETS_STORAGE_KEY,
+      JSON.stringify(
+        presets.map(({ id, label, baseUrl, apiKey }) => ({ id, label, baseUrl, apiKey: apiKey ?? "" })),
+      ),
+    );
+  } catch {
+    // localStorage может быть недоступен (приватный режим) — не роняем панель.
+  }
+}
 
 // 127.0.0.1 и localhost для подсветки активного пресета — один и тот же адрес.
 function normalizeUrlForCompare(value: string): string {
@@ -243,6 +292,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [presetError, setPresetError] = useState<string | null>(null);
   const [importingPresets, setImportingPresets] = useState(false);
   const presetSaveSeq = useRef(0);
+
+  // Пресеты движков локального API: встроенные + пользовательские (localStorage).
+  const [customEnginePresets, setCustomEnginePresets] = useState<EnginePreset[]>(loadCustomEnginePresets);
+  const [opencodeSyncing, setOpencodeSyncing] = useState(false);
 
   // Сетевой доступ (Tailscale / LAN): тумблер хоста + PIN для внешних устройств.
   const networkAccessEnabled = useAppStore((state) => state.settings.networkAccessEnabled ?? true);
@@ -787,16 +840,95 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     }
   };
 
-  const applyPreset = async (preset: (typeof PRESETS)[number]) => {
+  const allEnginePresets = useMemo(
+    () => [...BUILTIN_PRESETS, ...customEnginePresets],
+    [customEnginePresets],
+  );
+  // Активный пресет = тот, чей URL совпадает с текущим settings.baseUrl
+  // (127.0.0.1 и localhost считаются одним адресом).
+  const activeEnginePreset = useMemo(() => {
+    const norm = normalizeUrlForCompare(settings.baseUrl);
+    return allEnginePresets.find((preset) => normalizeUrlForCompare(preset.baseUrl) === norm) ?? null;
+  }, [allEnginePresets, settings.baseUrl]);
+
+  const applyEnginePreset = async (preset: EnginePreset) => {
     setBaseUrl(preset.baseUrl);
-    if (preset.baseUrl !== settings.baseUrl) updateLocalApi({ baseUrl: preset.baseUrl });
-    if (preset.id !== "strata") return;
-    if (!hasApiKey) {
-      setKeyDraft(STRATA_API_KEY);
-      await saveApiKey(STRATA_API_KEY);
-      setNotice("Strata: ключ strata-local сохранён");
+    const urlChanged = preset.baseUrl !== settings.baseUrl;
+    if (urlChanged) updateLocalApi({ baseUrl: preset.baseUrl });
+    let keySaved = false;
+    if (preset.apiKey && !hasApiKey) {
+      setKeyDraft(preset.apiKey);
+      keySaved = await saveApiKey(preset.apiKey);
+      if (keySaved) setNotice(`${preset.label}: ключ ${preset.apiKey} сохранён`);
     }
-    await loadModels(true, true);
+    // При смене URL модели перезагружает сам updateLocalApi; после сохранения
+    // ключа или без смены URL обновляем список с автовыбором первой модели.
+    if (!urlChanged || keySaved) await loadModels(true, true);
+  };
+
+  const saveCurrentAsEnginePreset = () => {
+    const url = baseUrl.trim();
+    if (!url) {
+      setNotice("Сначала укажите Base URL, потом сохраняйте пресет");
+      return;
+    }
+    const label = window.prompt("Название пресета:", "")?.trim() ?? "";
+    if (!label) return;
+    // Ключом считаем то, что введено в поле API Key на момент сохранения.
+    const apiKey = keyDraft.trim() || undefined;
+    const preset: EnginePreset = {
+      id: `custom-${Date.now().toString(36)}`,
+      label,
+      baseUrl: url,
+      apiKey,
+    };
+    const next = [...customEnginePresets, preset];
+    setCustomEnginePresets(next);
+    persistCustomEnginePresets(next);
+    setNotice(`Пресет «${label}» сохранён (${url})`);
+  };
+
+  const deleteEnginePreset = (presetId: string) => {
+    const preset = customEnginePresets.find((item) => item.id === presetId);
+    if (!preset) return;
+    if (!window.confirm(`Удалить пресет «${preset.label}»? Base URL никуда не изменится.`)) return;
+    const next = customEnginePresets.filter((item) => item.id !== presetId);
+    setCustomEnginePresets(next);
+    persistCustomEnginePresets(next);
+    setNotice("Пресет движка удалён");
+  };
+
+  // «↻ Применить к OpenCode»: активный Base URL / ключ / модель → opencode.json
+  // проекта и глобальный %USERPROFILE%\.config\opencode\opencode.json.
+  const applyToOpenCode = async () => {
+    if (opencodeSyncing) return;
+    const url = baseUrl.trim() || settings.baseUrl;
+    const model = (modelManual ? modelDraft.trim() : settings.model) || modelDraft.trim();
+    if (!url) {
+      setNotice("Укажите Base URL перед синхронизацией с OpenCode");
+      return;
+    }
+    // Фиксируем несохранённые черновики, чтобы в конфиг ушло актуальное значение.
+    commitBaseUrl();
+    if (modelManual) commitModel();
+    setOpencodeSyncing(true);
+    try {
+      const result = await api.syncOpenCode({
+        baseUrl: url,
+        apiKey: keyDraft.trim() || undefined,
+        model,
+        providerId: activeEnginePreset?.id ?? undefined,
+        providerName: activeEnginePreset?.label ?? undefined,
+      });
+      const providers = result.patched.map((item) => item.provider).join(", ");
+      setNotice(
+        `OpenCode синхронизирован: провайдер ${providers}${model ? ` · модель ${model}` : ""} (${result.patched.length} конфиг.${result.skipped.length ? `, пропущено: ${result.skipped.length}` : ""})`,
+      );
+    } catch (error) {
+      setError(extractErrorMessage(error));
+    } finally {
+      setOpencodeSyncing(false);
+    }
   };
 
   const handleSaveKey = async () => {
@@ -1095,22 +1227,75 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 placeholder="http://localhost:1234/v1"
                 spellCheck={false}
               />
-              <div className="mt-1.5 flex flex-wrap gap-1">
-                {PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className={clsx("chip py-0.5 text-[9.5px]", {
-                      "border-accent-400/40 bg-accent-500/10 text-accent-200":
-                        normalizeUrlForCompare(preset.baseUrl) ===
-                        normalizeUrlForCompare(settings.baseUrl),
-                    })}
-                    onClick={() => void applyPreset(preset)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <select
+                  className="field flex-1 py-1 text-[10.5px]"
+                  value={activeEnginePreset?.id ?? ""}
+                  onChange={(event) => {
+                    const preset = allEnginePresets.find((item) => item.id === event.target.value);
+                    if (preset) void applyEnginePreset(preset);
+                  }}
+                  title="Пресет движка локального API: Base URL (+ ключ) и перезагрузка списка моделей"
+                >
+                  <option value="">— свой URL —</option>
+                  <optgroup label="Встроенные">
+                    {BUILTIN_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {customEnginePresets.length ? (
+                    <optgroup label="Мои пресеты">
+                      {customEnginePresets.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                </select>
+                <button
+                  type="button"
+                  className="btn h-[30px] flex-none px-2 text-[10px]"
+                  onClick={saveCurrentAsEnginePreset}
+                  title="Сохранить текущий Base URL (+ введённый ключ) как пресет"
+                >
+                  <Plus size={10} />
+                  Пресет
+                </button>
               </div>
+              {customEnginePresets.length ? (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {customEnginePresets.map((preset) => (
+                    <span
+                      key={preset.id}
+                      className={clsx(
+                        "inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] py-0.5 pl-2 pr-1 text-[9.5px] text-ink-300",
+                        activeEnginePreset?.id === preset.id &&
+                          "border-accent-400/40 bg-accent-500/10 text-accent-200",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        className="hover:text-white"
+                        title={preset.baseUrl}
+                        onClick={() => void applyEnginePreset(preset)}
+                      >
+                        {preset.label}
+                      </button>
+                      <button
+                        type="button"
+                        className="rounded-full p-0.5 text-ink-500 hover:text-rose-300"
+                        title="Удалить пресет"
+                        onClick={() => deleteEnginePreset(preset.id)}
+                      >
+                        <X size={9} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
             </div>
 
             <div>
@@ -1258,6 +1443,28 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               </div>
               <div className="mt-1 text-[9px] text-ink-600">
                 Ключ хранится глобально в data/settings.json, не в JSON чата.
+              </div>
+            </div>
+
+            <div>
+              <button
+                type="button"
+                className="btn w-full text-[10.5px]"
+                onClick={() => void applyToOpenCode()}
+                disabled={opencodeSyncing}
+                title="Синхронизировать Base URL, ключ и модель в opencode.json проекта и глобальный конфиг opencode"
+              >
+                {opencodeSyncing ? (
+                  <Loader2 size={12} className="spin" />
+                ) : (
+                  <RefreshCw size={12} />
+                )}
+                Применить к OpenCode
+              </button>
+              <div className="mt-1 text-[9px] text-ink-600">
+                Обновит провайдер с этим baseURL в opencode.json проекта и в
+                %USERPROFILE%\.config\opencode\opencode.json; остальные провайдеры
+                не меняются.
               </div>
             </div>
           </div>
