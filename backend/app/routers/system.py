@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -23,6 +24,7 @@ from .. import compaction_service, gas_store
 from ..attachments import get_attachment_bytes, is_docx_attachment, is_text_attachment
 from ..config import (
     CHAT_DIR,
+    DATA_DIR,
     PROJECT_ROOT,
     ChatDirError,
     DEFAULT_HARNESS_CUSTOM_CMD,
@@ -469,37 +471,67 @@ def _is_lmstudio_target(process_name: str, base_url: str, engine: str) -> bool:
     }
 
 
-def _lmstudio_full_stop(stop_command: str = "", kill_wait_s: float = 10.0) -> dict[str, Any]:
+def _lms_port_listening(port: int | None) -> bool:
+    """Слушает ли порт что-либо (синхронный зонд, таймаут 0.5 с): жив ли
+    сервер LM Studio/Bionic. Нужно, чтобы не запускать lms CLI при выключенном
+    сервисе: ЛЮБАЯ команда lms (ls/ps/unload/load/server status) при остановке
+    сама поднимает headless-сервис Bionic («Starting local model service...»),
+    и процесс «воскрешается» сразу после остановки."""
+    if not port:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _lmstudio_full_stop(
+    stop_command: str = "", kill_wait_s: float = 10.0, base_url: str = ""
+) -> dict[str, Any]:
     """Расширенная остановка семейства LM Studio/Bionic (блокирующая):
     1. stopCommand пресета (если задан — например, «lms unload --all»);
     2. <lms> unload --all и <lms> server stop — полный путь к lms.exe через
        _find_lms_exe (команды не зависят от PATH серверного процесса);
     3. taskkill /F /T /IM для ВСЕХ: «LM Studio.exe», «bionic.exe», «lms.exe»
        + ожидание исчезновения процессов (GPU/память реально освобождены).
+
+    Если процессов семейства и слушающего порт сервера НЕТ — выходим сразу,
+    не трогая stopCommand/lms CLI: при выключенном сервисе любая такая команда
+    сама поднимает Bionic, и процесс воскресал бы сразу после остановки.
     Возвращает тот же формат, что _engine_stop_sequence:
     {"wasRunning", "stopped", "killed", "stopCommandDone"}."""
     was_running = any(_tasklist_running(name) for name in _LMS_FAMILY_PROCESS_NAMES)
+    server_up = _lms_port_listening(_url_port(base_url) or 1234)
+    if not was_running and not server_up:
+        return {
+            "wasRunning": False,
+            "stopped": True,
+            "killed": False,
+            "stopCommandDone": False,
+        }
     stop_command_done = _run_stop_command(stop_command) if stop_command else False
     lms_commands_done = False
-    try:
-        lms_exe = _find_lms_exe()
-    except LLMError:
-        lms_exe = None
-    if lms_exe:
-        for lms_args in (["unload", "--all"], ["server", "stop"]):
-            try:
-                subprocess.run(
-                    [str(lms_exe), *lms_args],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=15,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                lms_commands_done = True
-            except (OSError, subprocess.TimeoutExpired):
-                continue
+    if server_up:
+        try:
+            lms_exe = _find_lms_exe()
+        except LLMError:
+            lms_exe = None
+        if lms_exe:
+            for lms_args in (["unload", "--all"], ["server", "stop"]):
+                try:
+                    subprocess.run(
+                        [str(lms_exe), *lms_args],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    lms_commands_done = True
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
     killed = False
     stopped = True
     for name in _LMS_FAMILY_PROCESS_NAMES:
@@ -599,7 +631,7 @@ async def engine_start(payload: EngineStartBody, request: Request) -> dict[str, 
     if lmstudio_target or process_name or stop_command:
         if lmstudio_target:
             status = await run_in_threadpool(
-                _lmstudio_full_stop, stop_command, 8.0
+                _lmstudio_full_stop, stop_command, 8.0, base_url
             )
         else:
             status = await run_in_threadpool(
@@ -643,7 +675,9 @@ async def engine_stop(payload: EngineStopBody, request: Request) -> dict[str, An
             "ни команда остановки (stopCommand)",
         )
     if _is_lmstudio_target(process_name, base_url, payload.engine or ""):
-        status = await run_in_threadpool(_lmstudio_full_stop, stop_command)
+        status = await run_in_threadpool(
+            _lmstudio_full_stop, stop_command, 10.0, base_url
+        )
     else:
         status = await run_in_threadpool(_engine_stop_sequence, process_name, stop_command)
     if not status["wasRunning"]:
@@ -696,6 +730,18 @@ _LMS_NON_CHAT_MARKERS = (
 )
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._\-/:@+ ]+$")
+
+# Внутренний API LM Studio/Bionic — GET {baseUrl}/api/v0/models: ВСЕ модели на
+# диске с реальным состоянием («loaded»/«not-loaded»), типом (vlm/llm/
+# embeddings/…) и максимумом контекста. В отличие от lms CLI (ls/ps/unload при
+# выключенном сервисе сами поднимают headless-сервис Bionic — процесс
+# «воскрешается»), это чистый HTTP: безопасен и при выключенном движке.
+# Последний успешный снимок кэшируется в data/lms_models_cache.json — из него
+# каталог отдаётся, когда движок выключен.
+_LMS_V0_NON_CHAT_TYPES = frozenset(
+    {"embeddings", "transcription", "tts", "rerank", "audio", "stt"}
+)
+LMS_MODELS_CACHE_FILE = DATA_DIR / "lms_models_cache.json"
 
 
 def _sanitize_model_id(value: str) -> str:
@@ -896,6 +942,88 @@ def _lms_ls_disk_models() -> list[dict[str, Any]]:
             )
     items.sort(key=lambda item: item["id"].casefold())
     return items
+
+
+async def _lms_v0_models(base_url: str) -> list[Any] | None:
+    """GET {origin}/api/v0/models — список ВСЕХ моделей LM Studio на диске
+    (state/type/max_context_length). Внутренний API живёт в корне сервера,
+    НЕ под /v1 (normalize_base_url добавляет /v1 — берём только
+    scheme://host:port). None — сервер недоступен, эндпоинта нет или ответ
+    не распарсился."""
+    try:
+        normalized = normalize_base_url(base_url)
+    except LLMError:
+        return None
+    parsed = urlparse(normalized)
+    api_url = f"{parsed.scheme}://{parsed.netloc}/api/v0/models"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0)) as client:
+            response = await client.get(api_url)
+        if response.status_code >= 400:
+            return None
+        payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    return entries if isinstance(entries, list) else None
+
+
+def _lms_v0_catalog_entries(
+    entries: list[Any], force_unloaded: bool = False
+) -> list[dict[str, Any]]:
+    """Записи /api/v0/models → элементы единого каталога: ● загружены в память
+    (state == "loaded"), ○ на диске; сортировка — загруженные первыми, затем
+    по алфавиту. Не-чат типы (embeddings, transcription, tts, rerank, audio)
+    и id с не-чат маркерами отсеиваются. force_unloaded — отдаём кэш при
+    выключенном движке: в памяти ничего быть не может."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        model_id = str(entry.get("id") or "").strip()
+        if not model_id or model_id.casefold() in seen:
+            continue
+        model_type = str(entry.get("type") or "").strip().casefold()
+        if model_type in _LMS_V0_NON_CHAT_TYPES or is_non_chat_model(model_id):
+            continue
+        seen.add(model_id.casefold())
+        state = str(entry.get("state") or "").strip().casefold()
+        profile = model_thinking_profile(model_id)
+        items.append(
+            {
+                "id": model_id,
+                "name": model_id,
+                "loaded": (not force_unloaded) and state == "loaded",
+                "contextLength": entry.get("max_context_length"),
+                "thinkingLevels": profile["thinkingLevels"],
+                "nativeXhigh": profile["nativeXhigh"],
+            }
+        )
+    items.sort(key=lambda item: (not item["loaded"], str(item["id"]).casefold()))
+    return items
+
+
+def _save_lms_models_cache(entries: list[Any]) -> None:
+    """Сохраняет последний снимок /api/v0/models (для каталога при выключенном
+    движке). Ошибки диска не критичны — молча пропускаем."""
+    try:
+        atomic_write_json(
+            LMS_MODELS_CACHE_FILE, {"savedAt": utc_now_iso(), "entries": entries}
+        )
+    except OSError:
+        pass
+
+
+def _load_lms_models_cache() -> list[Any]:
+    """Последний закэшированный снимок /api/v0/models (пустой список, если
+    кэша нет или он повреждён)."""
+    try:
+        data = json.loads(LMS_MODELS_CACHE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = data.get("entries") if isinstance(data, dict) else None
+    return entries if isinstance(entries, list) else []
 
 
 def _basalt_config_files() -> list[Path]:
@@ -1190,11 +1318,18 @@ async def models_catalog(
     base_url: str | None = Query(default=None, alias="baseUrl"),
     engine: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    """Единый каталог чат-моделей: загруженные в память движка + установленные
-    на диске. Read-only (без PIN — как /api/llm/models). Если движок выключен,
-    секция «в памяти» пуста (engineOnline=false), но дисковые модели всё равно
-    показываются (LM Studio через lms ls, Basalt через папку). Не-чат модели
-    (эмбеддинги, whisper, tts, rerank, mmproj) исключаются из обоих
+    """Единый каталог чат-моделей: ● загруженные в память движка + ○ на диске.
+    Read-only (без PIN — как /api/llm/models).
+
+    LM Studio: основной источник — внутренний API GET /api/v0/models: все
+    модели диска с РЕАЛЬНЫМ состоянием загрузки (state loaded/not-loaded);
+    чистый HTTP, не поднимает сервис (в отличие от lms CLI, который при
+    выключенном движке сам стартует Bionic — «самовозрождение» процесса).
+    Когда движок выключен, каталог отдаётся из последнего снимка v0-кэша
+    (data/lms_models_cache.json), все модели помечаются ○. Fallback без v0,
+    но с живым сервером — старая схема (/v1/models + lms ls, безопасна при
+    работающем сервисе). Basalt: /v1/models + папка. Не-чат модели
+    (эмбеддинги, whisper, tts, rerank, mmproj) исключаются из всех
     источников."""
     settings = load_settings()
     effective_url = (base_url or str(settings.get("baseUrl") or "")).strip()
@@ -1210,13 +1345,35 @@ async def models_catalog(
     disk_items: list[dict[str, Any]] = []
     disk_error: str | None = None
     if engine_kind == "lmstudio":
-        try:
-            disk_items = await run_in_threadpool(_lms_ls_disk_models)
-        except LLMError as exc:
-            disk_error = exc.message
+        v0_entries = await _lms_v0_models(effective_url) if effective_url else None
+        if v0_entries is not None:
+            _save_lms_models_cache(v0_entries)
+            engine_online = True
+            merged = _lms_v0_catalog_entries(v0_entries)
+        elif engine_online:
+            # Сервер жив, но v0 нет (старая версия LM Studio): lms ls безопасен,
+            # пока сервис работает.
+            try:
+                disk_items = await run_in_threadpool(_lms_ls_disk_models)
+            except LLMError as exc:
+                disk_error = exc.message
+            merged = _merge_model_catalog(loaded_items, disk_items)
+        else:
+            # Движок выключен: lms CLI ЗАПРЕЩЁН (самовозрождение Bionic),
+            # отдаём кэш — все модели ○ (на диске).
+            merged = _lms_v0_catalog_entries(
+                _load_lms_models_cache(), force_unloaded=True
+            )
+            if not merged:
+                disk_error = (
+                    "движок выключен, кэш дисковых моделей пуст — запустите "
+                    "движок и обновите каталог"
+                )
     elif engine_kind == "basalt":
         disk_items = await run_in_threadpool(_basalt_disk_models)
-    merged = _merge_model_catalog(loaded_items, disk_items)
+        merged = _merge_model_catalog(loaded_items, disk_items)
+    else:
+        merged = _merge_model_catalog(loaded_items, [])
     return {
         "engine": engine_kind or None,
         "baseUrl": effective_url,
@@ -1285,11 +1442,20 @@ async def models_unload(payload: ModelUnloadBody, request: Request) -> dict[str,
             "или порт 1234 (LM Studio) / 8080 (Basalt)",
         )
     if engine_kind == "lmstudio":
+        if not await _probe_models_endpoint(base_url):
+            # Движок выключен: lms CLI сам поднял бы сервис (Bionic
+            # «воскрешается»), а выгружать из памяти нечего.
+            return {
+                "ok": True,
+                "engine": "lmstudio",
+                "wasRunning": False,
+                "unloaded": True,
+            }
         try:
             await run_in_threadpool(_lms_cli, ["unload", "--all"], 30.0)
         except LLMError as exc:
             raise HTTPException(exc.status_code, exc.message) from exc
-        return {"ok": True, "engine": "lmstudio", "unloaded": True}
+        return {"ok": True, "engine": "lmstudio", "wasRunning": True, "unloaded": True}
     status = await run_in_threadpool(_engine_stop_sequence, "basalt.exe", "", 10.0)
     return {
         "ok": bool(status["stopped"]),
