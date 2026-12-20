@@ -292,6 +292,10 @@ class EngineStartBody(BaseModel):
     # перед запуском нового; например, для LM Studio — lms unload --all).
     stopCommand: str = ""
     processName: str = ""
+    # Подсказка типа движка с фронтенда ("lmstudio" | "basalt"): для LM Studio
+    # включаем расширенный stop (lms unload/server stop + taskkill всех
+    # процессов семейства); если пуста — определяем по baseUrl/processName.
+    engine: str = ""
 
 
 class EngineStopBody(BaseModel):
@@ -301,6 +305,10 @@ class EngineStopBody(BaseModel):
     # taskkill; если пуста или процесс всё ещё висит — добиваем processName.
     stopCommand: str = ""
     processName: str = ""
+    # Подсказка типа движка ("lmstudio" | "basalt") + baseUrl пресета: для
+    # семейства LM Studio/Bionic — расширенный stop (см. _lmstudio_full_stop).
+    baseUrl: str = ""
+    engine: str = ""
 
 
 def _require_engine_auth(request: Request) -> None:
@@ -445,6 +453,69 @@ def _engine_stop_sequence(
     }
 
 
+# Все процессы семейства LM Studio / Bionic: GUI («LM Studio.exe» или
+# ребрендинговый «bionic.exe») плюс служебный lms.exe (server host).
+_LMS_FAMILY_PROCESS_NAMES = ("LM Studio.exe", "bionic.exe", "lms.exe")
+
+
+def _is_lmstudio_target(process_name: str, base_url: str, engine: str) -> bool:
+    """Относится ли цель остановки к семейству LM Studio/Bionic: явная
+    подсказка engine, порт 1234 в baseUrl или processName из списка
+    семейства."""
+    if _detect_engine_kind(base_url, engine) == "lmstudio":
+        return True
+    return str(process_name or "").strip().casefold() in {
+        name.casefold() for name in _LMS_FAMILY_PROCESS_NAMES
+    }
+
+
+def _lmstudio_full_stop(stop_command: str = "", kill_wait_s: float = 10.0) -> dict[str, Any]:
+    """Расширенная остановка семейства LM Studio/Bionic (блокирующая):
+    1. stopCommand пресета (если задан — например, «lms unload --all»);
+    2. <lms> unload --all и <lms> server stop — полный путь к lms.exe через
+       _find_lms_exe (команды не зависят от PATH серверного процесса);
+    3. taskkill /F /T /IM для ВСЕХ: «LM Studio.exe», «bionic.exe», «lms.exe»
+       + ожидание исчезновения процессов (GPU/память реально освобождены).
+    Возвращает тот же формат, что _engine_stop_sequence:
+    {"wasRunning", "stopped", "killed", "stopCommandDone"}."""
+    was_running = any(_tasklist_running(name) for name in _LMS_FAMILY_PROCESS_NAMES)
+    stop_command_done = _run_stop_command(stop_command) if stop_command else False
+    lms_commands_done = False
+    try:
+        lms_exe = _find_lms_exe()
+    except LLMError:
+        lms_exe = None
+    if lms_exe:
+        for lms_args in (["unload", "--all"], ["server", "stop"]):
+            try:
+                subprocess.run(
+                    [str(lms_exe), *lms_args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                lms_commands_done = True
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+    killed = False
+    stopped = True
+    for name in _LMS_FAMILY_PROCESS_NAMES:
+        if _tasklist_running(name):
+            _kill_process_tree(name)
+            killed = True
+            if not _wait_process_gone(name, kill_wait_s):
+                stopped = False
+    return {
+        "wasRunning": was_running,
+        "stopped": stopped,
+        "killed": killed,
+        "stopCommandDone": stop_command_done or lms_commands_done,
+    }
+
+
 def _spawn_engine_console(command: str) -> None:
     """Запускает движок в НОВОМ окне консоли (CREATE_NEW_CONSOLE): процесс
     переживает и закрытие LAS, и перезапуск сервера. stdout/stderr НЕ
@@ -503,11 +574,12 @@ async def _wait_engine_ready(base_url: str) -> dict[str, Any]:
 @router.post("/settings/engine/start")
 async def engine_start(payload: EngineStartBody, request: Request) -> dict[str, Any]:
     """Запускает локальный движок: перед запуском сначала освобождаем ресурсы —
-    выполняем stopCommand пресета (мягкая остановка, 10 с), затем если
-    processName всё ещё висит (например, обычный Basalt перед Uncensored),
-    добиваем его taskkill /F /T /IM; после этого стартуем startCommand в новом
-    окне консоли (живые логи tok/s — прямо в это окно) и ждём готовности
-    /v1/models (до 25 с)."""
+    для семейства LM Studio/Bionic выполняем расширенный stop (lms unload --all
+    + lms server stop, затем taskkill всех «LM Studio.exe»/«bionic.exe»/
+    «lms.exe»); для прочих движков — stopCommand пресета (мягкая остановка,
+    10 с) и taskkill по processName, если процесс ещё висит; после этого
+    стартуем startCommand в новом окне консоли (живые логи tok/s — прямо в это
+    окно) и ждём готовности /v1/models (до 25 с)."""
     _require_engine_auth(request)
     command = (payload.startCommand or "").strip()
     if not command:
@@ -522,16 +594,24 @@ async def engine_start(payload: EngineStartBody, request: Request) -> dict[str, 
     except LLMError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    lmstudio_target = _is_lmstudio_target(process_name, base_url, payload.engine or "")
     stopped_previous = False
-    if process_name or stop_command:
-        status = await run_in_threadpool(
-            _engine_stop_sequence, process_name, stop_command, 8.0
-        )
-        stopped_previous = status["wasRunning"] and status["stopped"]
-        if process_name and not status["stopped"]:
-            raise HTTPException(
-                500, f"Не удалось остановить {process_name} перед запуском нового движка"
+    if lmstudio_target or process_name or stop_command:
+        if lmstudio_target:
+            status = await run_in_threadpool(
+                _lmstudio_full_stop, stop_command, 8.0
             )
+        else:
+            status = await run_in_threadpool(
+                _engine_stop_sequence, process_name, stop_command, 8.0
+            )
+        stopped_previous = status["wasRunning"] and status["stopped"]
+        target_name = process_name or "прошлый движок LM Studio/Bionic"
+        if lmstudio_target or process_name:
+            if not status["stopped"]:
+                raise HTTPException(
+                    500, f"Не удалось остановить {target_name} перед запуском нового движка"
+                )
     await run_in_threadpool(_spawn_engine_console, command)
     readiness = await _wait_engine_ready(base_url)
     return {
@@ -545,22 +625,27 @@ async def engine_start(payload: EngineStartBody, request: Request) -> dict[str, 
 
 @router.post("/settings/engine/stop")
 async def engine_stop(payload: EngineStopBody, request: Request) -> dict[str, Any]:
-    """Останавливает локальный движок гибко: если в пресете задан stopCommand
-    (например, для LM Studio — «lms unload --all»), сначала выполняем его
-    (таймаут 10 с) — мягкая выгрузка без убийства GUI; затем если processName
-    задан и процесс всё ещё висит, добиваем его taskkill /F /T /IM и
-    проверяем по tasklist, что процесс реально исчез (статус освобождения
-    ресурсов GPU/память)."""
+    """Останавливает локальный движок гибко. Для семейства LM Studio/Bionic
+    (подсказка engine, порт 1234 или processName из списка семейства):
+    сначала stopCommand пресета + <lms> unload --all + <lms> server stop
+    (полный путь к lms.exe), затем taskkill /F /T /IM для ВСЕХ процессов
+    «LM Studio.exe», «bionic.exe», «lms.exe» с проверкой по tasklist.
+    Для прочих движков — stopCommand (таймаут 10 с) и taskkill по
+    processName, если процесс всё ещё висит."""
     _require_engine_auth(request)
     process_name = _sanitize_process_name(payload.processName or "")
     stop_command = (payload.stopCommand or "").strip()
-    if not process_name and not stop_command:
+    base_url = (payload.baseUrl or "").strip()
+    if not process_name and not stop_command and not (payload.engine or "").strip():
         raise HTTPException(
             400,
             "Для пресета не задано ни имя процесса (processName), "
             "ни команда остановки (stopCommand)",
         )
-    status = await run_in_threadpool(_engine_stop_sequence, process_name, stop_command)
+    if _is_lmstudio_target(process_name, base_url, payload.engine or ""):
+        status = await run_in_threadpool(_lmstudio_full_stop, stop_command)
+    else:
+        status = await run_in_threadpool(_engine_stop_sequence, process_name, stop_command)
     if not status["wasRunning"]:
         return {
             "ok": True,
@@ -654,16 +739,100 @@ def _url_port(base_url: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+# ─── Поиск lms.exe (LM Studio / Bionic) ─────────────────────────────────────
+# lms.exe не всегда в PATH серверного процесса: ищем по трём источникам
+# (PATH → стандартный ~/.lmstudio/bin → вывод из пути запущенных процессов
+# Bionic.exe / LM Studio.exe) и кэшируем первый найденный бинарник.
+
+_LMS_EXE_CACHE: Path | None = None
+
+
+def _running_process_paths(process_names: tuple[str, ...]) -> list[Path]:
+    """Пути исполняемых файлов запущенных процессов (PowerShell CIM; только
+    Windows). Пустой список, если processes нет или запрос не отработал."""
+    if os.name != "nt" or not process_names:
+        return []
+    names = " OR ".join(f"Name='{name}'" for name in process_names)
+    script = (
+        "Get-CimInstance Win32_Process "
+        f'-Filter "{names}" | ForEach-Object {{ $_.ExecutablePath }}'
+    )
+    try:
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    paths: list[Path] = []
+    for line in (result.stdout or "").splitlines():
+        candidate = line.strip()
+        if candidate and Path(candidate).is_file():
+            paths.append(Path(candidate))
+    return paths
+
+
+def _find_lms_exe() -> Path:
+    """Полный путь к lms.exe. Ищем: (1) PATH (shutil.which), (2) стандартное
+    размещение %USERPROFILE%\\.lmstudio\\bin\\lms.exe, (3) внутри каталога
+    запущенных процессов Bionic.exe / «LM Studio.exe» (Bionic кладёт CLI в
+    resources\\app\\.webpack-bionic\\). Первый существующий файл кэшируется;
+    если ничего не найдено — LLMError 500."""
+    global _LMS_EXE_CACHE
+    if _LMS_EXE_CACHE is not None and _LMS_EXE_CACHE.is_file():
+        return _LMS_EXE_CACHE
+    candidates: list[Path] = []
+    for exe in ("lms", "lms.exe"):
+        found = shutil.which(exe)
+        if found:
+            candidates.append(Path(found))
+    candidates.append(Path.home() / ".lmstudio" / "bin" / "lms.exe")
+    for process_path in _running_process_paths(("bionic.exe", "LM Studio.exe")):
+        directory = process_path.parent
+        candidates.extend(
+            [
+                directory / "resources" / "app" / ".webpack-bionic" / "lms.exe",
+                directory / "resources" / "app" / ".webpack" / "lms.exe",
+                directory / "resources" / "cli" / "lms.exe",
+                directory / "lms.exe",
+            ]
+        )
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if candidate.is_file():
+                _LMS_EXE_CACHE = candidate
+                return candidate
+        except OSError:
+            continue
+    raise LLMError(
+        "lms CLI не найден: установите LM Studio/Bionic, добавьте lms.exe в PATH "
+        "или проверьте %USERPROFILE%\\.lmstudio\\bin\\lms.exe",
+        500,
+    )
+
+
 def _lms_cli(args: list[str], timeout_s: float = 20.0) -> subprocess.CompletedProcess:
     """Запускает lms CLI (list-форма, без shell — безопасно для аргументов).
-    Путь к lms.exe резолвится через shutil.which; окно консоли не показываем
+    Путь к lms.exe резолвится через _find_lms_exe (PATH / ~/.lmstudio/bin /
+    каталог запущенного Bionic/LM Studio); окно консоли не показываем
     (CREATE_NO_WINDOW): команда короткая и служебная."""
-    lms_path = shutil.which("lms")
-    if not lms_path:
-        raise LLMError(
-            "lms CLI не найден: установите LM Studio или добавьте её bin в PATH",
-            500,
-        )
+    lms_path = str(_find_lms_exe())
     try:
         return subprocess.run(
             [lms_path, *args],
@@ -685,10 +854,12 @@ def _lms_cli(args: list[str], timeout_s: float = 20.0) -> subprocess.CompletedPr
 
 def _lms_ls_disk_models() -> list[dict[str, Any]]:
     """Чат-модели, установленные на диске в LM Studio («lms ls --json»,
-    таймаут 5 с, без окна консоли). Исключаем type != "llm" и записи с
-    не-чат маркерами в modelKey/path (embed, bge-, nomic-embed, e5-, minilm,
-    whisper, faster-whisper, audio, tts, asr, rerank, mmproj)."""
-    result = _lms_cli(["ls", "--json"], timeout_s=5.0)
+    таймаут 10 с — первому запуску CLI нужно время, без окна консоли; команда
+    читает диск и работает даже при выключенном сервере на порту 1234).
+    Исключаем type != "llm" и записи с не-чат маркерами в modelKey/path
+    (embed, bge-, nomic-embed, e5-, minilm, whisper, faster-whisper, audio,
+    tts, asr, rerank, mmproj)."""
+    result = _lms_cli(["ls", "--json"], timeout_s=10.0)
     stdout = (result.stdout or "").strip()
     if result.returncode != 0 or not stdout:
         detail = (result.stderr or "").strip()[:300]

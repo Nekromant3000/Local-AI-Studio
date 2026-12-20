@@ -355,6 +355,10 @@ export const api = {
     startCommand: string;
     stopCommand?: string;
     processName?: string;
+    /** Подсказка типа движка ("lmstudio" | "basalt"): для LM Studio/Bionic
+     *  предзапуск использует расширенный stop (lms unload/server stop +
+     *  taskkill всех процессов семейства). */
+    engine?: string;
   }): Promise<EngineActionResult> {
     return request(`/settings/engine/start`, {
       method: "POST",
@@ -366,10 +370,15 @@ export const api = {
    *  «lms unload --all») — сначала выполняет его (таймаут 10 с), затем если
    *  processName задан и процесс всё ещё висит, добивает его taskkill
    *  /F /T /IM + проверка по tasklist, что процесс реально исчез (статус
-   *  освобождения ресурсов). */
+   *  освобождения ресурсов). Для семейства LM Studio/Bionic (engine-подсказка,
+   *  baseUrl с портом 1234 или processName из семейства): lms unload --all +
+   *  lms server stop (полный путь к lms.exe), затем taskkill для ВСЕХ
+   *  «LM Studio.exe», «bionic.exe», «lms.exe». */
   stopEngine(payload: {
     processName?: string;
     stopCommand?: string;
+    baseUrl?: string;
+    engine?: string;
   }): Promise<EngineActionResult> {
     return request(`/settings/engine/stop`, {
       method: "POST",

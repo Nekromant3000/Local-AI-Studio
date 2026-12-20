@@ -63,21 +63,17 @@ interface EnginePreset {
   processName?: string;
 }
 
+// Единый встроенный пресет Basalt: запуск всегда через start_basalt.bat;
+// для uncensored/Abliterated-моделей кнопка «⬇ Загрузить» сама поднимает
+// движок через start_basalt_uncensored.bat (backend _basalt_load_model),
+// отдельного пресета «Basalt (Без цензуры)» больше нет.
 const BUILTIN_PRESETS: EnginePreset[] = [
   {
     id: "basalt",
-    label: "Basalt (Обычный)",
+    label: "Basalt",
     baseUrl: "http://localhost:8080/v1",
     apiKey: "basalt-local",
     startCommand: "C:\\Tools\\Basalt\\start_basalt.bat",
-    processName: "basalt.exe",
-  },
-  {
-    id: "basalt-uncensored",
-    label: "Basalt (Без цензуры)",
-    baseUrl: "http://localhost:8080/v1",
-    apiKey: "basalt-local",
-    startCommand: "C:\\Tools\\Basalt\\start_basalt_uncensored.bat",
     processName: "basalt.exe",
   },
   {
@@ -189,6 +185,73 @@ function persistCustomEnginePresets(presets: EnginePreset[]) {
     // localStorage может быть недоступен (приватный режим) — не роняем панель.
   }
 }
+
+// ─── Миграция устаревших дублей Basalt-пресетов ─────────────────────────────
+// Раньше было два встроенных пресета («Basalt (Обычный)» и
+// «Basalt (Без цензуры)»); теперь оставлен один «Basalt» (uncensored/Abliterated
+// поднимается кнопкой «⬇ Загрузить» через start_basalt_uncensored.bat).
+// При загрузке приложения чистим старый кэш localStorage: дубли и overrides
+// удалённых id («basalt-uncensored») исчезают, единый «Basalt» остаётся.
+const LEGACY_BASEALT_PRESET_IDS = new Set([
+  "basalt-uncensored",
+  "basalt-normal",
+  "basalt-censored",
+]);
+const LEGACY_BASEALT_LABELS = new Set([
+  "basalt (обычный)",
+  "basalt (без цензуры)",
+  "basalt uncensored",
+]);
+
+function migrateEnginePresetStorage() {
+  try {
+    // 1. Пользовательские пресеты: выбрасываем записи, дублирующие удалённые
+    //    встроенные Basalt-пресеты (по id или по старому названию).
+    const raw = window.localStorage.getItem(ENGINE_PRESETS_STORAGE_KEY);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed.filter((item) => {
+          if (!item || typeof item !== "object") return true;
+          const record = item as Record<string, unknown>;
+          const id = String(record.id ?? "").trim().toLowerCase();
+          const label = String(record.label ?? "").trim().toLowerCase();
+          return !LEGACY_BASEALT_PRESET_IDS.has(id) && !LEGACY_BASEALT_LABELS.has(label);
+        });
+        if (cleaned.length !== parsed.length) {
+          window.localStorage.setItem(ENGINE_PRESETS_STORAGE_KEY, JSON.stringify(cleaned));
+        }
+      }
+    }
+    // 2. Overrides: удаляем записи удалённых встроенных пресетов; для
+    //    «basalt» (единый пресет) пользовательские правки сохраняем.
+    const rawOverrides = window.localStorage.getItem(ENGINE_PRESET_OVERRIDES_STORAGE_KEY);
+    if (rawOverrides) {
+      const parsedOverrides: unknown = JSON.parse(rawOverrides);
+      if (parsedOverrides && typeof parsedOverrides === "object" && !Array.isArray(parsedOverrides)) {
+        const record = parsedOverrides as Record<string, unknown>;
+        let changed = false;
+        for (const legacyId of LEGACY_BASEALT_PRESET_IDS) {
+          if (legacyId in record) {
+            delete record[legacyId];
+            changed = true;
+          }
+        }
+        if (changed) {
+          window.localStorage.setItem(
+            ENGINE_PRESET_OVERRIDES_STORAGE_KEY,
+            JSON.stringify(record),
+          );
+        }
+      }
+    }
+  } catch {
+    // localStorage недоступен или кэш повреждён — работаем с чистого листа.
+  }
+}
+
+// Миграция — до инициализации состояние пресетов (useState initializers ниже).
+migrateEnginePresetStorage();
 
 // 127.0.0.1 и localhost для подсветки активного пресета — один и тот же адрес.
 function normalizeUrlForCompare(value: string): string {
@@ -387,8 +450,8 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [customEnginePresets, setCustomEnginePresets] = useState<EnginePreset[]>(loadCustomEnginePresets);
   const [presetOverrides, setPresetOverrides] = useState<EnginePresetOverrides>(loadEnginePresetOverrides);
   const [opencodeSyncing, setOpencodeSyncing] = useState(false);
-  // Выбранный в селекте пресет — по id: оба Basalt-пресета делят один URL,
-  // поэтому для управления движком (старт/стоп) одного URL-совпадения мало.
+  // Выбранный в селекте пресет — по id: для управления движком (старт/стоп)
+  // одного URL-совпадения мало (несколько пресетов могут делить один URL).
   const [enginePresetId, setEnginePresetId] = useState<string | null>(null);
   // Редактор пресета движка (создание / правка): команды запуска/остановки и
   // процесс — для любого пресета; название/URL/ключ — только для своих.
@@ -988,7 +1051,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     return allEnginePresets.find((preset) => normalizeUrlForCompare(preset.baseUrl) === norm) ?? null;
   }, [allEnginePresets, settings.baseUrl]);
   // Пресет, которым управляем (▶/⏹ и редактор): явно выбранный в селекте —
-  // приоритетнее URL-совпадения (оба Basalt-пресета делят один URL).
+  // приоритетнее URL-совпадения (разные пресеты могут делить один URL).
   const controlEnginePreset = useMemo(() => {
     if (enginePresetId) {
       const selected = allEnginePresets.find((item) => item.id === enginePresetId);
@@ -1027,12 +1090,29 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       const result = await api.getModelCatalog(url, hint || undefined);
       setCatalog(result.models);
       setCatalogError(result.diskError ?? null);
+      syncModelSelectionWithCatalog(result.models);
     } catch (error) {
       setCatalog(null);
       setCatalogError(extractErrorMessage(error));
     } finally {
       setCatalogLoading(false);
     }
+  };
+
+  // Автовыбор модели при обновлении каталога: если текущая settings.model
+  // отсутствует в новом каталоге (смена пресета/движка, перезапуск, загрузка
+  // другой модели) — переключаемся на первую доступную: в приоритете модели,
+  // уже загруженные в память (loaded=true), иначе — первая из каталога (в
+  // сводном каталоге «в памяти» идут первыми). Ручной ввод ID не трогаем.
+  const syncModelSelectionWithCatalog = (items: CatalogModel[]) => {
+    if (modelManual || !items.length) return;
+    const current = settings.model.trim();
+    if (current && items.some((item) => item.id === current)) return;
+    const preferred = items.find((item) => item.loaded) ?? items[0];
+    if (!preferred || preferred.id === current) return;
+    setModelDraft(preferred.id);
+    updateLocalApi({ model: preferred.id });
+    setNotice(`Модель переключена на ${preferred.id} (предыдущая недоступна у этого движка)`);
   };
 
   // Каталог перезагружается при смене Base URL / управляемого пресета и после
@@ -1203,6 +1283,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
         startCommand: command,
         stopCommand: (preset.stopCommand ?? "").trim() || undefined,
         processName: (preset.processName ?? "").trim() || undefined,
+        engine: engineHintFor(preset) || undefined,
       });
       if (result.ready) {
         setEngineStatus({
@@ -1252,6 +1333,8 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       const result = await api.stopEngine({
         processName: processName || undefined,
         stopCommand: stopCommand || undefined,
+        baseUrl: preset.baseUrl,
+        engine: engineHintFor(preset) || undefined,
       });
       if (!result.wasRunning) {
         setEngineStatus({
