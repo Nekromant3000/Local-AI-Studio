@@ -70,6 +70,10 @@ export interface EngineActionResult {
   /** stop: процесс остановлен / ресурсы (GPU, память) освобождены. */
   stopped?: boolean;
   resourcesReleased?: boolean;
+  /** stop: команда остановки (stopCommand) выполнена за отведённый таймаут. */
+  stopCommandDone?: boolean;
+  /** stop: потребовался принудительный taskkill (процесс висел после stopCommand). */
+  killed?: boolean;
 }
 
 const API_BASE = "/api";
@@ -300,15 +304,18 @@ export const api = {
 
   // ─── Удалённое управление локальным движком (старт/стоп процессов) ────────
   // Пресеты движков живут во фронтенде (localStorage); бэкенд получает
-  // startCommand/processName/base_url в теле запроса. Оба эндпоинта под
-  // PIN-защитой: 401 PIN_REQUIRED без входа.
+  // startCommand/stopCommand/processName/baseUrl в теле запроса. Оба
+  // эндпоинта под PIN-защитой: 401 PIN_REQUIRED без входа.
 
-  /** Запускает движок: если processName уже работает — сначала останавливает,
-   *  затем стартует startCommand в новом окне консоли (переживает перезапуск
-   *  сервера) и ждёт готовности /v1/models до 25 секунд. */
+  /** Запускает движок: сначала мягко останавливает предыдущее (stopCommand,
+   *  затем taskkill по processName, если процесс ещё висит), затем стартует
+   *  startCommand в новом окне консоли — живые логи (tok/s, прогресс загрузки)
+   *  пишутся прямо в это окно; процесс переживает перезапуск сервера — и ждёт
+   *  готовности /v1/models до 25 секунд. */
   startEngine(payload: {
     baseUrl: string;
     startCommand: string;
+    stopCommand?: string;
     processName?: string;
   }): Promise<EngineActionResult> {
     return request(`/settings/engine/start`, {
@@ -317,9 +324,15 @@ export const api = {
     });
   },
 
-  /** Останавливает движок: taskkill /F /T /IM <processName> + проверка по
-   *  tasklist, что процесс реально исчез (статус освобождения ресурсов). */
-  stopEngine(payload: { processName: string }): Promise<EngineActionResult> {
+  /** Останавливает движок гибко: если задан stopCommand (например, LM Studio:
+   *  «lms unload --all») — сначала выполняет его (таймаут 10 с), затем если
+   *  processName задан и процесс всё ещё висит, добивает его taskkill
+   *  /F /T /IM + проверка по tasklist, что процесс реально исчез (статус
+   *  освобождения ресурсов). */
+  stopEngine(payload: {
+    processName?: string;
+    stopCommand?: string;
+  }): Promise<EngineActionResult> {
     return request(`/settings/engine/stop`, {
       method: "POST",
       body: JSON.stringify(payload),

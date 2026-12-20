@@ -48,14 +48,17 @@ interface RightPanelProps {
 }
 
 /** Пресет движка локального API: встроенный или пользовательский.
- *  startCommand/processName — для удалённого запуска/остановки процесса
- *  движка (backend/app/routers/system.py :: /api/settings/engine/*). */
+ *  startCommand/stopCommand/processName — для удалённого запуска/остановки
+ *  процесса движка (backend/app/routers/system.py :: /api/settings/engine/*).
+ *  stopCommand — мягкая CLI-остановка (например, LM Studio: lms unload --all),
+ *  выполняется ПЕРЕД принудительным taskkill по processName. */
 interface EnginePreset {
   id: string;
   label: string;
   baseUrl: string;
   apiKey?: string;
   startCommand?: string;
+  stopCommand?: string;
   processName?: string;
 }
 
@@ -80,6 +83,8 @@ const BUILTIN_PRESETS: EnginePreset[] = [
     id: "lmstudio",
     label: "LM Studio",
     baseUrl: "http://localhost:1234/v1",
+    startCommand: "lms server start --port 1234",
+    stopCommand: "lms unload --all",
     processName: "LM Studio.exe",
   },
   {
@@ -94,12 +99,16 @@ const BUILTIN_PRESETS: EnginePreset[] = [
 // это чисто UI-удобство, бэкенд о них ничего не знает).
 const ENGINE_PRESETS_STORAGE_KEY = "las-engine-presets";
 
-// Правки встроенных пресетов (команда запуска / имя процесса) храним как
-// overrides поверх BUILTIN_PRESETS — исходный список в коде не меняем.
+// Правки встроенных пресетов (команда запуска / команда остановки / имя
+// процесса) храним как overrides поверх BUILTIN_PRESETS — исходный список
+// в коде не меняем.
 const ENGINE_PRESET_OVERRIDES_STORAGE_KEY = "las-engine-preset-overrides";
 
 type EnginePresetOverride = Partial<
-  Pick<EnginePreset, "label" | "baseUrl" | "apiKey" | "startCommand" | "processName">
+  Pick<
+    EnginePreset,
+    "label" | "baseUrl" | "apiKey" | "startCommand" | "stopCommand" | "processName"
+  >
 >;
 type EnginePresetOverrides = Record<string, EnginePresetOverride>;
 
@@ -145,6 +154,10 @@ function loadCustomEnginePresets(): EnginePreset[] {
           typeof item.startCommand === "string" && item.startCommand
             ? item.startCommand
             : undefined,
+        stopCommand:
+          typeof item.stopCommand === "string" && item.stopCommand
+            ? item.stopCommand
+            : undefined,
         processName:
           typeof item.processName === "string" && item.processName
             ? item.processName
@@ -160,12 +173,13 @@ function persistCustomEnginePresets(presets: EnginePreset[]) {
     window.localStorage.setItem(
       ENGINE_PRESETS_STORAGE_KEY,
       JSON.stringify(
-        presets.map(({ id, label, baseUrl, apiKey, startCommand, processName }) => ({
+        presets.map(({ id, label, baseUrl, apiKey, startCommand, stopCommand, processName }) => ({
           id,
           label,
           baseUrl,
           apiKey: apiKey ?? "",
           startCommand: startCommand ?? "",
+          stopCommand: stopCommand ?? "",
           processName: processName ?? "",
         })),
       ),
@@ -375,8 +389,8 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   // Выбранный в селекте пресет — по id: оба Basalt-пресета делят один URL,
   // поэтому для управления движком (старт/стоп) одного URL-совпадения мало.
   const [enginePresetId, setEnginePresetId] = useState<string | null>(null);
-  // Редактор пресета движка (создание / правка): команда запуска и процесс —
-  // для любого пресета; название/URL/ключ — только для пользовательских.
+  // Редактор пресета движка (создание / правка): команды запуска/остановки и
+  // процесс — для любого пресета; название/URL/ключ — только для своих.
   const [presetModal, setPresetModal] = useState<{
     mode: "create" | "edit";
     presetId: string | null;
@@ -385,6 +399,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     baseUrl: string;
     apiKey: string;
     startCommand: string;
+    stopCommand: string;
     processName: string;
   } | null>(null);
   // Удалённый старт/стоп движка (▶/⏹): состояние кнопок + строка статуса.
@@ -941,7 +956,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   };
 
   // Встроенные пресеты с учётом пользовательских правок (overrides):
-  // команда запуска / имя процесса редактируются для ЛЮБОГО пресета.
+  // команды запуска/остановки и имя процесса редактируются для ЛЮБОГО пресета.
   const mergedBuiltinPresets = useMemo<EnginePreset[]>(
     () =>
       BUILTIN_PRESETS.map((preset) => {
@@ -986,7 +1001,8 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   };
 
   // «+ Пресет»: полноценный редактор вместо window.prompt — название, URL,
-  // ключ, команда запуска и имя процесса (последние два — для ▶/⏹ управления).
+  // ключ, команда запуска, команда остановки и имя процесса (последние три —
+  // для ▶/⏹ управления).
   const openCreatePresetModal = () => {
     const url = baseUrl.trim();
     if (!url) {
@@ -1002,6 +1018,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       // Ключом считаем то, что введено в поле API Key на момент создания.
       apiKey: keyDraft.trim(),
       startCommand: "",
+      stopCommand: "",
       processName: "",
     });
   };
@@ -1016,6 +1033,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       baseUrl: preset.baseUrl,
       apiKey: preset.apiKey ?? "",
       startCommand: preset.startCommand ?? "",
+      stopCommand: preset.stopCommand ?? "",
       processName: preset.processName ?? "",
     });
   };
@@ -1026,6 +1044,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     const label = draft.label.trim();
     const url = draft.baseUrl.trim();
     const startCommand = draft.startCommand.trim();
+    const stopCommand = draft.stopCommand.trim();
     const processName = draft.processName.trim();
     if (draft.mode === "create") {
       if (!label || !url) {
@@ -1038,6 +1057,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
         baseUrl: url,
         apiKey: draft.apiKey.trim() || undefined,
         startCommand: startCommand || undefined,
+        stopCommand: stopCommand || undefined,
         processName: processName || undefined,
       };
       const next = [...customEnginePresets, preset];
@@ -1050,11 +1070,15 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       // название/URL/ключ встроенных пресетов не редактируются.
       const next: EnginePresetOverrides = {
         ...presetOverrides,
-        [draft.presetId]: { startCommand: startCommand || undefined, processName: processName || undefined },
+        [draft.presetId]: {
+          startCommand: startCommand || undefined,
+          stopCommand: stopCommand || undefined,
+          processName: processName || undefined,
+        },
       };
       setPresetOverrides(next);
       persistEnginePresetOverrides(next);
-      setNotice(`Пресет «${label}» обновлён: команда запуска и процесс сохранены`);
+      setNotice(`Пресет «${label}» обновлён: команды запуска/остановки и процесс сохранены`);
     } else if (draft.presetId) {
       const next = customEnginePresets.map((item) =>
         item.id === draft.presetId
@@ -1064,6 +1088,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               baseUrl: url || item.baseUrl,
               apiKey: draft.apiKey.trim() || undefined,
               startCommand: startCommand || undefined,
+              stopCommand: stopCommand || undefined,
               processName: processName || undefined,
             }
           : item,
@@ -1106,6 +1131,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       const result = await api.startEngine({
         baseUrl: preset.baseUrl,
         startCommand: command,
+        stopCommand: (preset.stopCommand ?? "").trim() || undefined,
         processName: (preset.processName ?? "").trim() || undefined,
       });
       if (result.ready) {
@@ -1134,19 +1160,33 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     const preset = controlEnginePreset;
     if (!preset || engineAction !== "idle") return;
     const processName = (preset.processName ?? "").trim();
-    if (!processName) {
+    const stopCommand = (preset.stopCommand ?? "").trim();
+    if (!processName && !stopCommand) {
       setEngineStatus({
         kind: "warn",
-        text: `У пресета «${preset.label}» не задано имя процесса — заполните его в редакторе (карандаш)`,
+        text: `У пресета «${preset.label}» не заданы ни процесс, ни команда остановки — заполните их в редакторе (карандаш)`,
       });
       return;
     }
     setEngineAction("stopping");
-    setEngineStatus({ kind: "info", text: `Останавливаю ${processName}…` });
+    setEngineStatus({
+      kind: "info",
+      text: stopCommand
+        ? `Останавливаю ${processName || preset.label}: сначала команда остановки, затем процесс…`
+        : `Останавливаю ${processName}…`,
+    });
     try {
-      const result = await api.stopEngine({ processName });
+      const result = await api.stopEngine({
+        processName: processName || undefined,
+        stopCommand: stopCommand || undefined,
+      });
       if (!result.wasRunning) {
-        setEngineStatus({ kind: "info", text: `${processName} не был запущен — останавливать нечего` });
+        setEngineStatus({
+          kind: "info",
+          text: result.stopCommandDone
+            ? `${processName || preset.label} не был запущен — команда остановки выполнена`
+            : `${processName || preset.label} не был запущен — останавливать нечего`,
+        });
       } else if (result.resourcesReleased) {
         setEngineStatus({ kind: "ok", text: `${processName} остановлен, ресурсы освобождены` });
       } else {
@@ -1541,7 +1581,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   type="button"
                   className="btn h-[30px] flex-none px-2 text-[10px]"
                   onClick={openCreatePresetModal}
-                  title="Новый пресет движка: название, Base URL, ключ, команда запуска и имя процесса"
+                  title="Новый пресет движка: название, Base URL, ключ, команды запуска/остановки и имя процесса"
                 >
                   <Plus size={10} />
                   Пресет
@@ -1551,7 +1591,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   className="icon-btn h-[30px] w-[30px] flex-none"
                   onClick={() => controlEnginePreset && openEditPresetModal(controlEnginePreset)}
                   disabled={!controlEnginePreset}
-                  title="Редактировать выбранный пресет: команда запуска и процесс — для любого; для своих — также название/URL/ключ"
+                  title="Редактировать выбранный пресет: команды запуска/остановки и процесс — для любого; для своих — также название/URL/ключ"
                 >
                   <Pencil size={11} />
                 </button>
@@ -1566,7 +1606,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   disabled={!controlEnginePreset || engineAction !== "idle"}
                   title={
                     controlEnginePreset
-                      ? "Остановит предыдущий процесс того же exe, запустит команду пресета в новом окне консоли (переживёт перезапуск LAS) и подождёт готовности /v1/models до 25 с"
+                      ? "Сначала мягко остановит предыдущее (stopCommand, затем taskkill при необходимости), запустит команду пресета в новом окне консоли с живыми логами (переживёт перезапуск LAS) и подождёт готовности /v1/models до 25 с"
                       : "Сначала выберите пресет движка"
                   }
                 >
@@ -1584,7 +1624,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   disabled={!controlEnginePreset || engineAction !== "idle"}
                   title={
                     controlEnginePreset
-                      ? "Остановит процесс пресета (taskkill /F /T /IM) и проверит, что ресурсы (GPU/память) реально освобождены"
+                      ? "Сначала выполнит команду остановки пресета (если задана, 10 с), затем при необходимости добьёт процесс taskkill /F /T /IM и проверит, что ресурсы (GPU/память) реально освобождены"
                       : "Сначала выберите пресет движка"
                   }
                 >
@@ -2775,15 +2815,15 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       </Modal>
 
       {/* Редактор пресета движка: создание («+ Пресет») и правка (карандаш).
-          Команда запуска / имя процесса — для ЛЮБОГО пресета (▶/⏹ удалённый
-          старт/стоп); название/URL/ключ — только у своих, у встроенных они
-          фиксированы в коде. */}
+          Команда запуска / команда остановки / имя процесса — для ЛЮБОГО
+          пресета (▶/⏹ удалённый старт/стоп); название/URL/ключ — только у
+          своих, у встроенных они фиксированы в коде. */}
       <Modal
         open={Boolean(presetModal)}
         onClose={() => setPresetModal(null)}
         icon={<Cpu size={16} />}
         title={presetModal?.mode === "edit" ? "Пресет движка" : "Новый пресет движка"}
-        subtitle="Команда запуска и имя процесса нужны кнопкам ▶/⏹ — запуск и остановка движка с ноутбука или телефона"
+        subtitle="Команды запуска/остановки и имя процесса нужны кнопкам ▶/⏹ — запуск и остановка движка с ноутбука или телефона"
         size="sm"
         footer={
           <>
@@ -2873,12 +2913,35 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                     value ? { ...value, startCommand: event.target.value } : value,
                   )
                 }
-                placeholder="C:\Tools\Basalt\start_basalt.bat или launch.cmd"
+                placeholder="C:\Tools\Basalt\start_basalt.bat или lms server start --port 1234"
                 spellCheck={false}
               />
               <div className="mt-1 text-[9px] leading-relaxed text-ink-600">
                 Путь к .bat/.cmd или команда запуска. .bat/.cmd стартует через
-                cmd.exe в новом окне консоли и переживает перезапуск сервера.
+                cmd.exe в новом окне консоли; живые логи движка (tok/s, прогресс
+                загрузки) пишутся прямо в это окно. Команда переживает
+                перезапуск сервера.
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Команда остановки
+              </label>
+              <input
+                className="field font-mono text-[11px]"
+                value={presetModal.stopCommand}
+                onChange={(event) =>
+                  setPresetModal((value) =>
+                    value ? { ...value, stopCommand: event.target.value } : value,
+                  )
+                }
+                placeholder="необязательно, например: lms unload --all"
+                spellCheck={false}
+              />
+              <div className="mt-1 text-[9px] leading-relaxed text-ink-600">
+                Мягкая CLI-остановка (таймаут 10 с): выполняется ПЕРЕД ⏹ и перед
+                запуском другого движка. Если процесс всё ещё висит — добьётся
+                taskkill /F /T /IM по имени процесса ниже.
               </div>
             </div>
             <div>
@@ -2897,14 +2960,17 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 spellCheck={false}
               />
               <div className="mt-1 text-[9px] leading-relaxed text-ink-600">
-                exe-имя для остановки (taskkill /F /T /IM). Перед запуском
-                предыдущий процесс с тем же именем останавливается.
+                exe-имя для принудительной остановки (taskkill /F /T /IM) —
+                срабатывает, если команда остановки пуста или процесс всё ещё
+                висит после неё. Перед запуском предыдущий процесс с тем же
+                именем останавливается.
               </div>
             </div>
             {presetModal.isBuiltin ? (
               <div className="rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2 text-[9px] leading-relaxed text-ink-500">
                 Название, URL и ключ встроенного пресета фиксированы в коде —
-                здесь редактируются только команда запуска и имя процесса.
+                здесь редактируются только команды запуска/остановки и имя
+                процесса.
               </div>
             ) : null}
           </div>

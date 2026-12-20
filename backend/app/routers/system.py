@@ -268,9 +268,9 @@ def update_harness_settings(
 
 # ─── Удалённое управление процессами локального движка (старт/стоп) ─────────
 # Пресеты движков живут на фронтенде (localStorage); бэкенд stateless:
-# startCommand / processName / baseUrl приходят в теле запроса. Оба эндпоинта
-# защищены PIN-сессией: запустить или остановить процессы может только
-# аутентифицированный клиент (локальный ПК всегда; внешний — только с
+# startCommand / stopCommand / processName / baseUrl приходят в теле запроса.
+# Оба эндпоинта защищены PIN-сессией: запустить или остановить процессы может
+# только аутентифицированный клиент (локальный ПК всегда; внешний — только с
 # валидным PIN: заголовок X-Access-Pin или cookie las_session).
 
 
@@ -279,12 +279,18 @@ class EngineStartBody(BaseModel):
 
     baseUrl: str = ""
     startCommand: str = ""
+    # Необязательная команда мягкой остановки ПРЕДЫДУЩЕГО движка (выполняется
+    # перед запуском нового; например, для LM Studio — lms unload --all).
+    stopCommand: str = ""
     processName: str = ""
 
 
 class EngineStopBody(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
+    # Мягкая остановка (CLI движка): выполняется ПЕРЕД принудительным
+    # taskkill; если пуста или процесс всё ещё висит — добиваем processName.
+    stopCommand: str = ""
     processName: str = ""
 
 
@@ -371,19 +377,81 @@ def _wait_process_gone(process_name: str, timeout_s: float = 10.0) -> bool:
         time.sleep(0.5)
 
 
+def _run_stop_command(command: str, timeout_s: float = 10.0) -> bool:
+    """Выполняет stopCommand пресета через shell (например, «lms unload --all»
+    для LM Studio) — мягкая остановка без убийства процесса. Окно консоли не
+    показываем (CREATE_NO_WINDOW): команда короткая и служебная. Код возврата
+    не решаем: команда остановки могла легитимно вернуть ненулевой код
+    (например, «модели не загружены») — важно лишь, что она завершилась
+    внутри таймаута. True — команда отработала за timeout_s секунд."""
+    cmd = command.strip()
+    if not cmd:
+        return False
+    try:
+        subprocess.run(
+            cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _engine_stop_sequence(
+    process_name: str,
+    stop_command: str,
+    kill_wait_s: float = 10.0,
+) -> dict[str, Any]:
+    """Единая последовательность остановки движка (блокирующая — вызывается
+    через run_in_threadpool):
+    1. если задан stopCommand — сначала выполняем его (мягкая остановка,
+       таймаут 10 с);
+    2. если processName задан И процесс всё ещё висит после stopCommand —
+       принудительно taskkill /F /T /IM и ждём исчезновения (kill_wait_s).
+    Возвращает {"wasRunning", "stopped", "killed", "stopCommandDone"}."""
+    was_running = bool(process_name) and _tasklist_running(process_name)
+    stop_command_done = _run_stop_command(stop_command) if stop_command else False
+    killed = False
+    stopped = True
+    if process_name:
+        if _tasklist_running(process_name):
+            _kill_process_tree(process_name)
+            killed = True
+            stopped = _wait_process_gone(process_name, kill_wait_s)
+    else:
+        # Процесс не задан — состояние проверяем только по факту отработки
+        # команды остановки.
+        stopped = stop_command_done
+    return {
+        "wasRunning": was_running,
+        "stopped": stopped,
+        "killed": killed,
+        "stopCommandDone": stop_command_done,
+    }
+
+
 def _spawn_engine_console(command: str) -> None:
     """Запускает движок в НОВОМ окне консоли (CREATE_NEW_CONSOLE): процесс
-    переживает и закрытие LAS, и перезапуск сервера. stdin/stdout/stderr
-    отключены (DEVNULL), чтобы дочерний процесс не блокировался на
-    переполнении pipe-буферов, которые никто не читает."""
+    переживает и закрытие LAS, и перезапуск сервера. stdout/stderr НЕ
+    перенаправляем (None): движок (basalt.exe, LM Studio и любой другой)
+    печатает живые логи — tok/s и прогресс загрузки — прямо в это новое окно
+    консоли (при DEVNULL окно открывалось бы абсолютно пустым). close_fds=True —
+    унаследованные дескрипторы сервера в дочерний процесс не утекают."""
     cmd = command.strip()
     if not cmd:
         raise HTTPException(400, "Для пресета не задана команда запуска (startCommand)")
     spawn_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+        "stdout": None,
+        "stderr": None,
         "creationflags": getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+        "close_fds": True,
     }
     try:
         if cmd.strip('"').lower().endswith((".bat", ".cmd")):
@@ -425,15 +493,18 @@ async def _wait_engine_ready(base_url: str) -> dict[str, Any]:
 
 @router.post("/settings/engine/start")
 async def engine_start(payload: EngineStartBody, request: Request) -> dict[str, Any]:
-    """Запускает локальный движок: если процесс с таким processName уже
-    работает (например, обычный Basalt перед Uncensored), сначала
-    останавливаем его; затем стартуем startCommand в новом окне консоли
-    и ждём готовности /v1/models (до 25 с)."""
+    """Запускает локальный движок: перед запуском сначала освобождаем ресурсы —
+    выполняем stopCommand пресета (мягкая остановка, 10 с), затем если
+    processName всё ещё висит (например, обычный Basalt перед Uncensored),
+    добиваем его taskkill /F /T /IM; после этого стартуем startCommand в новом
+    окне консоли (живые логи tok/s — прямо в это окно) и ждём готовности
+    /v1/models (до 25 с)."""
     _require_engine_auth(request)
     command = (payload.startCommand or "").strip()
     if not command:
         raise HTTPException(400, "Для пресета не задана команда запуска (startCommand)")
     process_name = _sanitize_process_name(payload.processName or "")
+    stop_command = (payload.stopCommand or "").strip()
     base_url = (payload.baseUrl or "").strip()
     if not base_url:
         raise HTTPException(400, "Не задан Base URL движка")
@@ -443,14 +514,15 @@ async def engine_start(payload: EngineStartBody, request: Request) -> dict[str, 
         raise HTTPException(400, str(exc)) from exc
 
     stopped_previous = False
-    if process_name:
-        if await run_in_threadpool(_tasklist_running, process_name):
-            await run_in_threadpool(_kill_process_tree, process_name)
-            stopped_previous = True
-            if not await run_in_threadpool(_wait_process_gone, process_name, 8.0):
-                raise HTTPException(
-                    500, f"Не удалось остановить {process_name} перед запуском нового движка"
-                )
+    if process_name or stop_command:
+        status = await run_in_threadpool(
+            _engine_stop_sequence, process_name, stop_command, 8.0
+        )
+        stopped_previous = status["wasRunning"] and status["stopped"]
+        if process_name and not status["stopped"]:
+            raise HTTPException(
+                500, f"Не удалось остановить {process_name} перед запуском нового движка"
+            )
     await run_in_threadpool(_spawn_engine_console, command)
     readiness = await _wait_engine_ready(base_url)
     return {
@@ -464,27 +536,39 @@ async def engine_start(payload: EngineStartBody, request: Request) -> dict[str, 
 
 @router.post("/settings/engine/stop")
 async def engine_stop(payload: EngineStopBody, request: Request) -> dict[str, Any]:
-    """Останавливает локальный движок: taskkill /F /T /IM <processName>,
-    затем проверяет по tasklist, что процесс реально исчез, и сообщает
-    статус освобождения ресурсов (GPU/память)."""
+    """Останавливает локальный движок гибко: если в пресете задан stopCommand
+    (например, для LM Studio — «lms unload --all»), сначала выполняем его
+    (таймаут 10 с) — мягкая выгрузка без убийства GUI; затем если processName
+    задан и процесс всё ещё висит, добиваем его taskkill /F /T /IM и
+    проверяем по tasklist, что процесс реально исчез (статус освобождения
+    ресурсов GPU/память)."""
     _require_engine_auth(request)
     process_name = _sanitize_process_name(payload.processName or "")
-    if not process_name:
-        raise HTTPException(400, "Для пресета не задано имя процесса (processName)")
-    if not await run_in_threadpool(_tasklist_running, process_name):
+    stop_command = (payload.stopCommand or "").strip()
+    if not process_name and not stop_command:
+        raise HTTPException(
+            400,
+            "Для пресета не задано ни имя процесса (processName), "
+            "ни команда остановки (stopCommand)",
+        )
+    status = await run_in_threadpool(_engine_stop_sequence, process_name, stop_command)
+    if not status["wasRunning"]:
         return {
             "ok": True,
             "wasRunning": False,
             "stopped": False,
             "resourcesReleased": True,
+            "stopCommandDone": status["stopCommandDone"],
+            "killed": status["killed"],
         }
-    await run_in_threadpool(_kill_process_tree, process_name)
-    stopped = await run_in_threadpool(_wait_process_gone, process_name, 10.0)
+    stopped = status["stopped"]
     return {
         "ok": stopped,
         "wasRunning": True,
         "stopped": stopped,
         "resourcesReleased": stopped,
+        "stopCommandDone": status["stopCommandDone"],
+        "killed": status["killed"],
     }
 
 
