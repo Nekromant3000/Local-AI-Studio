@@ -289,7 +289,13 @@ export const api = {
     providerName?: string;
   }): Promise<{
     ok: boolean;
-    patched: Array<{ path: string; provider: string; model: string; created: boolean }>;
+    patched: Array<{
+      path: string;
+      provider: string;
+      model: string;
+      created: boolean;
+      modelAdded?: boolean;
+    }>;
     skipped: string[];
   }> {
     return request(`/system/opencode-sync`, {

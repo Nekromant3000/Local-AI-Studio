@@ -921,8 +921,18 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
         providerName: activeEnginePreset?.label ?? undefined,
       });
       const providers = result.patched.map((item) => item.provider).join(", ");
+      // modelAdded: в конфиге не было такой модели — добавили полный шаблон
+      // (tool_call/reasoning/modalities/limit/variants). Иначе запись модели
+      // пользователя осталась нетронутой, обновили лишь корневой "model".
+      const modelNote = !model
+        ? ""
+        : result.patched.every((item) => item.modelAdded)
+          ? ` · модель ${model} добавлена с полным шаблоном`
+          : result.patched.some((item) => item.modelAdded)
+            ? ` · модель ${model} добавлена там, где не было`
+            : ` · модель ${model} (существующая запись сохранена)`;
       setNotice(
-        `OpenCode синхронизирован: провайдер ${providers}${model ? ` · модель ${model}` : ""} (${result.patched.length} конфиг.${result.skipped.length ? `, пропущено: ${result.skipped.length}` : ""})`,
+        `OpenCode синхронизирован: провайдер ${providers}${modelNote} (${result.patched.length} конфиг.${result.skipped.length ? `, пропущено: ${result.skipped.length}` : ""})`,
       );
     } catch (error) {
       setError(extractErrorMessage(error));

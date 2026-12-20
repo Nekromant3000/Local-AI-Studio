@@ -492,13 +492,39 @@ def _provider_slug(value: str) -> str:
     return slug or "local"
 
 
+def _opencode_model_entry(model: str) -> dict[str, Any]:
+    """Полный шаблон НОВОЙ записи модели в opencode.json: tool calling,
+    reasoning-варианты, мультимодальный ввод и лимиты токенов. Применяется
+    только когда модели ещё нет в ``provider.<id>.models`` — существующую
+    запись пользователя (включая её ручные variants/limit) не трогаем."""
+    return {
+        "name": model,
+        "tool_call": True,
+        "reasoning": True,
+        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        "limit": {"context": 131072, "output": 32768},
+        "variants": {
+            "off": {"reasoning_effort": "none"},
+            "low": {"reasoning_effort": "low"},
+            "high": {"reasoning_effort": "high"},
+            "xhigh": {"reasoning_effort": "xhigh"},
+        },
+    }
+
+
 def _patch_opencode_config(
     path: Path, base_url: str, api_key: str | None, model: str,
     provider_id: str | None, provider_name: str | None,
 ) -> dict[str, Any] | None:
-    """Точечно патчит ОДИН провайдер в конфиге opencode: обновляет baseURL/apiKey,
-    при необходимости добавляет запись модели и ставит top-level "model".
-    Остальные провайдеры и ключи конфига не трогаются. ``None`` — файла нет."""
+    """Точечно патчит ОДИН провайдер в конфиге opencode (умная синхронизация):
+    - все существующие провайдеры (basalt, lmstudio, strata, …) сохраняются;
+    - запись УЖЕ существующей модели не перезаписывается — ручные variants/
+      limit/name пользователя остаются нетронутыми;
+    - обновляются только top-level "model" и baseURL провайдера, когда он
+      реально отличается;apiKey — только если ключ передан;
+    - новой модели нет — добавляется полный шаблон (_opencode_model_entry);
+    - новому провайдеру выдаётся npm/@ai-sdk/openai-compatible + options.
+    ``None`` — файла нет."""
     if not path.is_file():
         return None
     try:
@@ -521,17 +547,31 @@ def _patch_opencode_config(
         providers = {}
         raw[providers_key] = providers
 
+    # Совпадение провайдера: сначала по ключу (providerId/providerName —
+    # «basalt», «lmstudio», «strata»… из пресета LAS), затем по нормализованному
+    # baseURL. Так ручной провайдер с известным именем переиспользуется, а не
+    # плодится дубликат вида «lmstudio-2».
     norm_target = _norm_provider_url(base_url)
+    wanted_keys = {
+        str(value).strip().lower()
+        for value in (provider_id, provider_name)
+        if str(value or "").strip()
+    }
     matched_id: str | None = None
     for pid, provider in providers.items():
-        if not isinstance(provider, dict):
-            continue
-        options = provider.get("options")
-        if not isinstance(options, dict):
-            continue
-        if _norm_provider_url(str(options.get("baseURL") or "")) == norm_target:
+        if isinstance(provider, dict) and str(pid).strip().lower() in wanted_keys:
             matched_id = str(pid)
             break
+    if matched_id is None:
+        for pid, provider in providers.items():
+            if not isinstance(provider, dict):
+                continue
+            options = provider.get("options")
+            if not isinstance(options, dict):
+                continue
+            if _norm_provider_url(str(options.get("baseURL") or "")) == norm_target:
+                matched_id = str(pid)
+                break
 
     created = False
     if matched_id is None:
@@ -568,25 +608,28 @@ def _patch_opencode_config(
         created = True
     else:
         provider = providers[matched_id]
-        options = provider.setdefault("options", {})
+        options = provider.get("options")
         if not isinstance(options, dict):
             options = {}
             provider["options"] = options
-        options["baseURL"] = base_url.strip()
+        # baseURL трогаем только если адрес реально отличается: совпадение по
+        # URL уже отфильтровано, а эквивалентные localhost/127.0.0.1 — тем более.
+        if _norm_provider_url(str(options.get("baseURL") or "")) != norm_target:
+            options["baseURL"] = base_url.strip()
         if api_key:
             options["apiKey"] = api_key.strip()
-        # timeout=False сохраняем при создании; существующий конфиг не ломаем.
+        # Остальные поля (timeout, name, …) существующего конфига не ломаем.
 
     models = provider.get("models")
     if not isinstance(models, dict):
         models = {}
         provider["models"] = models
+    model_added = False
     if model and model not in models:
-        models[model] = {
-            "name": model,
-            "tool_call": True,
-            "reasoning": True,
-        }
+        # Новой модели нет — полный шаблон возможностей (reasoning,
+        # мультимодальность, лимиты). Существующую запись НЕ перезаписываем.
+        models[model] = _opencode_model_entry(model)
+        model_added = True
     if model:
         raw["model"] = f"{matched_id}/{model}"
 
@@ -598,6 +641,7 @@ def _patch_opencode_config(
         "provider": matched_id,
         "model": model or raw.get("model") or "",
         "created": created,
+        "modelAdded": model_added,
     }
 
 
