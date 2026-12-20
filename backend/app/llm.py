@@ -197,6 +197,19 @@ def build_verbosity_directive(verbosity: str) -> str:
     return VERBOSITY_DIRECTIVES.get(normalize_verbosity(verbosity), "")
 
 
+# Модели, которые заведомо не для чата, скрываем из списка выбора (эндпоинт
+# /v1/models у LM Studio отдаёт и embedding-модели): эмбеддинги, транскрипция
+# речи (whisper), синтез (tts), ранжирование (rerank), vision-проекция mmproj.
+NON_CHAT_MODEL_MARKERS = ("embed", "whisper", "tts", "rerank", "mmproj")
+
+
+def is_non_chat_model(model_id: str) -> bool:
+    """True, если в id модели встречается маркер не-чат модели
+    (см. NON_CHAT_MODEL_MARKERS)."""
+    folded = str(model_id or "").casefold()
+    return any(marker in folded for marker in NON_CHAT_MODEL_MARKERS)
+
+
 async def list_models(base_url: str, api_key: str | None = None) -> list[dict[str, Any]]:
     base = normalize_base_url(base_url)
     timeout = httpx.Timeout(20.0, connect=10.0)
@@ -236,9 +249,9 @@ async def list_models(base_url: str, api_key: str | None = None) -> list[dict[st
             continue
         if not model_id or model_id in seen:
             continue
-        # Модели эмбеддингов (embed/embedding в ID) — не чат-модели: скрываем
-        # из списка выбора модели в UI.
-        if "embed" in model_id.casefold():
+        # Не-чат модели (эмбеддинги, whisper, tts, rerank, mmproj в id) —
+        # скрываем из списка выбора модели в UI.
+        if is_non_chat_model(model_id):
             continue
         seen.add(model_id)
         # Динамические уровни мышления + флаг нативного xhigh — по id/семейству

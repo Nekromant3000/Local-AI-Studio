@@ -76,6 +76,44 @@ export interface EngineActionResult {
   killed?: boolean;
 }
 
+/** Модель в едином каталоге (GET /api/settings/models/catalog): loaded=true —
+ *  в памяти движка (/v1/models), false — установлена на диске (LM Studio /
+ *  Basalt), но не загружена. */
+export interface CatalogModel extends ModelInfo {
+  loaded: boolean;
+}
+
+/** Результат единого каталога моделей (память + диск). */
+export interface ModelCatalogResult {
+  /** Тип движка: "lmstudio" | "basalt" | null (не определён). */
+  engine: string | null;
+  baseUrl: string;
+  /** /v1/models ответил: false — движок выключен (тогда models без loaded). */
+  engineOnline: boolean;
+  models: CatalogModel[];
+  /** Сколько моделей каталога сейчас в памяти движка. */
+  loadedCount: number;
+  count: number;
+  /** Ошибка получения дисковых моделей (null — без ошибок). */
+  diskError?: string | null;
+}
+
+/** Результат ручного Load/Unload модели (POST /api/settings/models/*).
+ *  Под PIN-защитой: гость без входа получит 401 PIN_REQUIRED. */
+export interface ModelMemoryActionResult {
+  ok: boolean;
+  engine?: string;
+  modelId?: string;
+  /** load: модель появилась в /v1/models за отведённое время (false — таймаут). */
+  loaded?: boolean;
+  /** load (Basalt): предыдущий basalt.exe был добит перед запуском. */
+  stoppedPrevious?: boolean;
+  /** unload: модель/процесс действительно были запущены. */
+  wasRunning?: boolean;
+  /** unload: модель выгружена / ресурсы освобождены. */
+  unloaded?: boolean;
+}
+
 const API_BASE = "/api";
 
 // ─── PIN сетевого доступа (Tailscale / LAN) ────────────────────────────────
@@ -334,6 +372,48 @@ export const api = {
     stopCommand?: string;
   }): Promise<EngineActionResult> {
     return request(`/settings/engine/stop`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // ─── Единый каталог моделей и ручной Load/Unload в памяти ─────────────────
+  // catalog — read-only (без PIN, как /api/llm/models); load/unload — под
+  // PIN-защитой (_require_engine_auth): 401 PIN_REQUIRED без входа.
+
+  /** Единый каталог чат-моделей: загруженные в память движка + установленные
+   *  на диске (LM Studio через lms ls, Basalt через папку C:\Tools\Basalt).
+   *  Не-чат модели (эмбеддинги, whisper, tts, rerank, mmproj) исключаются
+   *  бэкендом из обоих источников. */
+  getModelCatalog(baseUrl: string, engine?: string): Promise<ModelCatalogResult> {
+    const params = new URLSearchParams({ baseUrl });
+    if (engine) params.set("engine", engine);
+    return request(`/settings/models/catalog?${params.toString()}`);
+  },
+
+  /** Ручная загрузка модели в память движка. LM Studio: проверка сервера +
+   *  lms unload --all + lms load <id> --yes, ожидание модели в /v1/models;
+   *  Basalt: добитие старого basalt.exe, запуск лаунчера (uncensored/Abliterated
+   *  → start_basalt_uncensored.bat, иначе start_basalt.bat), ожидание до 240 с
+   *  (34-гиговую модель грузит несколько минут). */
+  loadModelIntoMemory(payload: {
+    modelId: string;
+    baseUrl: string;
+    engine?: string;
+  }): Promise<ModelMemoryActionResult> {
+    return request(`/settings/models/load`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** Ручная выгрузка моделей из памяти движка. LM Studio: lms unload --all
+   *  (GUI остаётся открытым); Basalt: остановка basalt.exe. */
+  unloadModelFromMemory(payload: {
+    baseUrl: string;
+    engine?: string;
+  }): Promise<ModelMemoryActionResult> {
+    return request(`/settings/models/unload`, {
       method: "POST",
       body: JSON.stringify(payload),
     });

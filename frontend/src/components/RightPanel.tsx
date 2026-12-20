@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import clsx from "clsx";
 import { api, extractErrorMessage } from "../lib/api";
+import type { CatalogModel } from "../lib/api";
 import { useAppStore, useLocalSettings } from "../store/useAppStore";
 import { formatNumber } from "../lib/format";
 import type { AuthStatus, DeviceRecord, HarnessPreset, HarnessSettings, PythonMode, ResponseVerbosity, SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
@@ -405,6 +406,17 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   // Удалённый старт/стоп движка (▶/⏹): состояние кнопок + строка статуса.
   const [engineAction, setEngineAction] = useState<"idle" | "starting" | "stopping">("idle");
   const [engineStatus, setEngineStatus] = useState<{
+    kind: "ok" | "warn" | "error" | "info";
+    text: string;
+  } | null>(null);
+  // Единый каталог моделей (в памяти + на диске) и ручной Load/Unload. Каталог
+  // живёт только в панели: store.models остаётся списком загруженных моделей
+  // (его использует генерация); каталог — superset для селекта и кнопок.
+  const [catalog, setCatalog] = useState<CatalogModel[] | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [memoryAction, setMemoryAction] = useState<"idle" | "loading" | "unloading">("idle");
+  const [memoryStatus, setMemoryStatus] = useState<{
     kind: "ok" | "warn" | "error" | "info";
     text: string;
   } | null>(null);
@@ -985,6 +997,64 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     return activeEnginePreset;
   }, [enginePresetId, allEnginePresets, activeEnginePreset]);
 
+  // ─── Единый каталог моделей (в памяти + на диске) ─────────────────────────
+  // Бэкенд: GET /api/settings/models/catalog (read-only, без PIN). Тип
+  // движка передаём подсказкой из id пресета; если пресет кастомный — бэкенд
+  // угадает по порту в baseUrl (1234 → LM Studio, 8080 → Basalt).
+
+  const engineHintFor = (preset: EnginePreset | null): string => {
+    const id = (preset?.id ?? "").toLowerCase();
+    if (id.startsWith("basalt")) return "basalt";
+    if (id.includes("lmstudio") || id.includes("lm-studio") || id.includes("lm studio")) {
+      return "lmstudio";
+    }
+    return "";
+  };
+
+  const refreshCatalog = async (
+    urlOverride?: string,
+    presetOverride?: EnginePreset | null,
+  ) => {
+    const url = (urlOverride ?? settings.baseUrl).trim();
+    if (!url) {
+      setCatalog(null);
+      setCatalogError(null);
+      return;
+    }
+    const hint = engineHintFor(presetOverride ?? controlEnginePreset);
+    setCatalogLoading(true);
+    try {
+      const result = await api.getModelCatalog(url, hint || undefined);
+      setCatalog(result.models);
+      setCatalogError(result.diskError ?? null);
+    } catch (error) {
+      setCatalog(null);
+      setCatalogError(extractErrorMessage(error));
+    } finally {
+      setCatalogLoading(false);
+    }
+  };
+
+  // Каталог перезагружается при смене Base URL / управляемого пресета и после
+  // операций Load/Unload и старта/остановки движка (см. хендлеры ниже).
+  useEffect(() => {
+    void refreshCatalog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.baseUrl, controlEnginePreset?.id]);
+
+  // Опции селекта модели: каталог (память+диск), fallback — store.models
+  // (только загруженные, loaded=true).
+  const modelOptions = useMemo<CatalogModel[]>(() => {
+    if (catalog && catalog.length) return catalog;
+    return models.map((item) => ({ ...item, loaded: true }));
+  }, [catalog, models]);
+  const loadedModelCount = useMemo(
+    () => (catalog ? catalog.filter((item) => item.loaded).length : models.length),
+    [catalog, models],
+  );
+  // Выбранный id модели (селект или ручной ввод) — для кнопки «Загрузить».
+  const selectedModelId = (modelManual ? modelDraft.trim() : settings.model).trim();
+
   const applyEnginePreset = async (preset: EnginePreset) => {
     setBaseUrl(preset.baseUrl);
     const urlChanged = preset.baseUrl !== settings.baseUrl;
@@ -1149,6 +1219,9 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
           text: "Процесс запущен, но /v1/models не ответил за 25 с — движок ещё грузится; обновите список моделей позже",
         });
       }
+      // Каталог (память+диск) тоже обновляем: после старта состав «в памяти»
+      // изменился.
+      void refreshCatalog(preset.baseUrl, preset);
     } catch (error) {
       setEngineStatus({ kind: "error", text: extractErrorMessage(error) });
     } finally {
@@ -1192,10 +1265,91 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       } else {
         setEngineStatus({ kind: "warn", text: `${processName} ещё не завершился — попробуйте ещё раз` });
       }
+      // После остановки движка «в памяти» пусто — обновляем каталог.
+      void refreshCatalog(preset.baseUrl, preset);
     } catch (error) {
       setEngineStatus({ kind: "error", text: extractErrorMessage(error) });
     } finally {
       setEngineAction("idle");
+    }
+  };
+
+  // ─── Ручной Load/Unload моделей в память движка (кнопки под селектом) ────
+  // Бэкенд: POST /api/settings/models/load|unload (PIN-защита). После операции
+  // автоматически обновляем и каталог (статусы «в памяти»/«на диске»), и список
+  // моделей store (загруженные — для генерации).
+
+  const loadSelectedModel = async () => {
+    if (memoryAction !== "idle") return;
+    const url = settings.baseUrl.trim();
+    if (!url) {
+      setMemoryStatus({ kind: "warn", text: "Сначала укажите Base URL" });
+      return;
+    }
+    if (!selectedModelId) {
+      setMemoryStatus({ kind: "warn", text: "Сначала выберите модель в списке или введите ID" });
+      return;
+    }
+    const hint = engineHintFor(controlEnginePreset);
+    setMemoryAction("loading");
+    setMemoryStatus({
+      kind: "info",
+      text:
+        hint === "basalt"
+          ? `Загружаю ${selectedModelId} в память Basalt… (34 ГБ — может занять несколько минут)`
+          : `Загружаю ${selectedModelId} в память движка…`,
+    });
+    try {
+      const result = await api.loadModelIntoMemory({
+        modelId: selectedModelId,
+        baseUrl: url,
+        engine: hint || undefined,
+      });
+      if (result.loaded === false) {
+        setMemoryStatus({
+          kind: "warn",
+          text: `${selectedModelId}: команда выполнена, но модель не появилась в /v1/models за время ожидания — обновите каталог позже`,
+        });
+      } else {
+        setMemoryStatus({ kind: "ok", text: `${selectedModelId} загружена в память` });
+      }
+      await Promise.all([refreshCatalog(url, controlEnginePreset), loadModels(true)]);
+    } catch (error) {
+      setMemoryStatus({ kind: "error", text: extractErrorMessage(error) });
+      void refreshCatalog(url, controlEnginePreset);
+    } finally {
+      setMemoryAction("idle");
+    }
+  };
+
+  const unloadModelsFromMemory = async () => {
+    if (memoryAction !== "idle") return;
+    const url = settings.baseUrl.trim();
+    if (!url) {
+      setMemoryStatus({ kind: "warn", text: "Сначала укажите Base URL" });
+      return;
+    }
+    const hint = engineHintFor(controlEnginePreset);
+    setMemoryAction("unloading");
+    setMemoryStatus({ kind: "info", text: "Выгружаю модели из памяти движка…" });
+    try {
+      const result = await api.unloadModelFromMemory({
+        baseUrl: url,
+        engine: hint || undefined,
+      });
+      if (result.wasRunning === false) {
+        setMemoryStatus({ kind: "info", text: "В памяти нет моделей — выгружать нечего" });
+      } else if (result.unloaded) {
+        setMemoryStatus({ kind: "ok", text: "Модели выгружены, ресурсы освобождены" });
+      } else {
+        setMemoryStatus({ kind: "warn", text: "Не удалось выгрузить модели — попробуйте ещё раз" });
+      }
+      await Promise.all([refreshCatalog(url, controlEnginePreset), loadModels(true)]);
+    } catch (error) {
+      setMemoryStatus({ kind: "error", text: extractErrorMessage(error) });
+      void refreshCatalog(url, controlEnginePreset);
+    } finally {
+      setMemoryAction("idle");
     }
   };
 
@@ -1708,7 +1862,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               <div className="mb-1 flex items-center justify-between">
                 <label className="text-[9.5px] uppercase tracking-wider text-ink-500">Модель</label>
                 <div className="flex items-center gap-2">
-                  {models.length ? (
+                  {modelOptions.length ? (
                     <button
                       type="button"
                       className={clsx(
@@ -1728,15 +1882,22 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   <button
                     type="button"
                     className="inline-flex items-center gap-1 text-[9.5px] text-ink-400 hover:text-white"
-                    onClick={() => void loadModels(true)}
-                    disabled={modelsLoading}
+                    onClick={() => {
+                      void loadModels(true);
+                      void refreshCatalog();
+                    }}
+                    disabled={modelsLoading || catalogLoading}
+                    title="Обновить список моделей (память + диск)"
                   >
-                    <RefreshCw size={10} className={modelsLoading ? "spin" : undefined} />
+                    <RefreshCw
+                      size={10}
+                      className={modelsLoading || catalogLoading ? "spin" : undefined}
+                    />
                     обновить
                   </button>
                 </div>
               </div>
-              {models.length && !modelManual ? (
+              {modelOptions.length && !modelManual ? (
                 <select
                   className="field font-mono text-[11px]"
                   value={settings.model}
@@ -1746,13 +1907,15 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   }}
                 >
                   {settings.model &&
-                  !models.some((item) => item.id === settings.model) ? (
+                  !modelOptions.some((item) => item.id === settings.model) ? (
                     <option value={settings.model}>{settings.model} (текущая)</option>
                   ) : null}
                   {!settings.model ? <option value="">— выберите модель —</option> : null}
-                  {models.map((item) => (
+                  {modelOptions.map((item) => (
                     <option key={item.id} value={item.id}>
-                      {item.name && item.name !== item.id ? `${item.id} — ${item.name}` : item.id}
+                      {item.loaded ? "●" : "○"} {item.id} (
+                      {item.loaded ? "в памяти" : "на диске"})
+                      {item.name && item.name !== item.id ? ` — ${item.name}` : ""}
                     </option>
                   ))}
                 </select>
@@ -1774,14 +1937,14 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 />
               )}
               <datalist id="model-options">
-                {models.map((item) => (
+                {modelOptions.map((item) => (
                   <option key={item.id} value={item.id}>
                     {item.name}
                   </option>
                 ))}
               </datalist>
               <div className="mt-1 flex items-center gap-1.5 text-[9px] text-ink-500">
-                {modelsLoading ? (
+                {modelsLoading || catalogLoading ? (
                   <>
                     <Loader2 size={10} className="spin" /> загружаю список…
                   </>
@@ -1789,9 +1952,15 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   <span className="truncate text-rose-300/90" title={modelsError}>
                     {modelsError}
                   </span>
-                ) : models.length ? (
+                ) : modelOptions.length ? (
                   <span>
-                    {models.length} моделей доступно
+                    {modelOptions.length} моделей · в памяти {loadedModelCount}
+                    {catalogError ? (
+                      <span className="text-amber-300/80" title={catalogError}>
+                        {" "}
+                        · диск: {catalogError}
+                      </span>
+                    ) : null}
                     {currentModel?.contextLength
                       ? ` · контекст ${formatNumber(currentModel.contextLength)}`
                       : ""}
@@ -1800,6 +1969,69 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   <span>список пуст — введите ID вручную</span>
                 )}
               </div>
+              {/* Ручной Load/Unload моделей в память движка. LM Studio:
+                  lms load/unload --all (GUI остаётся открытым); Basalt:
+                  добитие basalt.exe + запуск лаунчера. Под PIN-защитой. */}
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className="btn flex-1 text-[10px]"
+                  onClick={() => void loadSelectedModel()}
+                  disabled={memoryAction !== "idle" || !selectedModelId}
+                  title={
+                    selectedModelId
+                      ? "Загрузить выбранную модель в память движка (LM Studio: сначала unload всех, затем lms load; Basalt: запуск подходящего лаунчера, ожидание до 240 с)"
+                      : "Сначала выберите модель в списке или введите ID"
+                  }
+                >
+                  {memoryAction === "loading" ? (
+                    <Loader2 size={11} className="spin" />
+                  ) : (
+                    <Download size={11} />
+                  )}
+                  Загрузить
+                </button>
+                <button
+                  type="button"
+                  className="btn flex-1 text-[10px]"
+                  onClick={() => void unloadModelsFromMemory()}
+                  disabled={memoryAction !== "idle" || loadedModelCount === 0}
+                  title={
+                    loadedModelCount
+                      ? "Выгрузить модели из памяти движка и освободить ресурсы (LM Studio: lms unload --all, GUI остаётся открытым; Basalt: остановка basalt.exe)"
+                      : "В памяти движка нет загруженных моделей"
+                  }
+                >
+                  {memoryAction === "unloading" ? (
+                    <Loader2 size={11} className="spin" />
+                  ) : (
+                    <Upload size={11} />
+                  )}
+                  Выгрузить
+                </button>
+              </div>
+              {memoryStatus ? (
+                <div
+                  className={clsx(
+                    "mt-1 flex items-center gap-1 text-[9px]",
+                    memoryStatus.kind === "ok" && "text-emerald-300/90",
+                    memoryStatus.kind === "warn" && "text-amber-300/90",
+                    memoryStatus.kind === "error" && "text-rose-300/90",
+                    memoryStatus.kind === "info" && "text-ink-400",
+                  )}
+                >
+                  {memoryAction !== "idle" ? (
+                    <Loader2 size={10} className="flex-none spin" />
+                  ) : memoryStatus.kind === "ok" ? (
+                    <Check size={10} className="flex-none" />
+                  ) : (
+                    <Info size={10} className="flex-none" />
+                  )}
+                  <span className="truncate" title={memoryStatus.text}>
+                    {memoryStatus.text}
+                  </span>
+                </div>
+              ) : null}
             </div>
 
             <div>

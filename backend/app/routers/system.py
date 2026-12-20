@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -14,7 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -37,7 +38,15 @@ from ..config import (
 )
 from .auth import auth_state
 from ..docx import docx_bytes_to_markdown
-from ..llm import LLMError, MAX_TEXT_ATTACHMENT_CHARS, normalize_base_url, normalize_verbosity
+from ..llm import (
+    LLMError,
+    MAX_TEXT_ATTACHMENT_CHARS,
+    is_non_chat_model,
+    list_models,
+    model_thinking_profile,
+    normalize_base_url,
+    normalize_verbosity,
+)
 from ..python_executor import (
     WorkspaceError,
     _workspace_meta_file,
@@ -569,6 +578,553 @@ async def engine_stop(payload: EngineStopBody, request: Request) -> dict[str, An
         "resourcesReleased": stopped,
         "stopCommandDone": status["stopCommandDone"],
         "killed": status["killed"],
+    }
+
+
+# ─── Единый каталог чат-моделей (в памяти + на диске) и ручной Load/Unload ──
+# Каталог объединяет два источника: модели, загруженные в память движка
+# (GET /v1/models), и модели, установленные на диске (LM Studio — через
+# «lms ls --json»; Basalt — папка C:\Tools\Basalt: *.basalt-файлы и конфиги
+# basalt*.json). Не-чат модели (эмбеддинги, whisper, tts, rerank, mmproj)
+# исключаются из обоих источников. GET /settings/models/catalog — read-only
+# (без PIN, как /api/llm/models); POST load/unload защищены PIN-сессией
+# (_require_engine_auth, 401 PIN_REQUIRED без входа).
+
+BASALT_DIR = Path(r"C:\Tools\Basalt")
+
+# Расширенный список маркеров для дисковых моделей LM Studio (применяется к
+# modelKey/path): к общим не-чат маркерам добавляются специфичные
+# (bge-/nomic-embed/e5-/minilm — эмбеддинги; audio/asr — речь).
+_LMS_NON_CHAT_MARKERS = (
+    "embed",
+    "bge-",
+    "nomic-embed",
+    "e5-",
+    "minilm",
+    "whisper",
+    "faster-whisper",
+    "audio",
+    "tts",
+    "asr",
+    "rerank",
+    "mmproj",
+)
+
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._\-/:@+ ]+$")
+
+
+def _sanitize_model_id(value: str) -> str:
+    """id модели для «lms load»: только безопасные символы. subprocess
+    вызывается list-формой (без shell), но id — внешний идентификатор из
+    каталога, поэтому проверяем его регуляркой."""
+    model_id = str(value or "").strip()
+    if not model_id:
+        raise HTTPException(400, "Не задан id модели (modelId)")
+    if not _MODEL_ID_RE.match(model_id):
+        raise HTTPException(
+            400,
+            "Некорректный id модели (modelId): допустимы буквы, цифры, "
+            ". _ - / : @ + пробел",
+        )
+    return model_id
+
+
+def _detect_engine_kind(base_url: str, engine: str = "") -> str:
+    """Тип движка: «lmstudio» | «basalt» | "" (неизвестен). Приоритет —
+    явная подсказка engine с фронтенда (id пресета движка); fallback —
+    угадашка по порту в baseUrl (1234 → LM Studio, 8080 → Basalt)."""
+    hint = str(engine or "").strip().casefold().replace("_", "-")
+    if hint in ("lmstudio", "lm-studio", "lm studio"):
+        return "lmstudio"
+    if hint == "basalt":
+        return "basalt"
+    port_match = re.search(r":(\d{2,5})(?=[/?#]|$)", base_url or "")
+    if port_match:
+        port = int(port_match.group(1))
+        if port == 1234:
+            return "lmstudio"
+        if port == 8080:
+            return "basalt"
+    return ""
+
+
+def _url_port(base_url: str) -> int | None:
+    """Номер порта из baseUrl (или None)."""
+    match = re.search(r":(\d{2,5})(?=[/?#]|$)", base_url or "")
+    return int(match.group(1)) if match else None
+
+
+def _lms_cli(args: list[str], timeout_s: float = 20.0) -> subprocess.CompletedProcess:
+    """Запускает lms CLI (list-форма, без shell — безопасно для аргументов).
+    Путь к lms.exe резолвится через shutil.which; окно консоли не показываем
+    (CREATE_NO_WINDOW): команда короткая и служебная."""
+    lms_path = shutil.which("lms")
+    if not lms_path:
+        raise LLMError(
+            "lms CLI не найден: установите LM Studio или добавьте её bin в PATH",
+            500,
+        )
+    try:
+        return subprocess.run(
+            [lms_path, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise LLMError(
+            f"Команда lms {' '.join(args)} не завершилась за {timeout_s:.0f} секунд",
+            504,
+        ) from exc
+    except OSError as exc:
+        raise LLMError(f"Не удалось запустить lms: {exc}", 500) from exc
+
+
+def _lms_ls_disk_models() -> list[dict[str, Any]]:
+    """Чат-модели, установленные на диске в LM Studio («lms ls --json»,
+    таймаут 5 с, без окна консоли). Исключаем type != "llm" и записи с
+    не-чат маркерами в modelKey/path (embed, bge-, nomic-embed, e5-, minilm,
+    whisper, faster-whisper, audio, tts, asr, rerank, mmproj)."""
+    result = _lms_cli(["ls", "--json"], timeout_s=5.0)
+    stdout = (result.stdout or "").strip()
+    if result.returncode != 0 or not stdout:
+        detail = (result.stderr or "").strip()[:300]
+        raise LLMError(detail or "lms ls вернул пустой результат", 502)
+    try:
+        entries = json.loads(stdout)
+    except ValueError as exc:
+        raise LLMError("lms ls --json вернул не JSON", 502) from exc
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("type") or "").strip().casefold() != "llm":
+                continue
+            model_id = str(entry.get("modelKey") or "").strip()
+            if not model_id:
+                continue
+            haystack = " ".join(
+                str(entry.get(key) or "")
+                for key in ("modelKey", "path", "indexedModelIdentifier")
+            ).casefold()
+            if any(marker in haystack for marker in _LMS_NON_CHAT_MARKERS):
+                continue
+            if model_id.casefold() in seen:
+                continue
+            seen.add(model_id.casefold())
+            items.append(
+                {
+                    "id": model_id,
+                    "name": str(entry.get("displayName") or "").strip() or model_id,
+                }
+            )
+    items.sort(key=lambda item: item["id"].casefold())
+    return items
+
+
+def _basalt_config_files() -> list[Path]:
+    """Конфиги Basalt (basalt*.json без *.totals.json — в них нет ключа
+    "models"). Пустой список, если папка Basalt отсутствует."""
+    if not BASALT_DIR.is_dir():
+        return []
+    return [
+        path
+        for path in sorted(BASALT_DIR.glob("basalt*.json"))
+        if not path.name.endswith(".totals.json")
+    ]
+
+
+def _basalt_disk_models() -> list[dict[str, Any]]:
+    """Модели Basalt на диске: alias из конфигов basalt*.json (совпадают с
+    /v1/models) + имена *.basalt-файлов из models/, на которые ни один
+    конфиг не ссылается. Дедуп по casefold, не-чат id отсеиваются."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(model_id: str) -> None:
+        folded = model_id.casefold()
+        if not folded or folded in seen or is_non_chat_model(model_id):
+            return
+        seen.add(folded)
+        items.append({"id": model_id, "name": model_id})
+
+    referenced_stems: set[str] = set()
+    for config_path in _basalt_config_files():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(models, list):
+            continue
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            stem = Path(str(entry.get("model") or "")).stem
+            if stem:
+                referenced_stems.add(stem.casefold())
+            alias = str(entry.get("alias") or "").strip()
+            if alias:
+                _add(alias)
+    models_dir = BASALT_DIR / "models"
+    if models_dir.is_dir():
+        for model_file in sorted(models_dir.glob("*.basalt")):
+            if model_file.stem.casefold() not in referenced_stems:
+                _add(model_file.stem)
+    items.sort(key=lambda item: item["id"].casefold())
+    return items
+
+
+def _basalt_expected_served_ids(model_id: str) -> list[str]:
+    """Id, под которыми модель Basalt появится в /v1/models: сервер отдаёт
+    alias из конфига, а не имя файла. Для id-алиаса возвращаем его сам; для
+    имени *.basalt-файла — alias конфига, ссылающегося на этот файл."""
+    folded = model_id.casefold()
+    expected: list[str] = []
+    for config_path in _basalt_config_files():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(models, list):
+            continue
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            alias = str(entry.get("alias") or "").strip()
+            stem = Path(str(entry.get("model") or "")).stem
+            if folded == alias.casefold() or (stem and folded == stem.casefold()):
+                for candidate in (alias, stem):
+                    if candidate and candidate.casefold() not in {
+                        item.casefold() for item in expected
+                    }:
+                        expected.append(candidate)
+    if not expected:
+        expected.append(model_id)
+    return expected
+
+
+def _merge_model_catalog(
+    loaded_items: list[dict[str, Any]], disk_items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Сводный каталог: сначала загруженные в память (loaded=true), затем
+    дисковые (loaded=false); внутри групп — по алфавиту, дедуп по id
+    (casefold, в памяти побеждает диск). Для дисковых моделей thinking-уровни
+    берём из model_thinking_profile (как в /api/llm/models)."""
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in sorted(
+        loaded_items, key=lambda entry: str(entry.get("id") or "").casefold()
+    ):
+        model_id = str(item.get("id") or "").strip()
+        if not model_id or model_id.casefold() in seen:
+            continue
+        seen.add(model_id.casefold())
+        merged.append(
+            {
+                "id": model_id,
+                "name": str(item.get("name") or model_id),
+                "loaded": True,
+                "contextLength": item.get("contextLength"),
+                "thinkingLevels": item.get("thinkingLevels") or [],
+                "nativeXhigh": bool(item.get("nativeXhigh")),
+            }
+        )
+    for item in disk_items:
+        model_id = str(item.get("id") or "").strip()
+        if not model_id or model_id.casefold() in seen:
+            continue
+        seen.add(model_id.casefold())
+        profile = model_thinking_profile(model_id)
+        merged.append(
+            {
+                "id": model_id,
+                "name": str(item.get("name") or model_id),
+                "loaded": False,
+                "contextLength": None,
+                "thinkingLevels": profile["thinkingLevels"],
+                "nativeXhigh": profile["nativeXhigh"],
+            }
+        )
+    return merged
+
+
+async def _probe_models_endpoint(base_url: str) -> bool:
+    """Отвечает ли /v1/models движка: любой HTTP-ответ (даже 4xx/5xx)
+    означает, что сервер слушает порт."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.0)) as client:
+            await client.get(f"{normalize_base_url(base_url)}/models")
+        return True
+    except httpx.HTTPError:
+        return False
+
+
+async def _fetch_v1_model_ids(base_url: str) -> list[str]:
+    """id моделей из /v1/models (пустой список, если сервер не отвечает)."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0)) as client:
+            response = await client.get(f"{normalize_base_url(base_url)}/models")
+        payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        items = payload.get("models") if isinstance(payload, dict) else None
+    ids: list[str] = []
+    for entry in items or []:
+        if isinstance(entry, dict):
+            model_id = str(entry.get("id") or "").strip()
+            if model_id:
+                ids.append(model_id)
+        elif isinstance(entry, str) and entry.strip():
+            ids.append(entry.strip())
+    return ids
+
+
+async def _wait_model_in_v1_models(
+    base_url: str, model_ids: list[str], timeout_s: float, poll_s: float = 3.0
+) -> bool:
+    """Опрашивает /v1/models, пока любая из model_ids не появится там (точное
+    совпадение или префикс, без учёта регистра). Basalt грузит 34-гиговую
+    модель несколько минут, поэтому таймауты здесь щедрые — не 25 с, как
+    у готовности движка."""
+    folded_ids = [model_id.casefold() for model_id in model_ids if model_id]
+    if not folded_ids:
+        return False
+    deadline = time.monotonic() + timeout_s
+    while True:
+        served = [item.casefold() for item in await _fetch_v1_model_ids(base_url)]
+        if any(
+            served_id == target or served_id.startswith(target)
+            for served_id in served
+            for target in folded_ids
+        ):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(poll_s)
+
+
+_LMS_LOAD_TIMEOUT_S = 240.0
+
+
+async def _lmstudio_load_model(base_url: str, model_id: str) -> dict[str, Any]:
+    """Последовательность загрузки в LM Studio: убедиться, что сервер
+    запущен (иначе «lms server start --port»), освободить ресурсы
+    («lms unload --all»), загрузить модель («lms load <id> --yes») и дождаться
+    появления модели в /v1/models (до 120 с)."""
+    port = _url_port(base_url) or 1234
+    if not await _probe_models_endpoint(base_url):
+        await run_in_threadpool(
+            _lms_cli, ["server", "start", "--port", str(port)], 60.0
+        )
+        deadline = time.monotonic() + 30.0
+        while not await _probe_models_endpoint(base_url):
+            if time.monotonic() >= deadline:
+                raise LLMError("Сервер LM Studio не поднялся за 30 секунд", 504)
+            await asyncio.sleep(1.0)
+    # Сначала сверяемся с дисковым каталогом: не выгружать загруженную модель
+    # из-за опечатки в id. Если сам lms ls не отработал — проверку пропускаем
+    # (ошибку сообщит сам lms load).
+    try:
+        disk_ids = {
+            str(item.get("id") or "").casefold()
+            for item in await run_in_threadpool(_lms_ls_disk_models)
+        }
+    except LLMError:
+        disk_ids = set()
+    if disk_ids and model_id.casefold() not in disk_ids:
+        raise HTTPException(
+            400, f"Модель {model_id} не найдена на диске LM Studio (lms ls)"
+        )
+    await run_in_threadpool(_lms_cli, ["unload", "--all"], 30.0)
+    result = await run_in_threadpool(
+        _lms_cli, ["load", model_id, "--yes"], _LMS_LOAD_TIMEOUT_S
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:300]
+        raise HTTPException(
+            500, f"lms load завершился с ошибкой: {detail or f"код {result.returncode}"}"
+        )
+    loaded = await _wait_model_in_v1_models(base_url, [model_id], 120.0)
+    return {"loaded": loaded}
+
+
+async def _basalt_load_model(base_url: str, model_id: str) -> dict[str, Any]:
+    """Загрузка модели в Basalt: добиваем старый basalt.exe (освобождаем VRAM
+    и порт 8080), запускаем подходящий лаунчер в новом окне консоли
+    (uncensored/Abliterated → start_basalt_uncensored.bat, иначе
+    start_basalt.bat) и ждём модель в /v1/models до 240 секунд — 34-гиговую
+    модель Basalt грузит несколько минут."""
+    # Сверяемся с каталогом Basalt (alias в конфигах или models/*.basalt):
+    # не убивать работающий движок ради неизвестного id.
+    disk_ids = {
+        str(item.get("id") or "").casefold()
+        for item in await run_in_threadpool(_basalt_disk_models)
+    }
+    if model_id.casefold() not in disk_ids:
+        raise HTTPException(
+            400, f"Модель {model_id} не найдена в каталоге Basalt ({BASALT_DIR})"
+        )
+    stopped_previous = await run_in_threadpool(
+        _engine_stop_sequence, "basalt.exe", "", 10.0
+    )
+    folded = model_id.casefold()
+    script_name = (
+        "start_basalt_uncensored.bat"
+        if ("uncensored" in folded or "ablated" in folded)
+        else "start_basalt.bat"
+    )
+    script = BASALT_DIR / script_name
+    if not script.is_file():
+        raise LLMError(f"Не найден лаунчер Basalt: {script}", 500)
+    _spawn_engine_console(str(script))
+    loaded = await _wait_model_in_v1_models(
+        base_url, _basalt_expected_served_ids(model_id), 240.0
+    )
+    return {
+        "loaded": loaded,
+        "stoppedPrevious": bool(
+            stopped_previous["wasRunning"] and stopped_previous["stopped"]
+        ),
+    }
+
+
+class ModelLoadBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    modelId: str = ""
+    baseUrl: str = ""
+    # Подсказка типа движка с фронтенда ("lmstudio" | "basalt"); если пуста —
+    # определяем по порту в baseUrl (1234 → LM Studio, 8080 → Basalt).
+    engine: str = ""
+
+
+class ModelUnloadBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    baseUrl: str = ""
+    engine: str = ""
+
+
+@router.get("/settings/models/catalog")
+async def models_catalog(
+    base_url: str | None = Query(default=None, alias="baseUrl"),
+    engine: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Единый каталог чат-моделей: загруженные в память движка + установленные
+    на диске. Read-only (без PIN — как /api/llm/models). Если движок выключен,
+    секция «в памяти» пуста (engineOnline=false), но дисковые модели всё равно
+    показываются (LM Studio через lms ls, Basalt через папку). Не-чат модели
+    (эмбеддинги, whisper, tts, rerank, mmproj) исключаются из обоих
+    источников."""
+    settings = load_settings()
+    effective_url = (base_url or str(settings.get("baseUrl") or "")).strip()
+    engine_kind = _detect_engine_kind(effective_url, engine or "")
+    loaded_items: list[dict[str, Any]] = []
+    engine_online = False
+    if effective_url:
+        try:
+            loaded_items = await list_models(effective_url)
+            engine_online = True
+        except LLMError:
+            loaded_items = []
+    disk_items: list[dict[str, Any]] = []
+    disk_error: str | None = None
+    if engine_kind == "lmstudio":
+        try:
+            disk_items = await run_in_threadpool(_lms_ls_disk_models)
+        except LLMError as exc:
+            disk_error = exc.message
+    elif engine_kind == "basalt":
+        disk_items = await run_in_threadpool(_basalt_disk_models)
+    merged = _merge_model_catalog(loaded_items, disk_items)
+    return {
+        "engine": engine_kind or None,
+        "baseUrl": effective_url,
+        "engineOnline": engine_online,
+        "models": merged,
+        "loadedCount": sum(1 for item in merged if item["loaded"]),
+        "count": len(merged),
+        "diskError": disk_error,
+    }
+
+
+@router.post("/settings/models/load")
+async def models_load(payload: ModelLoadBody, request: Request) -> dict[str, Any]:
+    """Ручная загрузка модели в память движка. LM Studio: убедиться, что
+    сервер запущен (иначе lms server start), выгрузить всё (lms unload --all),
+    загрузить выбранную (lms load <id> --yes) и дождаться модели в /v1/models.
+    Basalt: добить старый basalt.exe и запустить лаунчер (uncensored/
+    Abliterated → start_basalt_uncensored.bat, иначе start_basalt.bat),
+    ждать до 240 с. Под PIN-защитой (401 PIN_REQUIRED без входа)."""
+    _require_engine_auth(request)
+    model_id = _sanitize_model_id(payload.modelId)
+    settings = load_settings()
+    base_url = (payload.baseUrl or str(settings.get("baseUrl") or "")).strip()
+    if not base_url:
+        raise HTTPException(400, "Не задан Base URL движка")
+    try:
+        base_url = normalize_base_url(base_url)
+    except LLMError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    engine_kind = _detect_engine_kind(base_url, payload.engine or "")
+    if not engine_kind:
+        raise HTTPException(
+            400,
+            "Неизвестный тип движка: укажите engine пресета (lmstudio/basalt) "
+            "или порт 1234 (LM Studio) / 8080 (Basalt)",
+        )
+    try:
+        if engine_kind == "lmstudio":
+            outcome = await _lmstudio_load_model(base_url, model_id)
+        else:
+            outcome = await _basalt_load_model(base_url, model_id)
+    except LLMError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    return {"ok": True, "engine": engine_kind, "modelId": model_id, **outcome}
+
+
+@router.post("/settings/models/unload")
+async def models_unload(payload: ModelUnloadBody, request: Request) -> dict[str, Any]:
+    """Ручная выгрузка моделей из памяти движка. LM Studio: «lms unload
+    --all» — GUI остаётся открытым. Basalt: остановка basalt.exe (taskkill
+    /F /T /IM + ожидание исчезновения процесса). Под PIN-защитой."""
+    _require_engine_auth(request)
+    settings = load_settings()
+    base_url = (payload.baseUrl or str(settings.get("baseUrl") or "")).strip()
+    if not base_url:
+        raise HTTPException(400, "Не задан Base URL движка")
+    try:
+        base_url = normalize_base_url(base_url)
+    except LLMError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    engine_kind = _detect_engine_kind(base_url, payload.engine or "")
+    if not engine_kind:
+        raise HTTPException(
+            400,
+            "Неизвестный тип движка: укажите engine пресета (lmstudio/basalt) "
+            "или порт 1234 (LM Studio) / 8080 (Basalt)",
+        )
+    if engine_kind == "lmstudio":
+        try:
+            await run_in_threadpool(_lms_cli, ["unload", "--all"], 30.0)
+        except LLMError as exc:
+            raise HTTPException(exc.status_code, exc.message) from exc
+        return {"ok": True, "engine": "lmstudio", "unloaded": True}
+    status = await run_in_threadpool(_engine_stop_sequence, "basalt.exe", "", 10.0)
+    return {
+        "ok": bool(status["stopped"]),
+        "engine": "basalt",
+        "wasRunning": status["wasRunning"],
+        "unloaded": bool(status["stopped"]),
     }
 
 
