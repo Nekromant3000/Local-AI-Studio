@@ -294,9 +294,10 @@ class EngineStartBody(BaseModel):
     # перед запуском нового; например, для LM Studio — lms unload --all).
     stopCommand: str = ""
     processName: str = ""
-    # Подсказка типа движка с фронтенда ("lmstudio" | "basalt"): для LM Studio
-    # включаем расширенный stop (lms unload/server stop + taskkill всех
-    # процессов семейства); если пуста — определяем по baseUrl/processName.
+    # Подсказка типа движка с фронтенда ("lmstudio" | "basalt" | "strata"):
+    # для LM Studio включаем расширенный stop (lms unload/server stop +
+    # taskkill всех процессов семейства); если пуста — определяем по
+    # baseUrl/processName.
     engine: str = ""
 
 
@@ -307,8 +308,9 @@ class EngineStopBody(BaseModel):
     # taskkill; если пуста или процесс всё ещё висит — добиваем processName.
     stopCommand: str = ""
     processName: str = ""
-    # Подсказка типа движка ("lmstudio" | "basalt") + baseUrl пресета: для
-    # семейства LM Studio/Bionic — расширенный stop (см. _lmstudio_full_stop).
+    # Подсказка типа движка ("lmstudio" | "basalt" | "strata") + baseUrl
+    # пресета: для семейства LM Studio/Bionic — расширенный stop (см.
+    # _lmstudio_full_stop).
     baseUrl: str = ""
     engine: str = ""
 
@@ -704,12 +706,29 @@ async def engine_stop(payload: EngineStopBody, request: Request) -> dict[str, An
 # Каталог объединяет два источника: модели, загруженные в память движка
 # (GET /v1/models), и модели, установленные на диске (LM Studio — через
 # «lms ls --json»; Basalt — папка C:\Tools\Basalt: *.basalt-файлы и конфиги
-# basalt*.json). Не-чат модели (эмбеддинги, whisper, tts, rerank, mmproj)
-# исключаются из обоих источников. GET /settings/models/catalog — read-only
-# (без PIN, как /api/llm/models); POST load/unload защищены PIN-сессией
-# (_require_engine_auth, 401 PIN_REQUIRED без входа).
+# basalt*.json; Strata — конфиги strata-*.json в install-директориях
+# (model_name) и папка <data_dir>\Models: *.gguf / *.strata). Не-чат модели
+# (эмбеддинги, whisper, tts, rerank, mmproj) исключаются из обоих источников.
+# GET /settings/models/catalog — read-only (без PIN, как /api/llm/models);
+# POST load/unload защищены PIN-сессией (_require_engine_auth, 401 PIN_REQUIRED
+# без входа).
 
 BASALT_DIR = Path(r"C:\Tools\Basalt")
+
+# Strata: desktop-приложение strata-desktop.exe поднимает Node host на порту
+# 47831 (OpenAI-совместимый API; /v1/models отдаёт только загруженные
+# инстансы). Каталог на диске: конфиги strata-*.json в install-директориях
+# (ключ model_name — тот самый id, что host отдаёт в /v1/models) + папка
+# <data_dir>\Models. Пути берём из app-settings.json (%LOCALAPPDATA%\Strata);
+# fallback — %LOCALAPPDATA%\Strata\install и ~/Documents/Strata.
+STRATA_PORT = 47831
+STRATA_APP_DIR = Path(
+    os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")
+) / "Strata"
+STRATA_SETTINGS_FILE = STRATA_APP_DIR / "app-settings.json"
+# Multipart-суффикс gguf: Qwen...-00001-of-00002 → Qwen... (части сворачиваем
+# в одну модель).
+_STRATA_MULTIPART_RE = re.compile(r"-\d{5}-of-\d{5}$")
 
 # Расширенный список маркеров для дисковых моделей LM Studio (применяется к
 # modelKey/path): к общим не-чат маркерам добавляются специфичные
@@ -761,14 +780,17 @@ def _sanitize_model_id(value: str) -> str:
 
 
 def _detect_engine_kind(base_url: str, engine: str = "") -> str:
-    """Тип движка: «lmstudio» | «basalt» | "" (неизвестен). Приоритет —
-    явная подсказка engine с фронтенда (id пресета движка); fallback —
-    угадашка по порту в baseUrl (1234 → LM Studio, 8080 → Basalt)."""
+    """Тип движка: «lmstudio» | «basalt» | «strata» | "" (неизвестен).
+    Приоритет — явная подсказка engine с фронтенда (id пресета движка);
+    fallback — угадашка по порту в baseUrl (1234 → LM Studio, 8080 → Basalt,
+    47831 → Strata)."""
     hint = str(engine or "").strip().casefold().replace("_", "-")
     if hint in ("lmstudio", "lm-studio", "lm studio"):
         return "lmstudio"
     if hint == "basalt":
         return "basalt"
+    if hint == "strata":
+        return "strata"
     port_match = re.search(r":(\d{2,5})(?=[/?#]|$)", base_url or "")
     if port_match:
         port = int(port_match.group(1))
@@ -776,6 +798,8 @@ def _detect_engine_kind(base_url: str, engine: str = "") -> str:
             return "lmstudio"
         if port == 8080:
             return "basalt"
+        if port == STRATA_PORT:
+            return "strata"
     return ""
 
 
@@ -1109,6 +1133,129 @@ def _basalt_expected_served_ids(model_id: str) -> list[str]:
     return expected
 
 
+def _strata_app_settings() -> dict[str, Any]:
+    """Содержимое app-settings.json (%LOCALAPPDATA%\\Strata): data_dir
+    (хранилище моделей) и installs (директории установок Strata). Пустой
+    словарь, если файла нет или он повреждён."""
+    try:
+        data = json.loads(STRATA_SETTINGS_FILE.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _strata_install_dirs() -> list[Path]:
+    """Директории установок Strata: из app-settings.json ("installs");
+    fallback — %LOCALAPPDATA%\\Strata\\install. Только существующие папки,
+    дубли (casefold) отбрасываются."""
+    candidates: list[str] = []
+    installs = _strata_app_settings().get("installs")
+    if isinstance(installs, list):
+        candidates.extend(str(item) for item in installs if str(item or "").strip())
+    candidates.append(str(STRATA_APP_DIR / "install"))
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        path = Path(candidate)
+        folded = str(path).casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        if path.is_dir():
+            dirs.append(path)
+    return dirs
+
+
+def _strata_models_dir() -> Path:
+    """Папка моделей Strata на диске: <data_dir>\\Models из app-settings.json;
+    fallback — ~/Documents/Strata/Models."""
+    data_dir = str(_strata_app_settings().get("data_dir") or "").strip()
+    base = Path(data_dir) if data_dir else Path.home() / "Documents" / "Strata"
+    return base / "Models"
+
+
+def _strata_config_files() -> list[Path]:
+    """Конфиги моделей Strata (strata-*.json в install-директориях; *.json.bak
+    и *.log под маску не попадают). Пустой список, если установок нет."""
+    files: list[Path] = []
+    for install_dir in _strata_install_dirs():
+        files.extend(sorted(install_dir.glob("strata-*.json")))
+    return files
+
+
+def _strata_config_records() -> list[dict[str, Any]]:
+    """Распарсенные конфиги strata-*.json (список словарей)."""
+    records: list[dict[str, Any]] = []
+    for config_path in _strata_config_files():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            records.append(data)
+    return records
+
+
+def _strata_disk_models() -> list[dict[str, Any]]:
+    """Модели Strata на диске (работает и при выключенном приложении):
+    1. model_name из конфигов strata-*.json — это ровно те id, которые host
+       отдаёт в /v1/models при загруженном инстансе;
+    2. подпапки <data_dir>\\Models и файлы верхнего уровня *.gguf / *.strata,
+       на которые ни один конфиг не ссылается (multipart-части сворачиваем
+       по суффиксу -00001-of-00002; скрытые папки вроде .v3-update — нет).
+    Дедуп по casefold, не-чат модели (эмбеддинги, whisper, tts, rerank,
+    mmproj) отсеиваются. *.done-маркеры под маски *.gguf/*.strata не
+    попадают."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(model_id: str) -> None:
+        folded = model_id.casefold()
+        if not folded or folded in seen or is_non_chat_model(model_id):
+            return
+        seen.add(folded)
+        items.append({"id": model_id, "name": model_id})
+
+    # Абсолютные пути, на которые ссылается конфиг (args + qwen4_mtp):
+    # файлы/папки моделей, уже покрытые конфигом, отдельно не добавляем.
+    # Windows-пути в конфигах могут быть в любом регистре («models» vs
+    # «Models») — сравниваем через casefold.
+    referenced: set[str] = set()
+    for record in _strata_config_records():
+        model_name = str(record.get("model_name") or "").strip()
+        if model_name:
+            _add(model_name)
+        args = record.get("args")
+        if isinstance(args, list):
+            for arg in args:
+                value = str(arg or "").strip()
+                if re.match(r"^[A-Za-z]:[\\/]", value):
+                    referenced.add(value.casefold())
+        mtp = str(record.get("qwen4_mtp") or "").strip()
+        if mtp:
+            referenced.add(mtp.casefold())
+
+    models_dir = _strata_models_dir()
+    if models_dir.is_dir():
+        for child in sorted(models_dir.iterdir()):
+            try:
+                if child.is_dir():
+                    if child.name.startswith("."):
+                        continue
+                    prefix = str(child).casefold() + "\\"
+                    if any(path.startswith(prefix) for path in referenced):
+                        continue
+                    _add(child.name)
+                elif child.suffix.casefold() in (".gguf", ".strata"):
+                    if str(child).casefold() in referenced:
+                        continue
+                    _add(_STRATA_MULTIPART_RE.sub("", child.stem))
+            except OSError:
+                continue
+    items.sort(key=lambda item: item["id"].casefold())
+    return items
+
+
 def _merge_model_catalog(
     loaded_items: list[dict[str, Any]], disk_items: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -1301,8 +1448,9 @@ class ModelLoadBody(BaseModel):
 
     modelId: str = ""
     baseUrl: str = ""
-    # Подсказка типа движка с фронтенда ("lmstudio" | "basalt"); если пуста —
-    # определяем по порту в baseUrl (1234 → LM Studio, 8080 → Basalt).
+    # Подсказка типа движка с фронтенда ("lmstudio" | "basalt" | "strata");
+    # если пуста — определяем по порту в baseUrl (1234 → LM Studio,
+    # 8080 → Basalt, 47831 → Strata).
     engine: str = ""
 
 
@@ -1328,9 +1476,11 @@ async def models_catalog(
     Когда движок выключен, каталог отдаётся из последнего снимка v0-кэша
     (data/lms_models_cache.json), все модели помечаются ○. Fallback без v0,
     но с живым сервером — старая схема (/v1/models + lms ls, безопасна при
-    работающем сервисе). Basalt: /v1/models + папка. Не-чат модели
-    (эмбеддинги, whisper, tts, rerank, mmproj) исключаются из всех
-    источников."""
+    работающем сервисе). Basalt: /v1/models + папка. Strata: /v1/models
+    (только загруженные инстансы) + конфиги strata-*.json (model_name) и
+    папка <data_dir>\\Models — модели видны со статусом ○ даже при выключенном
+    приложении. Не-чат модели (эмбеддинги, whisper, tts, rerank, mmproj)
+    исключаются из всех источников."""
     settings = load_settings()
     effective_url = (base_url or str(settings.get("baseUrl") or "")).strip()
     engine_kind = _detect_engine_kind(effective_url, engine or "")
@@ -1372,6 +1522,11 @@ async def models_catalog(
     elif engine_kind == "basalt":
         disk_items = await run_in_threadpool(_basalt_disk_models)
         merged = _merge_model_catalog(loaded_items, disk_items)
+    elif engine_kind == "strata":
+        # Диск читается всегда (при выключенном Strata /v1/models пуст —
+        # все модели выйдут ○ «на диске»).
+        disk_items = await run_in_threadpool(_strata_disk_models)
+        merged = _merge_model_catalog(loaded_items, disk_items)
     else:
         merged = _merge_model_catalog(loaded_items, [])
     return {
@@ -1392,7 +1547,8 @@ async def models_load(payload: ModelLoadBody, request: Request) -> dict[str, Any
     загрузить выбранную (lms load <id> --yes) и дождаться модели в /v1/models.
     Basalt: добить старый basalt.exe и запустить лаунчер (uncensored/
     Abliterated → start_basalt_uncensored.bat, иначе start_basalt.bat),
-    ждать до 240 с. Под PIN-защитой (401 PIN_REQUIRED без входа)."""
+    ждать до 240 с. Strata: 501 — загрузка/выгрузка моделей выполняется в
+    самом приложении Strata. Под PIN-защитой (401 PIN_REQUIRED без входа)."""
     _require_engine_auth(request)
     model_id = _sanitize_model_id(payload.modelId)
     settings = load_settings()
@@ -1407,8 +1563,17 @@ async def models_load(payload: ModelLoadBody, request: Request) -> dict[str, Any
     if not engine_kind:
         raise HTTPException(
             400,
-            "Неизвестный тип движка: укажите engine пресета (lmstudio/basalt) "
-            "или порт 1234 (LM Studio) / 8080 (Basalt)",
+            "Неизвестный тип движка: укажите engine пресета (lmstudio/basalt/strata) "
+            "или порт 1234 (LM Studio) / 8080 (Basalt) / 47831 (Strata)",
+        )
+    if engine_kind == "strata":
+        # Явная ветка: strata НЕ должен проваливаться в _basalt_load_model
+        # (тот убил бы basalt.exe и запустил чужой лаунчер).
+        raise HTTPException(
+            501,
+            "Strata: загрузка/выгрузка моделей выполняется в самом приложении "
+            "Strata (strata-desktop.exe, порт 47831) — этот эндпоинт "
+            "предназначен для LM Studio и Basalt",
         )
     try:
         if engine_kind == "lmstudio":
@@ -1424,7 +1589,8 @@ async def models_load(payload: ModelLoadBody, request: Request) -> dict[str, Any
 async def models_unload(payload: ModelUnloadBody, request: Request) -> dict[str, Any]:
     """Ручная выгрузка моделей из памяти движка. LM Studio: «lms unload
     --all» — GUI остаётся открытым. Basalt: остановка basalt.exe (taskkill
-    /F /T /IM + ожидание исчезновения процесса). Под PIN-защитой."""
+    /F /T /IM + ожидание исчезновения процесса). Strata: 501 — загрузка/
+    выгрузка моделей выполняется в самом приложении Strata. Под PIN-защитой."""
     _require_engine_auth(request)
     settings = load_settings()
     base_url = (payload.baseUrl or str(settings.get("baseUrl") or "")).strip()
@@ -1438,8 +1604,16 @@ async def models_unload(payload: ModelUnloadBody, request: Request) -> dict[str,
     if not engine_kind:
         raise HTTPException(
             400,
-            "Неизвестный тип движка: укажите engine пресета (lmstudio/basalt) "
-            "или порт 1234 (LM Studio) / 8080 (Basalt)",
+            "Неизвестный тип движка: укажите engine пресета (lmstudio/basalt/strata) "
+            "или порт 1234 (LM Studio) / 8080 (Basalt) / 47831 (Strata)",
+        )
+    if engine_kind == "strata":
+        # Явная ветка: strata НЕ должен добивать basalt.exe (else-ниже).
+        raise HTTPException(
+            501,
+            "Strata: загрузка/выгрузка моделей выполняется в самом приложении "
+            "Strata (strata-desktop.exe, порт 47831) — этот эндпоинт "
+            "предназначен для LM Studio и Basalt",
         )
     if engine_kind == "lmstudio":
         if not await _probe_models_endpoint(base_url):

@@ -63,10 +63,19 @@ interface EnginePreset {
   processName?: string;
 }
 
+// Значения по умолчанию для пресета Strata: используются во встроенном
+// пресете ниже и в миграции пустых команд в сохранённых записях localStorage.
+const STRATA_START_COMMAND =
+  "C:\\Users\\Nekromant\\AppData\\Local\\Programs\\Strata\\strata-desktop.exe";
+const STRATA_PROCESS_NAME = "strata-desktop.exe";
+
 // Единый встроенный пресет Basalt: запуск всегда через start_basalt.bat;
 // для uncensored/Abliterated-моделей кнопка «⬇ Загрузить» сама поднимает
 // движок через start_basalt_uncensored.bat (backend _basalt_load_model),
 // отдельного пресета «Basalt (Без цензуры)» больше нет.
+// Strata: startCommand — strata-desktop.exe (desktop-приложение поднимает
+// Node host на порту 47831 с OpenAI-совместимым API); лаунчеры run-*.bat из
+// install-директории НЕ подходят — они стартуют инстанс на порту 8080.
 const BUILTIN_PRESETS: EnginePreset[] = [
   {
     id: "basalt",
@@ -89,6 +98,8 @@ const BUILTIN_PRESETS: EnginePreset[] = [
     label: "Strata",
     baseUrl: "http://localhost:47831/v1",
     apiKey: "strata-local",
+    startCommand: STRATA_START_COMMAND,
+    processName: STRATA_PROCESS_NAME,
   },
 ];
 
@@ -203,28 +214,69 @@ const LEGACY_BASEALT_LABELS = new Set([
   "basalt uncensored",
 ]);
 
+// Запись относится к Strata: id/label «strata» или порт 47831 в baseUrl
+// (кастомный пресет могли назвать как угодно, но URL host-а узнаваем).
+function isStrataRecord(id: string, label: string, baseUrl: string): boolean {
+  const idFold = id.trim().toLowerCase();
+  const labelFold = label.trim().toLowerCase();
+  return (
+    idFold === "strata" ||
+    labelFold === "strata" ||
+    baseUrl.toLowerCase().includes(":47831")
+  );
+}
+
 function migrateEnginePresetStorage() {
   try {
     // 1. Пользовательские пресеты: выбрасываем записи, дублирующие удалённые
-    //    встроенные Basalt-пресеты (по id или по старому названию).
+    //    встроенные Basalt-пресеты (по id или по старому названию); для
+    //    записей Strata с пустыми startCommand/processName заполняем
+    //    значения по умолчанию (пользовательские правки не трогаем).
     const raw = window.localStorage.getItem(ENGINE_PRESETS_STORAGE_KEY);
     if (raw) {
       const parsed: unknown = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        const cleaned = parsed.filter((item) => {
-          if (!item || typeof item !== "object") return true;
-          const record = item as Record<string, unknown>;
-          const id = String(record.id ?? "").trim().toLowerCase();
-          const label = String(record.label ?? "").trim().toLowerCase();
-          return !LEGACY_BASEALT_PRESET_IDS.has(id) && !LEGACY_BASEALT_LABELS.has(label);
-        });
-        if (cleaned.length !== parsed.length) {
+        let filled = false;
+        const cleaned = parsed
+          .filter((item) => {
+            if (!item || typeof item !== "object") return true;
+            const record = item as Record<string, unknown>;
+            const id = String(record.id ?? "").trim().toLowerCase();
+            const label = String(record.label ?? "").trim().toLowerCase();
+            return !LEGACY_BASEALT_PRESET_IDS.has(id) && !LEGACY_BASEALT_LABELS.has(label);
+          })
+          .map((item) => {
+            if (!item || typeof item !== "object") return item;
+            const record = item as Record<string, unknown>;
+            if (
+              !isStrataRecord(
+                String(record.id ?? ""),
+                String(record.label ?? ""),
+                String(record.baseUrl ?? ""),
+              )
+            ) {
+              return item;
+            }
+            const next = { ...record };
+            if (!String(next.startCommand ?? "").trim()) {
+              next.startCommand = STRATA_START_COMMAND;
+              filled = true;
+            }
+            if (!String(next.processName ?? "").trim()) {
+              next.processName = STRATA_PROCESS_NAME;
+              filled = true;
+            }
+            return next;
+          });
+        if (cleaned.length !== parsed.length || filled) {
           window.localStorage.setItem(ENGINE_PRESETS_STORAGE_KEY, JSON.stringify(cleaned));
         }
       }
     }
     // 2. Overrides: удаляем записи удалённых встроенных пресетов; для
-    //    «basalt» (единый пресет) пользовательские правки сохраняем.
+    //    «basalt» (единый пресет) пользовательские правки сохраняем. Для
+    //    Strata-ключей с пустыми startCommand/processName заполняем
+    //    значения по умолчанию — встроенный пресет теперь их содержит.
     const rawOverrides = window.localStorage.getItem(ENGINE_PRESET_OVERRIDES_STORAGE_KEY);
     if (rawOverrides) {
       const parsedOverrides: unknown = JSON.parse(rawOverrides);
@@ -234,6 +286,27 @@ function migrateEnginePresetStorage() {
         for (const legacyId of LEGACY_BASEALT_PRESET_IDS) {
           if (legacyId in record) {
             delete record[legacyId];
+            changed = true;
+          }
+        }
+        for (const [key, value] of Object.entries(record)) {
+          if (!value || typeof value !== "object") continue;
+          const override = value as Record<string, unknown>;
+          if (
+            !isStrataRecord(
+              key,
+              String(override.label ?? ""),
+              String(override.baseUrl ?? ""),
+            )
+          ) {
+            continue;
+          }
+          if (!String(override.startCommand ?? "").trim()) {
+            override.startCommand = STRATA_START_COMMAND;
+            changed = true;
+          }
+          if (!String(override.processName ?? "").trim()) {
+            override.processName = STRATA_PROCESS_NAME;
             changed = true;
           }
         }
@@ -1063,7 +1136,8 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   // ─── Единый каталог моделей (в памяти + на диске) ─────────────────────────
   // Бэкенд: GET /api/settings/models/catalog (read-only, без PIN). Тип
   // движка передаём подсказкой из id пресета; если пресет кастомный — бэкенд
-  // угадает по порту в baseUrl (1234 → LM Studio, 8080 → Basalt).
+  // угадает по порту в baseUrl (1234 → LM Studio, 8080 → Basalt,
+  // 47831 → Strata).
 
   const engineHintFor = (preset: EnginePreset | null): string => {
     const id = (preset?.id ?? "").toLowerCase();
@@ -1071,6 +1145,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     if (id.includes("lmstudio") || id.includes("lm-studio") || id.includes("lm studio")) {
       return "lmstudio";
     }
+    if (id.includes("strata")) return "strata";
     return "";
   };
 
