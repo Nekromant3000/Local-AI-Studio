@@ -90,6 +90,11 @@ export interface ModelCatalogResult {
   baseUrl: string;
   /** /v1/models ответил: false — движок выключен (тогда models без loaded). */
   engineOnline: boolean;
+  /** Движок работает, даже если /v1/models пуст (модель ещё грузится в
+   *  память): Strata — процесс strata-desktop.exe или порт 47831; для
+   *  остальных движков равен engineOnline. По флагу разблокируется
+   *  кнопка «Выгрузить». */
+  engineRunning?: boolean;
   models: CatalogModel[];
   /** Сколько моделей каталога сейчас в памяти движка. */
   loadedCount: number;

@@ -551,6 +551,10 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [catalog, setCatalog] = useState<CatalogModel[] | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
+  // Движок работает, даже пока /v1/models пуст (модель ещё грузится): для
+  // Strata это процесс strata-desktop.exe или порт 47831 (engineRunning из
+  // каталога). Разблокирует кнопку «Выгрузить» до появления моделей в памяти.
+  const [catalogEngineRunning, setCatalogEngineRunning] = useState(false);
   const [memoryAction, setMemoryAction] = useState<"idle" | "loading" | "unloading">("idle");
   const [memoryStatus, setMemoryStatus] = useState<{
     kind: "ok" | "warn" | "error" | "info";
@@ -1157,6 +1161,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     if (!url) {
       setCatalog(null);
       setCatalogError(null);
+      setCatalogEngineRunning(false);
       return;
     }
     const hint = engineHintFor(presetOverride ?? controlEnginePreset);
@@ -1165,10 +1170,12 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
       const result = await api.getModelCatalog(url, hint || undefined);
       setCatalog(result.models);
       setCatalogError(result.diskError ?? null);
+      setCatalogEngineRunning(result.engineRunning ?? result.engineOnline);
       syncModelSelectionWithCatalog(result.models);
     } catch (error) {
       setCatalog(null);
       setCatalogError(extractErrorMessage(error));
+      setCatalogEngineRunning(false);
     } finally {
       setCatalogLoading(false);
     }
@@ -1209,6 +1216,17 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   );
   // Выбранный id модели (селект или ручной ввод) — для кнопки «Загрузить».
   const selectedModelId = (modelManual ? modelDraft.trim() : settings.model).trim();
+
+  // Текущий управляемый движок — Strata (id/лейбл пресета или порт 47831 в
+  // baseUrl). У Strata «Выгрузить» разблокирован, пока движок работает
+  // (engineRunning), даже если /v1/models пуст: модель ещё грузится в память,
+  // но инстансы/процесс уже есть — выгрузка штатная операция.
+  const isStrataEngine =
+    engineHintFor(controlEnginePreset) === "strata" ||
+    settings.baseUrl.toLowerCase().includes(":47831");
+  const strataEngineRunning = isStrataEngine && catalogEngineRunning;
+  const canUnloadModels =
+    memoryAction === "idle" && (loadedModelCount > 0 || strataEngineRunning);
 
   const applyEnginePreset = async (preset: EnginePreset) => {
     setBaseUrl(preset.baseUrl);
@@ -2129,7 +2147,11 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
               </div>
               {/* Ручной Load/Unload моделей в память движка. LM Studio:
                   lms load/unload --all (GUI остаётся открытым); Basalt:
-                  добитие basalt.exe + запуск лаунчера. Под PIN-защитой. */}
+                  добитие basalt.exe + запуск лаунчера; Strata: загрузка
+                  через Node host и выгрузка ВСЕХ инстансов — кнопка
+                  «Выгрузить» разблокирована, пока движок работает, даже
+                  если /v1/models пуст (модель ещё грузится). Под PIN-
+                  защитой. */}
               <div className="mt-1.5 flex items-center gap-1.5">
                 <button
                   type="button"
@@ -2153,11 +2175,13 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   type="button"
                   className="btn flex-1 text-[10px]"
                   onClick={() => void unloadModelsFromMemory()}
-                  disabled={memoryAction !== "idle" || loadedModelCount === 0}
+                  disabled={!canUnloadModels}
                   title={
                     loadedModelCount
-                      ? "Выгрузить модели из памяти движка и освободить ресурсы (LM Studio: lms unload --all, GUI остаётся открытым; Basalt: остановка basalt.exe)"
-                      : "В памяти движка нет загруженных моделей"
+                      ? "Выгрузить модели из памяти движка и освободить ресурсы (LM Studio: lms unload --all, GUI остаётся открытым; Basalt: остановка basalt.exe; Strata: выгрузка всех инстансов)"
+                      : strataEngineRunning
+                        ? "Движок Strata работает (модель ещё грузится или /v1/models пуст) — выгрузить инстансы из памяти"
+                        : "В памяти движка нет загруженных моделей"
                   }
                 >
                   {memoryAction === "unloading" ? (

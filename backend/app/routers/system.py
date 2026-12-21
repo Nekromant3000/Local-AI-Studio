@@ -473,12 +473,13 @@ def _is_lmstudio_target(process_name: str, base_url: str, engine: str) -> bool:
     }
 
 
-def _lms_port_listening(port: int | None) -> bool:
+def _port_listening(port: int | None) -> bool:
     """Слушает ли порт что-либо (синхронный зонд, таймаут 0.5 с): жив ли
-    сервер LM Studio/Bionic. Нужно, чтобы не запускать lms CLI при выключенном
-    сервисе: ЛЮБАЯ команда lms (ls/ps/unload/load/server status) при остановке
-    сама поднимает headless-сервис Bionic («Starting local model service...»),
-    и процесс «воскрешается» сразу после остановки."""
+    движок (LM Studio/Bionic, хост Strata). Нужно, чтобы не запускать lms CLI
+    при выключенном сервисе: ЛЮБАЯ команда lms (ls/ps/unload/load/server
+    status) при остановке сама поднимает headless-сервис Bionic
+    («Starting local model service...»), и процесс «воскрешается» сразу
+    после остановки."""
     if not port:
         return False
     try:
@@ -504,7 +505,7 @@ def _lmstudio_full_stop(
     Возвращает тот же формат, что _engine_stop_sequence:
     {"wasRunning", "stopped", "killed", "stopCommandDone"}."""
     was_running = any(_tasklist_running(name) for name in _LMS_FAMILY_PROCESS_NAMES)
-    server_up = _lms_port_listening(_url_port(base_url) or 1234)
+    server_up = _port_listening(_url_port(base_url) or 1234)
     if not was_running and not server_up:
         return {
             "wasRunning": False,
@@ -731,6 +732,9 @@ STRATA_SETTINGS_FILE = STRATA_APP_DIR / "app-settings.json"
 STRATA_EXE = Path(
     os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")
 ) / "Programs" / "Strata" / "strata-desktop.exe"
+# Имя процесса лаунчера Strata: по нему (и порту 47831) определяем, что
+# движок работает, даже если /v1/models ещё пуст (идёт загрузка модели).
+STRATA_PROCESS_NAME = STRATA_EXE.name
 # Multipart-суффикс gguf: Qwen...-00001-of-00002 → Qwen... (части сворачиваем
 # в одну модель).
 _STRATA_MULTIPART_RE = re.compile(r"-\d{5}-of-\d{5}$")
@@ -1340,12 +1344,22 @@ async def _fetch_v1_model_ids(base_url: str) -> list[str]:
 
 
 async def _wait_model_in_v1_models(
-    base_url: str, model_ids: list[str], timeout_s: float, poll_s: float = 3.0
+    base_url: str,
+    model_ids: list[str],
+    timeout_s: float,
+    poll_s: float = 3.0,
+    match_loose: bool = False,
 ) -> bool:
     """Опрашивает /v1/models, пока любая из model_ids не появится там (точное
     совпадение или префикс, без учёта регистра). Basalt грузит 34-гиговую
     модель несколько минут, поэтому таймауты здесь щедрые — не 25 с, как
-    у готовности движка."""
+    у готовности движка.
+
+    match_loose=True — плюс нестрогая проверка: target является подстрокой
+    served_id или наоборот. Нужно Strata: хост может отдать в /v1/models
+    полный id (qwen3.8-flash-next-iq3_s) вместо stem конфига (iq3_s) и
+    обратно — точное сравнение с одним идентификатором давало бы ложный
+    таймаут у уже загруженной модели."""
     folded_ids = [model_id.casefold() for model_id in model_ids if model_id]
     if not folded_ids:
         return False
@@ -1353,7 +1367,9 @@ async def _wait_model_in_v1_models(
     while True:
         served = [item.casefold() for item in await _fetch_v1_model_ids(base_url)]
         if any(
-            served_id == target or served_id.startswith(target)
+            served_id == target
+            or served_id.startswith(target)
+            or (match_loose and (target in served_id or served_id in target))
             for served_id in served
             for target in folded_ids
         ):
@@ -1471,7 +1487,10 @@ async def _basalt_load_model(base_url: str, model_id: str) -> dict[str, Any]:
 
 _STRATA_HOST_START_TIMEOUT_S = 60.0  # ожидание хоста после запуска лаунчера
 _STRATA_LOAD_TIMEOUT_S = 600.0       # job загрузки модели (55 ГБ — минуты)
-_STRATA_SERVED_WAIT_S = 120.0        # модель в /v1/models после job done
+# Модель появляется в /v1/models после job done: крупные модели грузятся в
+# память 2–3 минуты (qwen3.8-flash-next-iq3_s ~55 ГБ), поэтому ждём щедрые
+# 300 с — раньше (120 с) таймаут обрывался, хотя модель успешно догружалась.
+_STRATA_SERVED_WAIT_S = 300.0
 
 
 def _strata_origin(base_url: str) -> str:
@@ -1521,6 +1540,16 @@ async def _ensure_strata_host(origin: str) -> bool:
         if time.monotonic() >= deadline:
             return False
         await asyncio.sleep(1.0)
+
+
+def _strata_engine_running(base_url: str) -> bool:
+    """Существует ли движок Strata: слушает порт 47831 ИЛИ жив процесс
+    strata-desktop.exe. Нужно, чтобы кнопка «Выгрузить» оставалась
+    разблокированной, пока движок работает, даже если /v1/models ещё пуст
+    (модель догружается в память, инстанс не ready). Синхронно (socket +
+    tasklist) — снаружи оборачивать run_in_threadpool."""
+    port = _url_port(base_url) or STRATA_PORT
+    return _port_listening(port) or _tasklist_running(STRATA_PROCESS_NAME)
 
 
 def _strata_error_text(response: httpx.Response) -> str:
@@ -1617,8 +1646,9 @@ async def _strata_load_model(base_url: str, model_id: str) -> dict[str, Any]:
     strata-desktop.exe, если порт мёртв), маппим id каталога (model_name) в
     stem конфига, шлём POST /api/native/operations {kind:'load'} (хост сам
     выгружает все инстансы) и поллим job в /api/native до 600 с (qwen4
-    balanced грузит ~55 ГБ). После done ждём модель в /v1/models до 120 с —
-    статус ready у инстанса может появиться чуть позже завершения job."""
+    balanced грузит ~55 ГБ). После done ждём модель в /v1/models до 300 с
+    (крупные модели грузятся в память 2–3 минуты), сверяя id нестрого: хост
+    может отдать полный id вместо stem конфига и обратно."""
     origin = _strata_origin(base_url)
     if not await _ensure_strata_host(origin):
         raise LLMError(
@@ -1675,7 +1705,9 @@ async def _strata_load_model(base_url: str, model_id: str) -> dict[str, Any]:
                 504,
             )
         await asyncio.sleep(3.0)
-    loaded = await _wait_model_in_v1_models(base_url, served_ids, _STRATA_SERVED_WAIT_S)
+    loaded = await _wait_model_in_v1_models(
+        base_url, served_ids, _STRATA_SERVED_WAIT_S, match_loose=True
+    )
     return {"loaded": loaded}
 
 
@@ -1771,6 +1803,12 @@ async def models_catalog(
             engine_online = True
         except LLMError:
             loaded_items = []
+    # Движок «работает» даже при пустом /v1/models (модель ещё грузится в
+    # память): для Strata это процесс strata-desktop.exe или порт 47831 —
+    # по этому флагу фронтенд разблокирует кнопку «Выгрузить».
+    engine_running = engine_online
+    if not engine_running and engine_kind == "strata" and effective_url:
+        engine_running = await run_in_threadpool(_strata_engine_running, effective_url)
     disk_items: list[dict[str, Any]] = []
     disk_error: str | None = None
     if engine_kind == "lmstudio":
@@ -1812,6 +1850,7 @@ async def models_catalog(
         "engine": engine_kind or None,
         "baseUrl": effective_url,
         "engineOnline": engine_online,
+        "engineRunning": engine_running,
         "models": merged,
         "loadedCount": sum(1 for item in merged if item["loaded"]),
         "count": len(merged),
