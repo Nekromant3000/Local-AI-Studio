@@ -726,6 +726,11 @@ STRATA_APP_DIR = Path(
     os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")
 ) / "Strata"
 STRATA_SETTINGS_FILE = STRATA_APP_DIR / "app-settings.json"
+# Лаунчер хоста: strata-desktop.exe поднимает Node host (порт 47831) —
+# автозапуск при выключенном хосте для удалённой загрузки моделей.
+STRATA_EXE = Path(
+    os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")
+) / "Programs" / "Strata" / "strata-desktop.exe"
 # Multipart-суффикс gguf: Qwen...-00001-of-00002 → Qwen... (части сворачиваем
 # в одну модель).
 _STRATA_MULTIPART_RE = re.compile(r"-\d{5}-of-\d{5}$")
@@ -1443,6 +1448,280 @@ async def _basalt_load_model(base_url: str, model_id: str) -> dict[str, Any]:
     }
 
 
+# ─── Strata: удалённая загрузка/выгрузка моделей через Node host ────────────
+# strata-desktop.exe поднимает Node host на порту 47831 (тот же baseUrl, что
+# у каталога):
+#   GET  /api/health                         — жив ли хост;
+#   GET  /api/native                         — состояние: instances[] (id=uuid,
+#                                              apiModelId, model=stem конфига,
+#                                              status: loading|ready|error,
+#                                              label), jobs[] (id, kind, state:
+#                                              running|done|error, error),
+#                                              installed.models[] (model=stem,
+#                                              model_name);
+#   POST /api/native/operations {kind:'load', args:{model:<stem>}}
+#                                            — 202 + job; хост сам выгружает
+#                                              ВСЕ инстансы и ждёт готовности
+#                                              движка (до 600 с);
+#   POST /api/native/instances/<uuid>/unload — выгрузка инстанса.
+# Ошибки хоста — {error: "<текст>"} (409 — «движок занят», 400 — прочее).
+# id в каталоге LAS — model_name из strata-*.json (например
+# qwen3.8-flash-next-iq3_s), а аргумент load — stem конфига (iq3_s): маппинг
+# через installed.models хоста либо конфиги на диске.
+
+_STRATA_HOST_START_TIMEOUT_S = 60.0  # ожидание хоста после запуска лаунчера
+_STRATA_LOAD_TIMEOUT_S = 600.0       # job загрузки модели (55 ГБ — минуты)
+_STRATA_SERVED_WAIT_S = 120.0        # модель в /v1/models после job done
+
+
+def _strata_origin(base_url: str) -> str:
+    """Origin (scheme://host:port) из baseUrl: API Node-хоста живёт в корне
+    сервера, НЕ под /v1 (normalize_base_url добавляет /v1)."""
+    parsed = urlparse(normalize_base_url(base_url))
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+async def _strata_host_up(origin: str) -> bool:
+    """Отвечает ли Node host Strata: любой HTTP-ответ на /api/health (даже
+    4xx/5xx) означает, что порт 47831 слушает."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.0)) as client:
+            await client.get(f"{origin}/api/health")
+        return True
+    except httpx.HTTPError:
+        return False
+
+
+async def _ensure_strata_host(origin: str) -> bool:
+    """Хост жив: если порт не слушает — автозапуск strata-desktop.exe (GUI,
+    без окна консоли) и ожидание /api/health до 60 с. True — хост поднялся,
+    False — не дождались за отведённое время."""
+    if await _strata_host_up(origin):
+        return True
+    if not STRATA_EXE.is_file():
+        raise LLMError(
+            f"Хост Strata (порт {STRATA_PORT}) не запущен, и strata-desktop.exe "
+            f"не найден: {STRATA_EXE}",
+            503,
+        )
+    try:
+        subprocess.Popen(
+            [str(STRATA_EXE)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except OSError as exc:
+        raise LLMError(f"Не удалось запустить Strata ({STRATA_EXE}): {exc}", 500) from exc
+    deadline = time.monotonic() + _STRATA_HOST_START_TIMEOUT_S
+    while True:
+        if await _strata_host_up(origin):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(1.0)
+
+
+def _strata_error_text(response: httpx.Response) -> str:
+    """Текст ошибки хоста из ответа ({error: "<сообщение>"}) или fallback."""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        message = str(payload.get("error") or "").strip()
+        if message:
+            return message[:300]
+    return f"Хост Strata ответил кодом {response.status_code}"
+
+
+async def _strata_native_state(origin: str) -> dict[str, Any]:
+    """GET {origin}/api/native — состояние хоста (instances, jobs, installed).
+    Ошибку хоста (4xx/5xx) прокидываем как LLMError с её статусом."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
+            response = await client.get(f"{origin}/api/native")
+    except httpx.HTTPError as exc:
+        raise LLMError(
+            f"Хост Strata недоступен ({origin}/api/native): {exc}", 503
+        ) from exc
+    if response.status_code >= 400:
+        raise LLMError(_strata_error_text(response), response.status_code)
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise LLMError(
+            "Хост Strata ответил некорректным JSON на /api/native", 502
+        ) from exc
+    return payload if isinstance(payload, dict) else {}
+
+
+def _strata_find_stem_on_disk(model_id: str) -> tuple[str, str] | None:
+    """(stem, model_name) из дискового конфига strata-*.json, чей stem или
+    model_name совпадает с model_id (без учёта регистра), иначе None.
+    Синхронно: обёртка run_in_threadpool — снаружи."""
+    folded = model_id.casefold()
+    for config_path in _strata_config_files():
+        stem = config_path.name
+        if not (stem.startswith("strata-") and stem.endswith(".json")):
+            continue
+        stem = stem[len("strata-") : -len(".json")]
+        name = ""
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                name = str(data.get("model_name") or "").strip()
+        except (OSError, ValueError):
+            pass
+        if folded == stem.casefold() or (name and folded == name.casefold()):
+            return stem, name
+    return None
+
+
+async def _strata_resolve_model(base_url: str, model_id: str) -> tuple[str, list[str]]:
+    """id из каталога LAS (modelId) → (stem конфига, id для ожидания в
+    /v1/models). Stem — аргумент load (хост проверяет strata-<stem>.json в
+    installed.models). Источники: 1) installed.models живого хоста; 2) конфиги
+    strata-*.json на диске (fallback, хост может быть ещё подниматься)."""
+    folded = model_id.casefold()
+    if await _strata_host_up(_strata_origin(base_url)):
+        try:
+            state = await _strata_native_state(_strata_origin(base_url))
+            installed = state.get("installed")
+            models = installed.get("models") if isinstance(installed, dict) else None
+            for entry in models if isinstance(models, list) else []:
+                if not isinstance(entry, dict):
+                    continue
+                stem = str(entry.get("model") or "").strip()
+                name = str(entry.get("model_name") or "").strip()
+                if stem and (folded == stem.casefold() or folded == name.casefold()):
+                    served = list(dict.fromkeys(item for item in (stem, name, model_id) if item))
+                    return stem, served
+        except LLMError:
+            pass  # хост моргнул между проверкой и запросом — уходим на диск
+    found = await run_in_threadpool(_strata_find_stem_on_disk, model_id)
+    if found:
+        stem, name = found
+        served = list(dict.fromkeys(item for item in (stem, name, model_id) if item))
+        return stem, served
+    raise LLMError(
+        f"Модель {model_id} не найдена в каталоге Strata (установленные модели "
+        "или конфиги strata-*.json)",
+        400,
+    )
+
+
+async def _strata_load_model(base_url: str, model_id: str) -> dict[str, Any]:
+    """Загрузка модели в Strata: поднимаем Node host (автозапуск
+    strata-desktop.exe, если порт мёртв), маппим id каталога (model_name) в
+    stem конфига, шлём POST /api/native/operations {kind:'load'} (хост сам
+    выгружает все инстансы) и поллим job в /api/native до 600 с (qwen4
+    balanced грузит ~55 ГБ). После done ждём модель в /v1/models до 120 с —
+    статус ready у инстанса может появиться чуть позже завершения job."""
+    origin = _strata_origin(base_url)
+    if not await _ensure_strata_host(origin):
+        raise LLMError(
+            f"Хост Strata не поднялся за {_STRATA_HOST_START_TIMEOUT_S:.0f} с "
+            f"({origin}/api/health) — запустите strata-desktop.exe вручную",
+            504,
+        )
+    stem, served_ids = await _strata_resolve_model(base_url, model_id)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+            response = await client.post(
+                f"{origin}/api/native/operations",
+                json={"kind": "load", "args": {"model": stem}},
+            )
+    except httpx.HTTPError as exc:
+        raise LLMError(f"Хост Strata недоступен для загрузки: {exc}", 503) from exc
+    if response.status_code >= 400:
+        # 409 — параллельная операция движка или активные запросы;
+        # 400 — «модель не установлена» и прочее.
+        raise LLMError(_strata_error_text(response), response.status_code)
+    job_id = ""
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            job_id = str(payload.get("id") or "")
+    except ValueError:
+        pass
+    deadline = time.monotonic() + _STRATA_LOAD_TIMEOUT_S
+    while True:
+        state = await _strata_native_state(origin)
+        jobs = state.get("jobs")
+        candidates = [
+            entry
+            for entry in (jobs if isinstance(jobs, list) else [])
+            if isinstance(entry, dict) and entry.get("kind") == "load"
+        ]
+        job = None
+        if job_id:
+            job = next(
+                (entry for entry in candidates if entry.get("id") == job_id), None
+            )
+        if job is None and candidates:
+            job = candidates[-1]  # job не нашли по id — берём последний load
+        job_state = str((job or {}).get("state") or "")
+        if job_state == "done":
+            break
+        if job_state == "error":
+            detail = str((job or {}).get("error") or "неизвестная ошибка").strip()
+            raise LLMError(f"Strata: не удалось загрузить {model_id}: {detail[:300]}", 500)
+        if time.monotonic() >= deadline:
+            raise LLMError(
+                f"Strata: загрузка {model_id} не завершилась за "
+                f"{_STRATA_LOAD_TIMEOUT_S:.0f} с",
+                504,
+            )
+        await asyncio.sleep(3.0)
+    loaded = await _wait_model_in_v1_models(base_url, served_ids, _STRATA_SERVED_WAIT_S)
+    return {"loaded": loaded}
+
+
+async def _strata_unload_models(base_url: str) -> dict[str, Any]:
+    """Выгрузка ВСЕХ инстансов Strata из памяти (фронтенд не передаёт modelId
+    при unload): если хост (47831) не поднят, в памяти ничего нет —
+    wasRunning=False (автозапуск не нужен). Каждый инстанс —
+    POST /api/native/instances/<uuid>/unload; «no longer loaded» (инстанс уже
+    пропал) считается успехом; активные запросы модели — ошибка хоста (409),
+    её честно сообщаем (unloaded=False)."""
+    origin = _strata_origin(base_url)
+    if not await _strata_host_up(origin):
+        return {"wasRunning": False, "unloaded": True}
+    state = await _strata_native_state(origin)
+    instances = state.get("instances")
+    instance_ids = [
+        str(entry.get("id") or "")
+        for entry in (instances if isinstance(instances, list) else [])
+        if isinstance(entry, dict) and str(entry.get("id") or "")
+    ]
+    if not instance_ids:
+        return {"wasRunning": False, "unloaded": True}
+    errors: list[str] = []
+    unloaded = 0
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+        for instance_id in instance_ids:
+            try:
+                response = await client.post(
+                    f"{origin}/api/native/instances/{instance_id}/unload"
+                )
+            except httpx.HTTPError as exc:
+                errors.append(f"{instance_id}: {exc}")
+                continue
+            if response.status_code < 400:
+                unloaded += 1
+                continue
+            message = _strata_error_text(response)
+            if "no longer loaded" in message.casefold():
+                unloaded += 1  # инстанс уже выгружен — цель достигнута
+            else:
+                errors.append(message)
+    if errors and not unloaded:
+        raise LLMError("Strata: не удалось выгрузить модели: " + "; ".join(errors)[:300], 409)
+    return {"wasRunning": True, "unloaded": not errors}
+
+
 class ModelLoadBody(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -1547,8 +1826,10 @@ async def models_load(payload: ModelLoadBody, request: Request) -> dict[str, Any
     загрузить выбранную (lms load <id> --yes) и дождаться модели в /v1/models.
     Basalt: добить старый basalt.exe и запустить лаунчер (uncensored/
     Abliterated → start_basalt_uncensored.bat, иначе start_basalt.bat),
-    ждать до 240 с. Strata: 501 — загрузка/выгрузка моделей выполняется в
-    самом приложении Strata. Под PIN-защитой (401 PIN_REQUIRED без входа)."""
+    ждать до 240 с. Strata: поднять Node host (автозапуск strata-desktop.exe,
+    если порт 47831 мёртв), POST /api/native/operations {kind:'load'} и
+    поллить job до 600 с, затем ждать модель в /v1/models. Под PIN-защитой
+    (401 PIN_REQUIRED без входа)."""
     _require_engine_auth(request)
     model_id = _sanitize_model_id(payload.modelId)
     settings = load_settings()
@@ -1566,18 +1847,11 @@ async def models_load(payload: ModelLoadBody, request: Request) -> dict[str, Any
             "Неизвестный тип движка: укажите engine пресета (lmstudio/basalt/strata) "
             "или порт 1234 (LM Studio) / 8080 (Basalt) / 47831 (Strata)",
         )
-    if engine_kind == "strata":
-        # Явная ветка: strata НЕ должен проваливаться в _basalt_load_model
-        # (тот убил бы basalt.exe и запустил чужой лаунчер).
-        raise HTTPException(
-            501,
-            "Strata: загрузка/выгрузка моделей выполняется в самом приложении "
-            "Strata (strata-desktop.exe, порт 47831) — этот эндпоинт "
-            "предназначен для LM Studio и Basalt",
-        )
     try:
         if engine_kind == "lmstudio":
             outcome = await _lmstudio_load_model(base_url, model_id)
+        elif engine_kind == "strata":
+            outcome = await _strata_load_model(base_url, model_id)
         else:
             outcome = await _basalt_load_model(base_url, model_id)
     except LLMError as exc:
@@ -1589,8 +1863,9 @@ async def models_load(payload: ModelLoadBody, request: Request) -> dict[str, Any
 async def models_unload(payload: ModelUnloadBody, request: Request) -> dict[str, Any]:
     """Ручная выгрузка моделей из памяти движка. LM Studio: «lms unload
     --all» — GUI остаётся открытым. Basalt: остановка basalt.exe (taskkill
-    /F /T /IM + ожидание исчезновения процесса). Strata: 501 — загрузка/
-    выгрузка моделей выполняется в самом приложении Strata. Под PIN-защитой."""
+    /F /T /IM + ожидание исчезновения процесса). Strata: выгрузка ВСЕХ
+    инстансов (POST /api/native/instances/<uuid>/unload); если хост (47831)
+    выключен, в памяти ничего нет. Под PIN-защитой."""
     _require_engine_auth(request)
     settings = load_settings()
     base_url = (payload.baseUrl or str(settings.get("baseUrl") or "")).strip()
@@ -1608,13 +1883,11 @@ async def models_unload(payload: ModelUnloadBody, request: Request) -> dict[str,
             "или порт 1234 (LM Studio) / 8080 (Basalt) / 47831 (Strata)",
         )
     if engine_kind == "strata":
-        # Явная ветка: strata НЕ должен добивать basalt.exe (else-ниже).
-        raise HTTPException(
-            501,
-            "Strata: загрузка/выгрузка моделей выполняется в самом приложении "
-            "Strata (strata-desktop.exe, порт 47831) — этот эндпоинт "
-            "предназначен для LM Studio и Basalt",
-        )
+        try:
+            outcome = await _strata_unload_models(base_url)
+        except LLMError as exc:
+            raise HTTPException(exc.status_code, exc.message) from exc
+        return {"ok": True, "engine": "strata", **outcome}
     if engine_kind == "lmstudio":
         if not await _probe_models_endpoint(base_url):
             # Движок выключен: lms CLI сам поднял бы сервис (Bionic
