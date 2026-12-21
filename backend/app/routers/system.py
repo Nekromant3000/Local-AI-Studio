@@ -1310,6 +1310,57 @@ def _merge_model_catalog(
     return merged
 
 
+def _strata_merge_catalog(
+    loaded_items: list[dict[str, Any]], disk_items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Каталог Strata: /v1/models отдаёт stem конфига («iq3_s»), а дисковый
+    каталог — model_name («qwen3.8-flash-next-iq3_s»): точная дедупликация по
+    id давала бы пару-дубликат (● stem + ○ полное имя) одной и той же модели.
+    Сопоставляем загруженное с диском по нормализованному ключу (без префикса
+    семейства — как sameModelName хоста) и сливаем в одну запись
+    loaded=true: id/name берём дисковые (полное model_name — его фронтенд
+    шлёт в запросах, хост резолвит оба варианта), thinking-уровни
+    пересчитываем по дисковому id (у голого stem семейства нет — уровни были
+    бы пустыми). Все дисковые варианты той же модели из списка ○ исключаются."""
+    disk_by_key: dict[str, list[dict[str, Any]]] = {}
+    for item in disk_items:
+        key = _strata_model_key(str(item.get("id") or ""))
+        if key:
+            disk_by_key.setdefault(key, []).append(item)
+    taken: set[str] = set()
+    aligned: list[dict[str, Any]] = []
+    for item in loaded_items:
+        model_id = str(item.get("id") or "").strip()
+        group = disk_by_key.get(_strata_model_key(model_id)) if model_id else None
+        if not group:
+            aligned.append(item)
+            continue
+        # Все дисковые варианты модели покрыты записью «в памяти».
+        for disk_item in group:
+            disk_id_cf = str(disk_item.get("id") or "").strip().casefold()
+            if disk_id_cf:
+                taken.add(disk_id_cf)
+        # Отображаемый id — самый длинный дисковый (полное model_name, не stem).
+        best = max(group, key=lambda entry: len(str(entry.get("id") or "")))
+        disk_id = str(best.get("id") or "").strip()
+        profile = model_thinking_profile(disk_id)
+        aligned.append(
+            {
+                "id": disk_id,
+                "name": str(best.get("name") or disk_id),
+                "contextLength": item.get("contextLength"),
+                "thinkingLevels": profile["thinkingLevels"],
+                "nativeXhigh": profile["nativeXhigh"],
+            }
+        )
+    remaining_disk = [
+        item
+        for item in disk_items
+        if str(item.get("id") or "").strip().casefold() not in taken
+    ]
+    return _merge_model_catalog(aligned, remaining_disk)
+
+
 async def _probe_models_endpoint(base_url: str) -> bool:
     """Отвечает ли /v1/models движка: любой HTTP-ответ (даже 4xx/5xx)
     означает, что сервер слушает порт."""
@@ -1321,11 +1372,17 @@ async def _probe_models_endpoint(base_url: str) -> bool:
         return False
 
 
-async def _fetch_v1_model_ids(base_url: str) -> list[str]:
-    """id моделей из /v1/models (пустой список, если сервер не отвечает)."""
+async def _fetch_v1_model_ids(base_url: str, api_key: str | None = None) -> list[str]:
+    """id моделей из /v1/models (пустой список, если сервер не отвечает).
+    api_key — Bearer-заголовок: хост Strata (47831) при заданном в store
+    serving.apiKey (пресет Strata: «strata-local») отвечает 401 «Invalid API
+    key» на ЛЮБОЙ /v1/* без ключа — без Bearer список всегда пуст."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(3.0)) as client:
-            response = await client.get(f"{normalize_base_url(base_url)}/models")
+            response = await client.get(
+                f"{normalize_base_url(base_url)}/models", headers=headers
+            )
         payload = response.json()
     except (httpx.HTTPError, ValueError):
         return []
@@ -1349,6 +1406,7 @@ async def _wait_model_in_v1_models(
     timeout_s: float,
     poll_s: float = 3.0,
     match_loose: bool = False,
+    api_key: str | None = None,
 ) -> bool:
     """Опрашивает /v1/models, пока любая из model_ids не появится там (точное
     совпадение или префикс, без учёта регистра). Basalt грузит 34-гиговую
@@ -1359,13 +1417,20 @@ async def _wait_model_in_v1_models(
     served_id или наоборот. Нужно Strata: хост может отдать в /v1/models
     полный id (qwen3.8-flash-next-iq3_s) вместо stem конфига (iq3_s) и
     обратно — точное сравнение с одним идентификатором давало бы ложный
-    таймаут у уже загруженной модели."""
+    таймаут у уже загруженной модели.
+
+    api_key — Bearer для опроса: без него хост Strata отвечает 401 и
+    /v1/models всегда пуст — ожидание обрывается ложным таймаутом даже
+    у фактически загруженной модели."""
     folded_ids = [model_id.casefold() for model_id in model_ids if model_id]
     if not folded_ids:
         return False
     deadline = time.monotonic() + timeout_s
     while True:
-        served = [item.casefold() for item in await _fetch_v1_model_ids(base_url)]
+        served = [
+            item.casefold()
+            for item in await _fetch_v1_model_ids(base_url, api_key=api_key)
+        ]
         if any(
             served_id == target
             or served_id.startswith(target)
@@ -1586,11 +1651,42 @@ async def _strata_native_state(origin: str) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+# Префикс семейств в полном имени модели — зеркало FAMILY_PREFIX из
+# model-ids.mjs хоста Strata: «qwen3.8-flash-next-iq3_s» и «iq3_s» — одна
+# модель (sameModelName сравнивает имена без этого префикса).
+_STRATA_FAMILY_PREFIX_RE = re.compile(
+    r"^(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash"
+    r"|inkling-2-mini|ling-3\.2-air|qwen4-35b-a3b)-",
+    re.IGNORECASE,
+)
+
+
+def _strata_model_key(model_id: str) -> str:
+    """Нормализованный ключ модели: casefold без префикса семейства
+    («qwen3.8-flash-next-iq3_s» и «iq3_s» → «iq3_s»). Как sameModelName
+    на хосте: по ключу stem из /v1/models сопоставляется с model_name диска."""
+    return _STRATA_FAMILY_PREFIX_RE.sub(
+        "", str(model_id or "").strip().casefold(), count=1
+    )
+
+
+def _strata_ids_match(left: str, right: str) -> bool:
+    """Те же ли это модели по id: точное совпадение (без учёта регистра) либо
+    совпадение после снятия префикса семейства («...-iq3_s» == «iq3_s»)."""
+    left_cf = str(left or "").strip().casefold()
+    right_cf = str(right or "").strip().casefold()
+    if not left_cf or not right_cf:
+        return False
+    if left_cf == right_cf:
+        return True
+    left_key = _strata_model_key(left_cf)
+    return bool(left_key) and left_key == _strata_model_key(right_cf)
+
+
 def _strata_find_stem_on_disk(model_id: str) -> tuple[str, str] | None:
     """(stem, model_name) из дискового конфига strata-*.json, чей stem или
-    model_name совпадает с model_id (без учёта регистра), иначе None.
-    Синхронно: обёртка run_in_threadpool — снаружи."""
-    folded = model_id.casefold()
+    model_name совпадает с model_id (точно или без префикса семейства),
+    иначе None. Синхронно: обёртка run_in_threadpool — снаружи."""
     for config_path in _strata_config_files():
         stem = config_path.name
         if not (stem.startswith("strata-") and stem.endswith(".json")):
@@ -1603,7 +1699,9 @@ def _strata_find_stem_on_disk(model_id: str) -> tuple[str, str] | None:
                 name = str(data.get("model_name") or "").strip()
         except (OSError, ValueError):
             pass
-        if folded == stem.casefold() or (name and folded == name.casefold()):
+        if _strata_ids_match(model_id, stem) or (
+            name and _strata_ids_match(model_id, name)
+        ):
             return stem, name
     return None
 
@@ -1612,8 +1710,8 @@ async def _strata_resolve_model(base_url: str, model_id: str) -> tuple[str, list
     """id из каталога LAS (modelId) → (stem конфига, id для ожидания в
     /v1/models). Stem — аргумент load (хост проверяет strata-<stem>.json в
     installed.models). Источники: 1) installed.models живого хоста; 2) конфиги
-    strata-*.json на диске (fallback, хост может быть ещё подниматься)."""
-    folded = model_id.casefold()
+    strata-*.json на диске (fallback, хост может быть ещё подниматься).
+    Сверка — точная или без префикса семейства (sameModelName хоста)."""
     if await _strata_host_up(_strata_origin(base_url)):
         try:
             state = await _strata_native_state(_strata_origin(base_url))
@@ -1624,7 +1722,10 @@ async def _strata_resolve_model(base_url: str, model_id: str) -> tuple[str, list
                     continue
                 stem = str(entry.get("model") or "").strip()
                 name = str(entry.get("model_name") or "").strip()
-                if stem and (folded == stem.casefold() or folded == name.casefold()):
+                if stem and (
+                    _strata_ids_match(model_id, stem)
+                    or (name and _strata_ids_match(model_id, name))
+                ):
                     served = list(dict.fromkeys(item for item in (stem, name, model_id) if item))
                     return stem, served
         except LLMError:
@@ -1705,8 +1806,16 @@ async def _strata_load_model(base_url: str, model_id: str) -> dict[str, Any]:
                 504,
             )
         await asyncio.sleep(3.0)
+    # Хост отвечает 401 на /v1/* без Bearer-ключа (serving.apiKey в store,
+    # пресет Strata — «strata-local»): без ключа опрос /v1/models всегда пуст
+    # и ожидание загруженной модели обрывалось бы ложным таймаутом.
+    api_key = str(load_settings().get("apiKey") or "").strip() or None
     loaded = await _wait_model_in_v1_models(
-        base_url, served_ids, _STRATA_SERVED_WAIT_S, match_loose=True
+        base_url,
+        served_ids,
+        _STRATA_SERVED_WAIT_S,
+        match_loose=True,
+        api_key=api_key,
     )
     return {"loaded": loaded}
 
@@ -1776,9 +1885,14 @@ class ModelUnloadBody(BaseModel):
 async def models_catalog(
     base_url: str | None = Query(default=None, alias="baseUrl"),
     engine: str | None = Query(default=None),
+    api_key: str | None = Query(default=None, alias="apiKey"),
 ) -> dict[str, Any]:
     """Единый каталог чат-моделей: ● загруженные в память движка + ○ на диске.
     Read-only (без PIN — как /api/llm/models).
+
+    Bearer-ключ для /v1/models: query-параметр apiKey, иначе ключ из settings
+    (пресет Strata — «strata-local»: без ключа хост отвечает 401 на любой /v1/*
+    и «в памяти» всегда 0; Basalt/LM Studio заголовок терпят).
 
     LM Studio: основной источник — внутренний API GET /api/v0/models: все
     модели диска с РЕАЛЬНЫМ состоянием загрузки (state loaded/not-loaded);
@@ -1788,18 +1902,23 @@ async def models_catalog(
     (data/lms_models_cache.json), все модели помечаются ○. Fallback без v0,
     но с живым сервером — старая схема (/v1/models + lms ls, безопасна при
     работающем сервисе). Basalt: /v1/models + папка. Strata: /v1/models
-    (только загруженные инстансы) + конфиги strata-*.json (model_name) и
-    папка <data_dir>\\Models — модели видны со статусом ○ даже при выключенном
-    приложении. Не-чат модели (эмбеддинги, whisper, tts, rerank, mmproj)
-    исключаются из всех источников."""
+    (только загруженные инстансы, id = stem конфига) + конфиги strata-*.json
+    (model_name) и папка <data_dir>\\Models; stem и полное имя одной модели
+    сводятся в одну запись ● по ключу без префикса семейства (sameModelName
+    хоста), модели видны со статусом ○ даже при выключенном приложении.
+    Не-чат модели (эмбеддинги, whisper, tts, rerank, mmproj) исключаются
+    из всех источников."""
     settings = load_settings()
     effective_url = (base_url or str(settings.get("baseUrl") or "")).strip()
+    effective_key = (
+        api_key if api_key is not None else str(settings.get("apiKey") or "")
+    ).strip() or None
     engine_kind = _detect_engine_kind(effective_url, engine or "")
     loaded_items: list[dict[str, Any]] = []
     engine_online = False
     if effective_url:
         try:
-            loaded_items = await list_models(effective_url)
+            loaded_items = await list_models(effective_url, effective_key)
             engine_online = True
         except LLMError:
             loaded_items = []
@@ -1841,9 +1960,11 @@ async def models_catalog(
         merged = _merge_model_catalog(loaded_items, disk_items)
     elif engine_kind == "strata":
         # Диск читается всегда (при выключенном Strata /v1/models пуст —
-        # все модели выйдут ○ «на диске»).
+        # все модели выйдут ○ «на диске»). /v1/models отдаёт stem конфига,
+        # диск — полное model_name: сводим по ключу без префикса семейства,
+        # иначе одна модель удваивалась бы (● iq3_s + ○ qwen3.8-...-iq3_s).
         disk_items = await run_in_threadpool(_strata_disk_models)
-        merged = _merge_model_catalog(loaded_items, disk_items)
+        merged = _strata_merge_catalog(loaded_items, disk_items)
     else:
         merged = _merge_model_catalog(loaded_items, [])
     return {
