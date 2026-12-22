@@ -1,21 +1,25 @@
-"""Локальный стек веб-поиска LAS: SearXNG + Crawl4AI (Docker).
+"""Локальный стек веб-поиска LAS: SearXNG (Docker) + Crawl4AI (локальный сервер).
 
-Стек описан в ``docker-compose.yml`` в корне проекта:
+* ``las-searxng`` — метасearch-движок, Docker-контейнер из ``docker-compose.yml``
+  в корне проекта (JSON API: GET ``/search?format=json``);
+* Crawl4AI — локальный PyPI-сервер ``crawl4ai_server.py`` в корне проекта
+  (окружение ``.crawl4ai_venv``: crawl4ai + Playwright/Chromium ставятся из
+  PyPI, без многогигабайтного pull образа из Docker Hub): POST ``/crawl``;
+  сервер secure-by-default, как docker-вариант 0.9.x — запросы авторизуются
+  заголовком ``Authorization: Bearer <CRAWL4AI_API_TOKEN>`` (значение по
+  умолчанию дублируется в crawl4ai_server.py), ``GET /health`` — без авторизации.
 
-* ``las-searxng``   — метасearch-движок (JSON API: GET ``/search?format=json``);
-* ``las-crawl4ai``  — headless-браузер (Playwright/Chromium): POST ``/crawl``,
-  с 0.9.x сервер secure-by-default — запросы авторизуются заголовком
-  ``Authorization: Bearer <CRAWL4AI_API_TOKEN>`` (значение по умолчанию
-  дублируется в docker-compose.yml), ``GET /health`` — без авторизации.
+Профиль браузера Crawl4AI (cookies / local storage) — ``./crawl4ai_profile``
+в корне проекта и передаётся через ``BrowserConfig.user_data_dir`` (локальный
+сервер перекрывает путь из запроса своим) — сессии между запросами и
+перезапусками переживают.
 
-Профиль браузера Crawl4AI (cookies / local storage) смонтирован в
-``./crawl4ai_profile`` и передаётся через ``BrowserConfig.user_data_dir`` —
-сессии между запросами и перезапусками контейнера переживают.
-
-Если контейнеры не подняты, ``ensure_search_stack()`` один раз за процесс
-пытается выполнить ``docker compose up -d`` в корне проекта и ждёт готовности
-(образ crawl4ai крупный — первый pull может занять минуты; поиск при этом
-не блокируется надолго: вызывающая сторона ограничивает бюджет таймаутом).
+Если сервисы не подняты, ``ensure_search_stack()`` один раз за процесс:
+для SearXNG — выполняет ``docker compose up -d searxng`` в корне проекта,
+для Crawl4AI — запускает ``crawl4ai_server.py`` (detached, лог в
+``crawl4ai_server.log``), затем опрашивает готовность (первый запуск
+Chromium занимает десятки секунд; поиск при этом не блокируется надолго:
+вызывающая сторона ограничивает бюджет таймаутом).
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import time
 from typing import Any
 from urllib.parse import urljoin
@@ -35,11 +40,14 @@ from ..config import PROJECT_ROOT
 
 logger = logging.getLogger(__name__)
 
-# ─── Адреса и токен (совпадают с docker-compose.yml) ────────────────────────
+# ─── Адреса и токен (совпадают с crawl4ai_server.py) ─────────────────────────
 SEARXNG_URL = os.getenv("LAS_SEARXNG_URL", "http://127.0.0.1:8888").rstrip("/")
 CRAWL4AI_URL = os.getenv("LAS_CRAWL4AI_URL", "http://127.0.0.1:11235").rstrip("/")
 CRAWL4AI_API_TOKEN = os.getenv("CRAWL4AI_API_TOKEN", "las-crawl4ai-local")
-# Профиль Chromium внутри контейнера las-crawl4ai (том ./crawl4ai_profile).
+# Профиль Chromium (cookies/local storage): локальный сервер crawl4ai_server.py
+# всегда использует ./crawl4ai_profile в корне проекта; путь в запросе
+# (/root/.crawl4ai_profile — наследие docker-варианта контейнера) сервер
+# перекрывает своим.
 CRAWL4AI_PROFILE_DIR = "/root/.crawl4ai_profile"
 
 BROWSER_USER_AGENT = (
@@ -57,7 +65,7 @@ _CRAWL_TIMEOUT = httpx.Timeout(60.0, connect=5.0)
 # в пределах TTL не выполняем, чтобы поиск не тратил бюджет на зонды.
 _HEALTH_TTL_SECONDS = 15.0
 _health_cache: tuple[float, bool, bool] | None = None
-# ``docker compose up -d`` Attempts выполняем максимум один раз за процесс.
+# docker compose up -d searxng выполняем максимум один раз за процесс.
 _compose_up_started = False
 
 # Признаки капчи / антибота в выдаче страницы (lowercase-подстроки).
@@ -84,7 +92,7 @@ class SearchStackError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
-# Готовность стека и автозапуск (docker compose up -d)
+# Готовность стека и автозапуск (docker compose up -d searxng + локальный сервер)
 # ---------------------------------------------------------------------------
 
 
@@ -107,12 +115,12 @@ async def _probe_crawl4ai(client: httpx.AsyncClient) -> bool:
         return False
 
 
-def _compose_up() -> bool:
-    """``docker compose up -d`` в корне проекта (без окна консоли).
+def _compose_up_searxng() -> bool:
+    """``docker compose up -d searxng`` в корне проекта (без окна консоли).
     True — команда завершилась с кодом 0. Ошибок не бросает."""
     try:
         result = subprocess.run(
-            ["docker", "compose", "up", "-d"],
+            ["docker", "compose", "up", "-d", "searxng"],
             cwd=str(PROJECT_ROOT),
             capture_output=True,
             text=True,
@@ -123,14 +131,56 @@ def _compose_up() -> bool:
         )
         if result.returncode != 0:
             logger.warning(
-                "docker compose up -d завершился с кодом %d: %s",
+                "docker compose up -d searxng завершился с кодом %d: %s",
                 result.returncode,
                 (result.stderr or result.stdout or "").strip()[:400],
             )
             return False
         return True
     except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("Не удалось выполнить docker compose up -d: %s", exc)
+        logger.warning("Не удалось выполнить docker compose up -d searxng: %s", exc)
+        return False
+
+
+# Запуск crawl4ai_server.py выполняем максимум один раз за процесс.
+_local_server_started = False
+
+
+def _server_python() -> str:
+    """Интерпретатор локального сервера: приоритет — .crawl4ai_venv, запасной
+    вариант — текущий (если crawl4ai установлен в backend\\.venv)."""
+    venv_python = os.path.join(str(PROJECT_ROOT), ".crawl4ai_venv", "Scripts", "python.exe")
+    if os.path.exists(venv_python):
+        return venv_python
+    return sys.executable
+
+
+def _start_local_crawl4ai() -> bool:
+    """Detached-запуск crawl4ai_server.py (cwd — корень проекта, stdout/stderr
+    в crawl4ai_server.log). True — запуск состоялся. Ошибок не бросает."""
+    global _local_server_started
+    if _local_server_started:
+        return False
+    _local_server_started = True
+    server_script = os.path.join(str(PROJECT_ROOT), "crawl4ai_server.py")
+    if not os.path.exists(server_script):
+        logger.warning("crawl4ai_server.py не найден: %s", server_script)
+        return False
+    log_path = os.path.join(str(PROJECT_ROOT), "crawl4ai_server.log")
+    try:
+        with open(log_path, "ab") as log:
+            subprocess.Popen(
+                [_server_python(), server_script],
+                cwd=str(PROJECT_ROOT),
+                stdout=log,
+                stderr=log,
+                stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            )
+        logger.info("Локальный crawl4ai_server.py запущен (лог: %s)", log_path)
+        return True
+    except OSError as exc:
+        logger.warning("Не удалось запустить crawl4ai_server.py: %s", exc)
         return False
 
 
@@ -148,9 +198,10 @@ async def ensure_search_stack(
 ) -> dict[str, Any]:
     """Гарантирует, что локальный стек поиска поднят, и возвращает состояние.
 
-    Порядок: (1) быстрый зонд обоих сервисов (кэш 15 с); (2) если хоть один
-    недоступен — ``docker compose up -d`` (один раз за процесс) и опрос
-    готовности до ``wait_ready_seconds``. Возвращает
+    Порядок: (1) быстрый зонд обоих сервисов (кэш 15 с); (2) если SearXNG
+    недоступен — ``docker compose up -d searxng`` (один раз за процесс), если
+    Crawl4AI недоступен — запуск локального crawl4ai_server.py (один раз за
+    процесс); (3) опрос готовности до ``wait_ready_seconds``. Возвращает
     ``{"searxng": bool, "crawl4ai": bool, "started": bool}``."""
     global _health_cache, _compose_up_started
 
@@ -162,16 +213,19 @@ async def ensure_search_stack(
 
     searxng_ok, crawl4ai_ok = await _probe_stack()
     started = False
-    if not (searxng_ok and crawl4ai_ok) and not _compose_up_started:
+    if not searxng_ok and not _compose_up_started:
         _compose_up_started = True
-        started = await asyncio.to_thread(_compose_up)
-        if started:
-            deadline = time.monotonic() + wait_ready_seconds
-            while time.monotonic() < deadline:
-                await asyncio.sleep(3.0)
-                searxng_ok, crawl4ai_ok = await _probe_stack()
-                if searxng_ok and crawl4ai_ok:
-                    break
+        started = await asyncio.to_thread(_compose_up_searxng)
+    if not crawl4ai_ok:
+        server_started = await asyncio.to_thread(_start_local_crawl4ai)
+        started = started or server_started
+    if started or not (searxng_ok and crawl4ai_ok):
+        deadline = time.monotonic() + wait_ready_seconds
+        while time.monotonic() < deadline:
+            await asyncio.sleep(3.0)
+            searxng_ok, crawl4ai_ok = await _probe_stack()
+            if searxng_ok and crawl4ai_ok:
+                break
 
     _health_cache = (time.monotonic(), searxng_ok, crawl4ai_ok)
     return {"searxng": searxng_ok, "crawl4ai": crawl4ai_ok, "started": started}
@@ -286,8 +340,9 @@ def _crawl_payload(url: str) -> dict[str, Any]:
             "type": "BrowserConfig",
             "params": {
                 "user_agent": BROWSER_USER_AGENT,
-                # Постоянный профиль Chromium: cookies переживают запросы
-                # (том ./crawl4ai_profile → /root/.crawl4ai_profile).
+                # Постоянный профиль Chromium: cookies переживают запросы.
+                # Путь — наследие docker-варианта; локальный сервер
+                # crawl4ai_server.py перекрывает его своим ./crawl4ai_profile.
                 "user_data_dir": CRAWL4AI_PROFILE_DIR,
                 "headless": True,
             },
@@ -373,9 +428,9 @@ async def crawl4ai_fetch(url: str) -> dict[str, Any]:
           "error": str,               # "" — если всё успешно
         }
 
-    Если Crawl4AI недоступен (контейнер ещё докачивается / не поднят) или
-    выдал капчу — безопасный фоллбэк на httpx + BeautifulSoup. Ошибок не
-    бросает: сбой зафиксирован в ``error``."""
+    Если Crawl4AI недоступен (локальный сервер не поднят / crawl4ai не
+    установлен в .crawl4ai_venv) или выдал капчу — безопасный фоллбэк на
+    httpx + BeautifulSoup. Ошибок не бросает: сбой зафиксирован в ``error``."""
     url = str(url or "").strip()
     if not url:
         raise SearchStackError("Пустой URL")

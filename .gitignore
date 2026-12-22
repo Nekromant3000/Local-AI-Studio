@@ -8,7 +8,11 @@ __pycache__/
 .env
 .DS_Store
 opencode.json
-# Профиль Chromium контейнера las-crawl4ai (cookies/local storage):
-# том docker compose, в репозиторий не попадает.
+# Окружение локального сервера Crawl4AI (crawl4ai + Playwright/Chromium из PyPI):
+.crawl4ai_venv/
+# Лог локального сервера Crawl4AI (crawl4ai_server.py):
+crawl4ai_server.log
+# Профиль Chromium локального сервера Crawl4AI (cookies/local storage):
+# та же директория, что раньше монтировалась томом в контейнер las-crawl4ai.
 crawl4ai_profile/
 

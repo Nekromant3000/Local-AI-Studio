@@ -100,9 +100,11 @@ def normalize_thinking_level(value: Any, fallback: str = DEFAULT_THINKING_LEVEL)
     return fallback
 
 
-# Провайдеры веб-поиска (Шаг 5.1). По умолчанию — локальный стек Docker
-# «SearXNG + Crawl4AI» (backend/app/services/searxng_crawl.py + docker-compose.yml
-# в корне): приватный метасearch + обход страниц с cookies, без внешних ключей.
+# Провайдеры веб-поиска (Шаг 5.1). По умолчанию — локальный стек
+# «SearXNG + Crawl4AI»: SearXNG в Docker (docker-compose.yml в корне),
+# Crawl4AI — локальный PyPI-сервер crawl4ai_server.py (.crawl4ai_venv);
+# клиент — backend/app/services/searxng_crawl.py. Приватный метасearch +
+# обход страниц с cookies, без внешних ключей.
 # ddgs и остальные — запасные (при отказе стека поиск уходит в резервную цепочку).
 SEARCH_PROVIDERS = ("searxng_crawl", "ddgs", "searxng", "brave", "tavily")
 DEFAULT_SEARCH_PROVIDER = "searxng_crawl"

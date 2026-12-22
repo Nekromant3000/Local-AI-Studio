@@ -1,13 +1,11 @@
 # Локальный стек веб-поиска Local AI Studio (провайдер «SearXNG + Crawl4AI (Локально)»):
-#   * las-searxng   — метасearch-движок, JSON API на http://127.0.0.1:8888
-#                     (форматы html+json включены в searxng/settings.yml);
-#   * las-crawl4ai  — headless-браузер (Playwright/Chromium), API на
-#                     http://127.0.0.1:11235; с 0.9.x сервер secure-by-default:
-#                     без CRAWL4AI_API_TOKEN опубликованный порт даёт connection
-#                     reset, поэтому токен задан здесь и дублируется в бэкенде
-#                     (backend/app/services/searxng_crawl.py).
-# Профиль браузера (cookies/local storage) смонтирован в ./crawl4ai_profile и
-# переживает перезапуски контейнера.
+#   * las-searxng — метасearch-движок, JSON API на http://127.0.0.1:8888
+#                   (форматы html+json включены в searxng/settings.yml).
+# Crawl4AI больше не контейнер: поднимается локальным PyPI-сервером
+# crawl4ai_server.py (окружение .crawl4ai_venv, API на http://127.0.0.1:11235,
+# Bearer-токен CRAWL4AI_API_TOKEN) — см. backend/app/services/searxng_crawl.py
+# (ensure_search_stack запускает сервер автоматически).
+# Профиль браузера (cookies/local storage) — ./crawl4ai_profile в корне проекта.
 services:
   searxng:
     image: searxng/searxng:latest
@@ -16,18 +14,4 @@ services:
       - "127.0.0.1:8888:8080"
     volumes:
       - ./searxng:/etc/searxng:rw
-    restart: unless-stopped
-
-  crawl4ai:
-    image: unclecode/crawl4ai:latest
-    container_name: las-crawl4ai
-    ports:
-      - "127.0.0.1:11235:11235"
-    volumes:
-      - ./crawl4ai_profile:/root/.crawl4ai_profile:rw
-    environment:
-      # Токен API Crawl4AI (Authorization: Bearer). Значение по умолчанию
-      # дублируется в backend/app/services/searxng_crawl.py; можно переопределить.
-      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:-las-crawl4ai-local}
-    shm_size: 2g
     restart: unless-stopped

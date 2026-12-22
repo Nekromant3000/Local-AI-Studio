@@ -467,8 +467,9 @@ async def _wikipedia_search(
 
 
 async def _searxng_crawl_search(query: str, max_results: int) -> list[dict[str, Any]]:
-    """Локальный стек «SearXNG + Crawl4AI» (Docker): при необходимости поднимает
-    контейнеры (docker compose up -d) и ищет через локальный SearXNG JSON API."""
+    """Локальный стек «SearXNG + Crawl4AI»: при необходимости поднимает SearXNG
+    (docker compose up -d searxng) и локальный сервер crawl4ai_server.py,
+    затем ищет через локальный SearXNG JSON API."""
     from .services import searxng_crawl
 
     try:
@@ -571,8 +572,9 @@ async def _search_with_fallback(
         diagnostics["error"] = exc.message
         if provider in ("searxng", "brave", "tavily"):
             raise  # адрес/ключ чинятся в настройках, а не резервным поиском
-        # ddgs и локальный стек searxng_crawl могут отказать (антибот, контейнер
-        # ещё стартует) — уходим в резервную цепочку вместо фатальной ошибки.
+        # ddgs и локальный стек searxng_crawl могут отказать (антибот, локальный
+        # сервер crawl4ai ещё стартует) — уходим в резервную цепочку вместо
+        # фатальной ошибки.
     else:
         results = _normalize_results(raw, provider)
         _record_attempt(diagnostics, provider, started, len(results))
