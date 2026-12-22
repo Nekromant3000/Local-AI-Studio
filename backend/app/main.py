@@ -69,6 +69,9 @@ app.add_middleware(
         "http://localhost:3000",
         "http://127.0.0.1:3000",
     ],
+    # Origin браузерных расширений (chrome-extension://<id>, moz-extension://<uuid>):
+    # фоновый скрипт расширения ходит на /api/extension/* с этих origin.
+    allow_origin_regex=r"chrome-extension://[a-p]{32}|moz-extension://[0-9a-fA-F-]+",
     # Cookie las_session (PIN-авторизация) должна доходить до backend.
     allow_credentials=True,
     allow_methods=["*"],

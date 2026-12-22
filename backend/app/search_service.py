@@ -1,4 +1,5 @@
-"""Мульти-поисковик DuckDuckGo (ddgs) / SearXNG / Brave / Tavily + контекст выдачи.
+"""Мульти-поисковик: локальный стек SearXNG + Crawl4AI (Docker, по умолчанию) /
+DuckDuckGo (ddgs) / SearXNG / Brave / Tavily + контекст выдачи.
 
 Единая точка входа ``web_search()`` нормализует результаты всех провайдеров к
 виду ``{title, url, snippet}``. Страницы из топ-4 выдачи скачиваются существующим
@@ -465,10 +466,24 @@ async def _wikipedia_search(
     return results[:max_results]
 
 
+async def _searxng_crawl_search(query: str, max_results: int) -> list[dict[str, Any]]:
+    """Локальный стек «SearXNG + Crawl4AI» (Docker): при необходимости поднимает
+    контейнеры (docker compose up -d) и ищет через локальный SearXNG JSON API."""
+    from .services import searxng_crawl
+
+    try:
+        await searxng_crawl.ensure_search_stack()
+        return await searxng_crawl.searxng_search(query, limit=max_results)
+    except Exception as exc:
+        raise SearchError(f"SearXNG + Crawl4AI (локально): {exc}") from exc
+
+
 async def _provider_results(
     provider: str, query: str, max_results: int, settings: dict[str, Any]
 ) -> list[dict[str, Any]]:
     """Один вызов выбранного провайдера из настроек (без резервных цепочек)."""
+    if provider == "searxng_crawl":
+        return await _searxng_crawl_search(query, max_results)
     if provider == "ddgs":
         return await _ddgs_search_async(query, max_results)
     if provider == "searxng":
@@ -554,8 +569,10 @@ async def _search_with_fallback(
     except SearchError as exc:
         _record_attempt(diagnostics, provider, started, 0, exc.message)
         diagnostics["error"] = exc.message
-        if provider != "ddgs":
-            raise  # ключ или адрес — чинится в настройках, а не резервным поиском
+        if provider in ("searxng", "brave", "tavily"):
+            raise  # адрес/ключ чинятся в настройках, а не резервным поиском
+        # ddgs и локальный стек searxng_crawl могут отказать (антибот, контейнер
+        # ещё стартует) — уходим в резервную цепочку вместо фатальной ошибки.
     else:
         results = _normalize_results(raw, provider)
         _record_attempt(diagnostics, provider, started, len(results))

@@ -100,9 +100,12 @@ def normalize_thinking_level(value: Any, fallback: str = DEFAULT_THINKING_LEVEL)
     return fallback
 
 
-# Провайдеры веб-поиска (Шаг 5.1). ddgs — бесплатный, работает без ключей.
-SEARCH_PROVIDERS = ("ddgs", "searxng", "brave", "tavily")
-DEFAULT_SEARCH_PROVIDER = "ddgs"
+# Провайдеры веб-поиска (Шаг 5.1). По умолчанию — локальный стек Docker
+# «SearXNG + Crawl4AI» (backend/app/services/searxng_crawl.py + docker-compose.yml
+# в корне): приватный метасearch + обход страниц с cookies, без внешних ключей.
+# ddgs и остальные — запасные (при отказе стека поиск уходит в резервную цепочку).
+SEARCH_PROVIDERS = ("searxng_crawl", "ddgs", "searxng", "brave", "tavily")
+DEFAULT_SEARCH_PROVIDER = "searxng_crawl"
 SEARCH_MODES = ("auto", "always", "deep")
 DEFAULT_SEARCH_MODE = "auto"
 

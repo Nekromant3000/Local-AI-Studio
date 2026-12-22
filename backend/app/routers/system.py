@@ -171,7 +171,7 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
     # Проверяем provider/mode заранее — load_settings тихо вернёт дефолт при мусоре.
     provider = str(changed.get("searchProvider") or "").strip().lower()
     if changed.get("searchProvider") is not None and provider and provider not in SEARCH_PROVIDERS:
-        raise HTTPException(400, "Поисковый провайдер: ddgs | searxng | brave | tavily")
+        raise HTTPException(400, "Поисковый провайдер: searxng_crawl | ddgs | searxng | brave | tavily")
     mode = str(changed.get("searchMode") or "").strip().lower()
     if changed.get("searchMode") is not None and mode and mode not in SEARCH_MODES:
         raise HTTPException(400, "Режим поиска: auto | always | deep")
@@ -209,6 +209,51 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
 
     saved = save_settings(current)
     return {"settings": public_settings(saved), "chatDir": str(CHAT_DIR)}
+
+
+# ─── Браузерное расширение: захват страницы активной вкладки ────────────────
+# Задел под расширение-клиент (chrome-extension://…): POST приходит из
+# фонового скрипта расширения с данными активной вкладки и кладётся в
+# короткоживущий буфер в памяти сервера — последующие шаги подставят его
+# в контекст чата. CORS для origin расширений настроен в main.py.
+
+
+class ExtensionIngestPageBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    url: str = ""
+    title: str = ""
+    text: str = ""
+    html_snippet: str = ""
+
+
+# Последние принятые страницы (в памяти процесса; для чата — «контекст
+# активной вкладки»). Ограничиваем размер, чтобы не копить мусор.
+_EXTENSION_PAGE_LIMIT = 20
+MAX_EXTENSION_TEXT_CHARS = 200_000
+MAX_EXTENSION_HTML_CHARS = 100_000
+_extension_pages: list[dict[str, Any]] = []
+
+
+@router.post("/extension/ingest-page")
+def extension_ingest_page(payload: ExtensionIngestPageBody) -> dict[str, Any]:
+    """Принимает страницу активной вкладки браузера из расширения:
+    ``{url, title, text, html_snippet}``. Нормализует, обрезает по лимитам
+    и кладёт в буфер (список ``_extension_pages``); возвращает принятое
+    представление страницы и его хэш-идентификатор."""
+    url = str(payload.url or "").strip()
+    if not url:
+        raise HTTPException(400, "url страницы обязателен")
+    page = {
+        "url": url[:2000],
+        "title": str(payload.title or "").strip()[:500],
+        "text": str(payload.text or "").strip()[:MAX_EXTENSION_TEXT_CHARS],
+        "html_snippet": str(payload.html_snippet or "").strip()[:MAX_EXTENSION_HTML_CHARS],
+        "receivedAt": utc_now_iso(),
+    }
+    _extension_pages.append(page)
+    del _extension_pages[:-_EXTENSION_PAGE_LIMIT]
+    return {"ok": True, "page": page, "buffered": len(_extension_pages)}
 
 
 # ─── CLI-агент (Харнес): настройки строго для локального ПК / доверенных ────

@@ -1,0 +1,67 @@
+# SearXNG для Local AI Studio — провайдер «SearXNG + Crawl4AI (Локально)».
+# Монтируется контейнером las-searxng в /etc/searxng (docker-compose.yml).
+use_default_settings: true
+
+general:
+  instance_name: "Local AI Studio SearXNG"
+  debug: false
+
+server:
+  # Уникальный секрет экземпляра (сгенерирован secrets.token_hex(32) при
+  # настройке LAS; НЕ дефолтный «ultrasecretkey»).
+  secret_key: "c2184d97acd2aa00b16f314f0372aa1ca56929f53c3cc01a886c390adc024789"
+  # Локальный INSTANCE без публичного доступа — лимитер отключаем.
+  limiter: false
+  image_proxy: true
+
+search:
+  safe_search: 0
+  # json обязателен: без него JSON API (GET /search?format=json) даёт 403.
+  formats:
+    - html
+    - json
+
+# Явно включённые движки LAS (use_default_settings: true — остальные дефолтные
+# движки SearXNG остаются доступны и покрывают категории images/videos/music/it:
+# google images/videos, bing videos/news, duckduckgo images/videos и т.д.).
+engines:
+  - name: google
+    engine: google
+    shortcut: g
+    disabled: false
+    categories: [general]
+  - name: yandex
+    engine: yandex
+    shortcut: yx
+    disabled: false
+    categories: [general]
+  - name: brave
+    engine: brave
+    shortcut: br
+    disabled: false
+    categories: [general, images, news, videos]
+  - name: duckduckgo
+    engine: duckduckgo
+    shortcut: ddg
+    disabled: false
+    categories: [general, images, videos, news]
+  - name: bing
+    engine: bing
+    shortcut: bi
+    disabled: false
+    categories: [general, images, videos, news]
+  - name: wikipedia
+    engine: wikipedia
+    shortcut: wp
+    disabled: false
+    categories: [general]
+  - name: github
+    engine: github
+    shortcut: gh
+    disabled: false
+    categories: [general, it]
+  - name: youtube
+    engine: youtube
+    shortcut: yt
+    disabled: false
+    categories: [videos, music]

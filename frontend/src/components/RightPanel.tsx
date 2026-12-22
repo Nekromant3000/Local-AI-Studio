@@ -384,7 +384,9 @@ const PYTHON_MODE_OPTIONS: Array<{ value: PythonMode; label: string; hint: strin
   { value: "off", label: "Выкл", hint: "Без Python-песочницы: код не выполняется" },
 ];
 
-const SEARCH_PROVIDER_OPTIONS: Array<{ value: SearchProvider; label: string }> = [  { value: "ddgs", label: "DuckDuckGo (без ключа)" },
+const SEARCH_PROVIDER_OPTIONS: Array<{ value: SearchProvider; label: string }> = [
+  { value: "searxng_crawl", label: "SearXNG + Crawl4AI (Локально)" },
+  { value: "ddgs", label: "DuckDuckGo (без ключа)" },
   { value: "searxng", label: "SearXNG" },
   { value: "brave", label: "Brave Search" },
   { value: "tavily", label: "Tavily" },
@@ -472,7 +474,7 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const clearApiKey = useAppStore((state) => state.clearApiKey);
   const setNotice = useAppStore((state) => state.setNotice);
   const setError = useAppStore((state) => state.setError);
-  const searchProvider = useAppStore((state) => state.settings.searchProvider ?? "ddgs");
+  const searchProvider = useAppStore((state) => state.settings.searchProvider ?? "searxng_crawl");
   const searxngUrl = useAppStore((state) => state.settings.searxngUrl ?? "");
   const hasBraveApiKey = useAppStore((state) => state.settings.hasBraveApiKey);
   const hasTavilyApiKey = useAppStore((state) => state.settings.hasTavilyApiKey);
@@ -2580,6 +2582,15 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 ))}
               </select>
             </div>
+
+            {searchProvider === "searxng_crawl" ? (
+              <div className="rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2 text-[9px] leading-relaxed text-ink-500">
+                Локальный стек в Docker: SearXNG (http://127.0.0.1:8888) + Crawl4AI
+                (http://127.0.0.1:11235, cookies в ./crawl4ai_profile). Контейнеры
+                поднимаются автоматически (docker compose up -d в корне проекта);
+                при отказе поиск уходит в резерв (DuckDuckGo → Wikipedia).
+              </div>
+            ) : null}
 
             {searchProvider === "searxng" ? (
               <div>

@@ -355,7 +355,7 @@ export interface PythonRun {
   running?: boolean;
 }
 
-export type SearchProvider = "ddgs" | "searxng" | "brave" | "tavily";
+export type SearchProvider = "searxng_crawl" | "ddgs" | "searxng" | "brave" | "tavily";
 
 /** Стильverbosity ответа модели («По делу» / «1–3 фразы» / «Подробно»). */
 export type ResponseVerbosity = "concise" | "brief" | "detailed";

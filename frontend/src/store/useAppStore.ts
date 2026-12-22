@@ -245,7 +245,7 @@ const defaultSettings: AppSettings = {
   urlContext: true,
   searchEnabled: false,
   searchMode: "auto",
-  searchProvider: "ddgs",
+  searchProvider: "searxng_crawl",
   searxngUrl: "",
   hasApiKey: false,
   responseVerbosity: "concise",
