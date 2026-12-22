@@ -101,8 +101,10 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   // (блиц-ответ в блоке мыслей), а не инструкцией мягкого прерывания.
   const [threadMode, setThreadMode] = useState(false);
   // Голосовой ввод (VoiceInput): idle → starting (запуск / загрузка модели
-  // Whisper в VRAM) → waiting (ожидание диктовки по Right Alt; буфер обмена
-  // опрашивается каждые 400 мс). Счётчик сессии гасит устаревшие опросы.
+  // Whisper в VRAM) → waiting (непрерывное ожидание диктовки по Right Alt;
+  // буфер обмена опрашивается каждые 400 мс, каждая новая фраза дописывается
+  // в черновик). Режим гаснет только по повторному клику на микрофон, кнопке
+  // отмены ✕ или отправке сообщения. Счётчик сессии гасит устаревшие опросы.
   const [voiceState, setVoiceState] = useState<"idle" | "starting" | "waiting">("idle");
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const dragCounter = useRef(0);
@@ -224,6 +226,9 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
     const text = draftText;
     const files = attachments;
     if ((!text.trim() && !files.length) || generating) return;
+    // Отправка сообщения выключает непрерывный режим голосового ввода
+    // (Enter / кнопка «Отправить» / «Без ответа» / Ctrl+Enter в редакторе).
+    stopVoice();
     // Одноразовый режим: флаг уходит только на это сообщение и сразу гаснет,
     // чтобы память не тянулась в следующие отправки.
     const useGlobalMemory = recallMemory;
@@ -243,6 +248,8 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   const steer = async (text: string, forceAnswer = false) => {
     const instruction = text.trim();
     if (!instruction || steering || !generating) return;
+    // Коррекция во время генерации — тоже отправка: гасим режим диктовки.
+    stopVoice();
     setSteering(true);
     try {
       await steerGeneration(instruction, forceAnswer);
@@ -255,6 +262,8 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   const askThread = async () => {
     const question = draftText.trim();
     if (!question) return;
+    // Вопрос в мини-обсуждение — тоже отправка: гасим режим диктовки.
+    stopVoice();
     setDraftText("");
     await sendThinkingThread(question);
   };
@@ -284,9 +293,11 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
     setVoiceState("idle");
   };
 
-  // Режим ожидания диктовки: запоминаем текущий буфер обмена и опрашиваем
-  // его каждые 400 мс. Любой новый текст = диктовка; дописываем его в
-  // черновик через пробел и выходим из режима.
+  // Режим ожидания диктовки (непрерывный): запоминаем текущий буфер обмена
+  // и опрашиваем его каждые 400 мс. Любой новый текст = диктовка; аккуратно
+  // дописываем его в конец черновика через пробел и обновляем снимок буфера
+  // на последнюю диктовку, чтобы не задвоить фразу. Опрос продолжается до
+  // повторного клика по микрофону, отмены ✕ или отправки сообщения.
   const beginVoiceWaiting = async (session: number) => {
     let baseline = "";
     try {
@@ -310,8 +321,9 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
           if (!draft.endsWith(dictated)) {
             setDraftText(draft.trim() ? `${draft.trimEnd()} ${dictated}` : dictated);
           }
-          stopVoice();
-          return;
+          // Режим непрерывный: новый снимок буфера = последняя диктовка,
+          // опрос не прерываем и ждём следующую фразу.
+          voiceBaselineRef.current = clip.text ?? "";
         }
       } catch {
         // Временный сбой чтения буфера (503) — просто продолжаем опрос.
@@ -562,7 +574,7 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
                 type="button"
                 className="icon-btn ml-auto h-5 w-5"
                 onClick={stopVoice}
-                title="Отменить режим голосового ввода"
+                title="Выключить режим голосового ввода"
               >
                 <X size={11} />
               </button>
@@ -641,8 +653,8 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
               onClick={() => (voiceState === "idle" ? void startVoice() : stopVoice())}
               title={
                 voiceState === "idle"
-                  ? "Голосовой ввод: запустит VoiceInput и будет ждать диктовку по горячей клавише (Right Alt)"
-                  : "Отменить режим голосового ввода"
+                  ? "Голосовой ввод: запустит VoiceInput и непрерывно будет ждать диктовку по горячей клавише (Right Alt) — каждая фраза дописывается в поле; повторный клик выключит режим"
+                  : "Выключить режим голосового ввода (диктовка по Right Alt)"
               }
             >
               <Mic
