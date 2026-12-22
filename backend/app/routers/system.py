@@ -2652,3 +2652,194 @@ async def token_count(payload: TokenCountRequest) -> dict[str, Any]:
         result["compactionMode"] = "full"
         result["savedTokens"] = 0
     return result
+
+
+# ─── Голосовой ввод (VoiceInput): статус, автозапуск, перехват диктовки ─────
+# VoiceInput — системная push-to-talk утилита в ~/Documents/VoiceInput (файлы
+# чужого проекта: LAS их НЕ изменяет — только запускает voice.bat и читает
+# системный буфер обмена). Механика: по горячей клавише (Right Alt) утилита
+# пишет микрофон, распознаёт речь Whisper и вставляет текст в активное окно
+# через буфер обмена (pyperclip.copy + Ctrl+V). Поэтому LAS ловит диктовку
+# опросом буфера (GET /api/voice/clipboard) — это работает даже тогда, когда
+# вкладка браузера с LAS не в фокусе.
+
+VOICE_DIR = Path.home() / "Documents" / "VoiceInput"
+VOICE_BAT = VOICE_DIR / "voice.bat"
+
+# Запущенный VoiceInput — процесс python.exe/pythonw.exe с VoiceInput\voice.py
+# в командной строке (psutil в зависимостях бэкенда нет — спрашиваем Win32).
+_VOICE_PS_FILTER = "Name='python.exe' OR Name='pythonw.exe'"
+_VOICE_PS_MATCH = r"VoiceInput[\\/]voice\.py"
+
+
+def _voice_process_running(timeout_s: float = 0.0) -> bool:
+    """Запущен ли VoiceInput: python-процесс с voice.py в командной строке.
+
+    Опрос внутри ОДНОГО вызова PowerShell (CIM-запрос + фильтр по командной
+    строке, пауза 250 мс между попытками): дёргать CIM на каждую итерацию из
+    Python слишком дорого. timeout_s = 0 — одиночная проверка (статус);
+    3.0 — ожидание старта процесса после запуска voice.bat."""
+    if os.name != "nt":
+        return False
+    script = (
+        "$deadline = (Get-Date).AddSeconds("
+        f"{timeout_s:g}"
+        ");"
+        "while ($true) {"
+        f'  $p = Get-CimInstance Win32_Process -Filter "{_VOICE_PS_FILTER}" |'
+        f" Where-Object {{ $_.CommandLine -match '{_VOICE_PS_MATCH}' }} |"
+        " Select-Object -First 1;"
+        " if ($p) { exit 0 };"
+        " if ((Get-Date) -ge $deadline) { exit 1 };"
+        " Start-Sleep -Milliseconds 250"
+        "}"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            timeout=timeout_s + 10.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _spawn_voice_minimized() -> None:
+    """Запускает voice.bat в НОВОМ, но СВЁРНУТОМ окне: CREATE_NEW_CONSOLE +
+    STARTF_USESHOWWINDOW c SW_SHOWMINNOACTIVE (7) — окно не крадёт фокус у
+    браузера и не выпрыгивает перед пользователем; процесс переживает и
+    закрытие LAS, и перезапуск сервера (как _spawn_engine_console, но
+    минимизировано). stdout/stderr не перенаправляем: живой лог диктовки —
+    прямо в это свёрнутое окно."""
+    if not VOICE_BAT.is_file():
+        raise HTTPException(404, f"Не найден {VOICE_BAT} — VoiceInput не установлен")
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+    try:
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(VOICE_BAT)],
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+            startupinfo=startup,
+            close_fds=True,
+        )
+    except OSError as exc:
+        raise HTTPException(500, f"Не удалось запустить VoiceInput: {exc}") from exc
+
+
+def _clipboard_text_ctypes() -> str | None:
+    """Текст из буфера обмена Windows через Win32 API (ctypes):
+    OpenClipboard → GetClipboardData(CF_UNICODETEXT=13) → GlobalLock →
+    c_wchar_p. Буфер может быть временно занят другим приложением — до 5
+    попыток с паузой 50 мс. None — буфер так и не открылся; "" — текста нет."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except ImportError:
+        return None
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    # Типы обязательны: по умолчанию restype — c_int, который на 64-битном
+    # Python обрезает 64-битный HANDLE до 32 бит (GlobalLock получил бы
+    # мусорный указатель).
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    for _ in range(5):
+        if not user32.OpenClipboard(None):
+            time.sleep(0.05)
+            continue
+        try:
+            handle = user32.GetClipboardData(13)  # CF_UNICODETEXT
+            if not handle:
+                return ""
+            pointer = kernel32.GlobalLock(handle)
+            if not pointer:
+                return ""
+            try:
+                return ctypes.c_wchar_p(pointer).value or ""
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+    return None
+
+
+def _clipboard_text_powershell() -> str | None:
+    """Запасной путь чтения буфера: PowerShell Get-Clipboard (UTF-8).
+    None — команда не отработала; "" — в буфере нет текста. Хвостовые переводы
+    строк срезаем: их добавляет сам рендер вывода PowerShell, а ctypes-путь
+    их не несёт — оба пути должны давать идентичный результат."""
+    script = (
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8;"
+        "$ErrorActionPreference = 'Stop';"
+        "try { Get-Clipboard -Raw } catch { exit 1 }"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return (result.stdout or "").rstrip("\r\n")
+
+
+def _read_clipboard_text() -> str | None:
+    """Текст системного буфера обмена: сначала Win32/ctypes (быстро, без
+    запуска PowerShell), при неудаче — Get-Clipboard. None — прочитать не
+    удалось (эндпоинт ответит 503, фронтенд продолжит опрос)."""
+    text = _clipboard_text_ctypes()
+    if text is not None:
+        return text
+    return _clipboard_text_powershell()
+
+
+@router.get("/voice/status")
+async def voice_status() -> dict[str, Any]:
+    """Запущен ли VoiceInput (python-процесс с voice.py в командной строке)."""
+    running = await run_in_threadpool(_voice_process_running, 0.0)
+    return {"running": running}
+
+
+@router.post("/voice/ensure")
+async def voice_ensure() -> dict[str, Any]:
+    """Гарантирует запуск VoiceInput перед диктовкой: если процесс не найден —
+    стартует voice.bat в свёрнутом окне и ждёт появления python-процесса до 3
+    секунд. justStarted=true — процесс только что подняли (фронтенду нужно
+    время на загрузку модели Whisper в VRAM). Подтверждение процесса внутри 3
+    секунд не обязательно: первый запуск может создавать .venv и ставить
+    зависимости минутами — фронтенд в любом случае переходит в режим
+    ожидания диктовки."""
+    if await run_in_threadpool(_voice_process_running, 0.0):
+        return {"running": True, "justStarted": False}
+    await run_in_threadpool(_spawn_voice_minimized)
+    running = await run_in_threadpool(_voice_process_running, 3.0)
+    return {"running": running, "justStarted": True}
+
+
+@router.get("/voice/clipboard")
+async def voice_clipboard() -> dict[str, Any]:
+    """Текущий текст системного буфера обмена Windows. Диктовка VoiceInput
+    проходит через буфер (pyperclip.copy + Ctrl+V), поэтому опрос этого
+    эндпоинта ловит её даже при неактивной вкладке браузера. 503 — буфер не
+    прочитан (занят другим приложением): фронтенд продолжит опрос."""
+    text = await run_in_threadpool(_read_clipboard_text)
+    if text is None:
+        raise HTTPException(503, "Буфер обмена недоступен")
+    return {"text": text}

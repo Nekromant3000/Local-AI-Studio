@@ -7,6 +7,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Maximize2,
+  Mic,
   Paperclip,
   PenLine,
   Save,
@@ -99,10 +100,20 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
   // Этап 2: режим «Обсудить в мыслях» — Enter отправляет вопрос в мини-обсуждение
   // (блиц-ответ в блоке мыслей), а не инструкцией мягкого прерывания.
   const [threadMode, setThreadMode] = useState(false);
+  // Голосовой ввод (VoiceInput): idle → starting (запуск / загрузка модели
+  // Whisper в VRAM) → waiting (ожидание диктовки по Right Alt; буфер обмена
+  // опрашивается каждые 400 мс). Счётчик сессии гасит устаревшие опросы.
+  const [voiceState, setVoiceState] = useState<"idle" | "starting" | "waiting">("idle");
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const dragCounter = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const voiceSessionRef = useRef(0);
+  const voiceStartTimerRef = useRef<number | null>(null);
+  const voicePollTimerRef = useRef<number | null>(null);
+  const voiceBaselineRef = useRef("");
+  const draftTextRef = useRef(draftText);
 
   useEffect(() => {
     setAttachments([]);
@@ -111,6 +122,26 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
     setRecallMemory(false);
     setThreadMode(false);
   }, [activeId]);
+
+  // Свежее значение черновика для колбэка опроса буфера: диктовка может
+  // прийти, когда пользователь параллельно печатает или редактирует поле.
+  useEffect(() => {
+    draftTextRef.current = draftText;
+  }, [draftText]);
+
+  // Размонтирование: гасим таймеры запуска/опроса и устаревающие сессии.
+  useEffect(
+    () => () => {
+      voiceSessionRef.current += 1;
+      if (voiceStartTimerRef.current !== null) {
+        window.clearTimeout(voiceStartTimerRef.current);
+      }
+      if (voicePollTimerRef.current !== null) {
+        window.clearTimeout(voicePollTimerRef.current);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const node = textareaRef.current;
@@ -226,6 +257,97 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
     if (!question) return;
     setDraftText("");
     await sendThinkingThread(question);
+  };
+
+  // ─── Голосовой ввод (VoiceInput) ──────────────────────────────────────────
+  // Бэкенд запускает системную утилиту VoiceInput (свёрнутое окно) и читает
+  // буфер обмена Windows. VoiceInput вставляет диктовку через буфер
+  // (pyperclip.copy + Ctrl+V), поэтому опрос буфера ловит текст даже при
+  // неактивной вкладке LAS: диктовать можно из любого окна/программы.
+
+  const clearVoiceTimers = () => {
+    if (voiceStartTimerRef.current !== null) {
+      window.clearTimeout(voiceStartTimerRef.current);
+      voiceStartTimerRef.current = null;
+    }
+    if (voicePollTimerRef.current !== null) {
+      window.clearTimeout(voicePollTimerRef.current);
+      voicePollTimerRef.current = null;
+    }
+  };
+
+  // Выход из режима диктовки: счётчик сессии + отмена таймеров гасят и
+  // запущенный опрос буфера, и уже улетающий запрос /voice/ensure.
+  const stopVoice = () => {
+    voiceSessionRef.current += 1;
+    clearVoiceTimers();
+    setVoiceState("idle");
+  };
+
+  // Режим ожидания диктовки: запоминаем текущий буфер обмена и опрашиваем
+  // его каждые 400 мс. Любой новый текст = диктовка; дописываем его в
+  // черновик через пробел и выходим из режима.
+  const beginVoiceWaiting = async (session: number) => {
+    let baseline = "";
+    try {
+      const clip = await api.voiceClipboard();
+      baseline = clip.text ?? "";
+    } catch {
+      // Буфер не прочитан — базой считаем пустоту: любая диктовка пройдёт.
+    }
+    if (voiceSessionRef.current !== session) return;
+    voiceBaselineRef.current = baseline;
+    setVoiceState("waiting");
+    const poll = async () => {
+      if (voiceSessionRef.current !== session) return;
+      try {
+        const clip = await api.voiceClipboard();
+        const dictated = (clip.text ?? "").trim();
+        if (dictated && dictated !== voiceBaselineRef.current.trim()) {
+          // Диктовка пришла. Если вкладка была в фокусе, Ctrl+V уже вставил
+          // текст нативно — не дублируем его в черновик.
+          const draft = draftTextRef.current;
+          if (!draft.endsWith(dictated)) {
+            setDraftText(draft.trim() ? `${draft.trimEnd()} ${dictated}` : dictated);
+          }
+          stopVoice();
+          return;
+        }
+      } catch {
+        // Временный сбой чтения буфера (503) — просто продолжаем опрос.
+      }
+      if (voiceSessionRef.current === session) {
+        voicePollTimerRef.current = window.setTimeout(() => void poll(), 400);
+      }
+    };
+    voicePollTimerRef.current = window.setTimeout(() => void poll(), 400);
+  };
+
+  const startVoice = async () => {
+    setVoiceError(null);
+    const session = ++voiceSessionRef.current;
+    setVoiceState("starting");
+    try {
+      const ensure = await api.voiceEnsure();
+      if (voiceSessionRef.current !== session) return;
+      if (!ensure.justStarted) {
+        // VoiceInput уже работал — сразу переходим к ожиданию диктовки.
+        await beginVoiceWaiting(session);
+        return;
+      }
+      // Процесс только что подняли: даём ~2.5 с на загрузку модели Whisper
+      // в VRAM, затем переходим к ожиданию диктовки.
+      voiceStartTimerRef.current = window.setTimeout(() => {
+        voiceStartTimerRef.current = null;
+        if (voiceSessionRef.current === session) void beginVoiceWaiting(session);
+      }, 2500);
+    } catch (error) {
+      if (voiceSessionRef.current === session) {
+        clearVoiceTimers();
+        setVoiceState("idle");
+        setVoiceError(extractErrorMessage(error));
+      }
+    }
   };
 
   return (
@@ -418,6 +540,42 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
             </button>
           </div>
 
+          {voiceState !== "idle" ? (
+            <div
+              className={clsx(
+                "flex items-center gap-1.5 px-3.5 pb-1 text-[10.5px]",
+                voiceState === "waiting" ? "text-rose-200" : "text-sky-200",
+              )}
+            >
+              {voiceState === "starting" ? (
+                <>
+                  <Loader2 size={11} className="spin flex-none" />
+                  Запуск VoiceInput…
+                </>
+              ) : (
+                <>
+                  <Mic size={11} className="flex-none animate-pulse" />
+                  Диктуйте по горячей клавише (Right Alt)…
+                </>
+              )}
+              <button
+                type="button"
+                className="icon-btn ml-auto h-5 w-5"
+                onClick={stopVoice}
+                title="Отменить режим голосового ввода"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          ) : null}
+
+          {voiceError ? (
+            <div className="flex items-center gap-1.5 px-3.5 pb-1 text-[10.5px] text-rose-300">
+              <AlertTriangle size={11} />
+              {voiceError}
+            </div>
+          ) : null}
+
           {uploadError ? (
             <div className="flex items-center gap-1.5 px-3.5 pb-1 text-[10.5px] text-rose-300">
               <AlertTriangle size={11} />
@@ -472,6 +630,25 @@ export default function Composer({ onOpenSettings }: ComposerProps) {
               disabled={generating}
             >
               <ImageIcon size={16} />
+            </button>
+            <button
+              type="button"
+              className={clsx(
+                "icon-btn",
+                voiceState === "waiting" && "!text-rose-300",
+                voiceState === "starting" && "!text-sky-300",
+              )}
+              onClick={() => (voiceState === "idle" ? void startVoice() : stopVoice())}
+              title={
+                voiceState === "idle"
+                  ? "Голосовой ввод: запустит VoiceInput и будет ждать диктовку по горячей клавише (Right Alt)"
+                  : "Отменить режим голосового ввода"
+              }
+            >
+              <Mic
+                size={16}
+                className={clsx(voiceState !== "idle" && "animate-pulse")}
+              />
             </button>
 
             <button

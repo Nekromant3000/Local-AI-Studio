@@ -972,6 +972,23 @@ export const api = {
   emptyTrash(): Promise<{ ok: boolean; removed: number }> {
     return request(`/trash`, { method: "DELETE" });
   },
+
+  // ─── Голосовой ввод (VoiceInput) ──────────────────────────────────────────
+  // Системная push-to-talk утилита (~/Documents/VoiceInput): LAS только
+  // запускает её в свёрнутом окне и забирает диктовку из буфера обмена
+  // Windows (pyperclip.copy + Ctrl+V) — файлы VoiceInput не изменяются.
+
+  voiceStatus(): Promise<{ running: boolean }> {
+    return request(`/voice/status`);
+  },
+
+  voiceEnsure(): Promise<{ running: boolean; justStarted: boolean }> {
+    return request(`/voice/ensure`, { method: "POST" });
+  },
+
+  voiceClipboard(): Promise<{ text: string }> {
+    return request(`/voice/clipboard`);
+  },
 };
 
 export interface TrashItem {
