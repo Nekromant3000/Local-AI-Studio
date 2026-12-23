@@ -65,7 +65,7 @@ from ..llm import (
     resolve_model_thinking_level,
     _strip_python_blocks,
 )
-from ..search_service import SearchError, build_search_block
+from ..search_service import SearchError, build_search_block, strip_trailing_sources
 from ..tokens import count_tokens
 from .auth import is_local_request, is_trusted_device
 from ..url_context import (
@@ -1003,6 +1003,9 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                             search_info = {
                                 "queries": search_event["queries"],
                                 "sources": search_event["sources"],
+                                # Медиа-карточки (videos / images) — если запрос
+                                # был про видео/стримы/обзоры/музыку/картинки.
+                                "media": search_event.get("media") or {},
                             }
                 except SearchError as exc:
                     search_error = exc.message
@@ -1040,11 +1043,19 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                                 }
                                 for source in search_info["sources"]
                             ],
+                            # Медиа-карточки для фронтенда (videos / images).
+                            "media": search_info.get("media") or {},
                         }
                     )
                 else:
                     yield _sse(
-                        {"type": "search_done", "round": last_round, "queries": [], "sources": []}
+                        {
+                            "type": "search_done",
+                            "round": last_round,
+                            "queries": [],
+                            "sources": [],
+                            "media": {},
+                        }
                     )
 
         if search_info and search_info["sources"]:
@@ -1402,6 +1413,11 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             return
         reasoning = str(final.get("reasoning") or "")
         content = str(final.get("content") or "")
+        if search_info:
+            # Защита от двойных источников: если модель всё-таки сгенерировала
+            # в конце раздел «Источники»/«Ссылки» (инструкция build_search_block
+            # его запрещает, UI рендерит карточки сам) — вырезаем дубль.
+            content = strip_trailing_sources(content)
         python_runs = list(final.get("pythonRuns") or []) or None
         harness_runs = list(final.get("harnessRuns") or []) or None
         warning = None

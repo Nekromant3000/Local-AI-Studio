@@ -1162,6 +1162,7 @@ async def iter_search_events(
                         "queries": queries,
                         "sources": [],
                         "stoppedAfterRound1": True,
+                        "media": {},
                         "diagnostics": diagnostics,
                     }
                     return
@@ -1175,6 +1176,7 @@ async def iter_search_events(
         question, mode=search_mode, base_url=base_url, api_key=api_key, model=model
     )
     sources: list[dict[str, Any]] = []
+    media: dict[str, Any] = {}
     diagnostics: dict[str, Any] = {}
     if queries:
         sources = await search_service.gather_search_context(
@@ -1188,7 +1190,19 @@ async def iter_search_events(
             "totalSources": len(sources),
             "diagnostics": diagnostics,
         }
-    yield {"type": "done", "queries": queries, "sources": sources, "diagnostics": diagnostics}
+        # Медиа-карточки (videos / images): для запросов про видео, ролики,
+        # стримы, обзоры, музыку и картинки дополнительно опрашиваем SearXNG
+        # в специализированных категориях; пустой dict — запрос не медиа.
+        media = await search_service.collect_media_cards(
+            question, queries, settings=settings
+        )
+    yield {
+        "type": "done",
+        "queries": queries,
+        "sources": sources,
+        "media": media,
+        "diagnostics": diagnostics,
+    }
 
 
 # ---------------------------------------------------------------------------

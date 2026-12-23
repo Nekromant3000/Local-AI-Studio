@@ -1491,6 +1491,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
                     queries: event.queries,
                     sources: event.sources,
                     totalSources: event.sources.length,
+                    // Медиа-карточки (videos / images) для фронтенда.
+                    media: event.media ?? {},
                   };
                 } else {
                   search = { ...prev, phase: "error", message: event.message };

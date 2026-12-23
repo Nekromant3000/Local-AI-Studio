@@ -12,6 +12,18 @@ URL-парсером (``url_context``: httpx + trafilatura + кэш ``data/url_c
 ``deep`` — адаптивный Deep Research: раунд широких запросов, затем уточнения по
 найденному и, при противоречиях, третий раунд (бюджет контекста ~6-7k токенов).
 
+Во всех режимах планер формирует структурированный набор из 3 запросов:
+2 прямых смешанных (Hypothesis-Driven — знания модели о датах, разработчиках,
+версиях + операторы ``site:``/``filetype:``, но без выдуманных URL) и 1
+«боковой» (Lateral Look — смежные модификации, альтернативные названия,
+новинки линейки). Для медиа-запросов (видео, ролики, стримы, обзоры, музыка,
+картинки) дополнительно опрашиваются категории ``videos``/``images`` SearXNG, а
+полноразмерные картинки берутся из ``media.images`` Crawl4AI — карточки
+уходят в метаданные ответа (``media``). Финальный текст модели защищён от
+дублирующего раздела «Источники»: инструкция в ``build_search_block`` его
+запрещает, а ``strip_trailing_sources`` вырезает, если модель всё же
+сгенерировала список ссылок в конце.
+
 Зависания исключены жёсткими таймаутами (поиск — 8 с, скачивание страницы — 6 с),
 а при отказе или пустой выдаче поисковика включается цепочка резервного поиска без
 зависимости от ``ddgs``: HTML-версия DuckDuckGo (``html.duckduckgo.com/html/`` +
@@ -628,6 +640,113 @@ async def web_search(
 
 
 # ---------------------------------------------------------------------------
+# Медиа (videos / images): категории SearXNG + полноразмерные картинки Crawl4AI
+# ---------------------------------------------------------------------------
+
+MEDIA_LIMIT_PER_CATEGORY = 6
+# Сколько карточек изображений обогащать полноразмерными media.images из
+# Crawl4AI (каждый обход — до MEDIA_ENRICH_TIMEOUT секунд, best-effort).
+MEDIA_ENRICH_LIMIT = 2
+MEDIA_ENRICH_TIMEOUT = 12.0
+
+# Запрос касается видео, роликов, стримов, обзоров, музыки или картинок?
+_MEDIA_INTENT_RE = re.compile(
+    r"\b(?:видео|видосик\w*|ролик\w*|стрим\w*|трансляци\w*|обзор\w*"
+    r"|музык\w*|песн\w*|трек\w*|клип\w*|альбом\w*"
+    r"|картинк\w*|фото|фотограф\w*|изображени\w*"
+    r"|video|videos|stream|streaming|review|unboxing|music|song|track|clip"
+    r"|image|images|photo|photos|picture"
+    r"|youtube|ютуб\w*|twitch|vimeo)\b",
+    re.IGNORECASE,
+)
+
+
+def wants_media(question: str) -> bool:
+    """Запрос касается видео, роликов, стримов, обзоров, музыки или картинок?"""
+    return bool(_MEDIA_INTENT_RE.search(question or ""))
+
+
+async def collect_media_cards(
+    question: str,
+    queries: list[str],
+    *,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Медиа-карточки для фронтенда: категории ``videos`` / ``images`` SearXNG.
+
+    Запускается, только когда запрос медиа-тематический (``wants_media``) и
+    провайдер — локальный стек ``searxng_crawl``: опрашивает SearXNG в
+    категориях videos и images, а верхние карточки изображений обогащает
+    полноразмерными ``media.images`` из Crawl4AI. Карточка::
+
+        {"title", "url", "category", "thumbnail", "images": [src, ...]}
+
+    Возвращает ``{"videos": [...], "images": [...]}``; при отказе, чужом
+    провайдере или не-медиа-запросе — ``{}`` (медиа не ломает основной поиск).
+    """
+    settings = settings or load_settings()
+    provider = str(settings.get("searchProvider") or DEFAULT_SEARCH_PROVIDER).strip().lower()
+    if provider != "searxng_crawl" or not wants_media(question):
+        return {}
+    from .services import searxng_crawl
+
+    try:
+        stack = await searxng_crawl.ensure_search_stack(wait_ready_seconds=10.0)
+        if not stack.get("searxng"):
+            return {}
+    except Exception as exc:
+        logger.debug("Медиа: стек SearXNG недоступен: %s", exc)
+        return {}
+
+    base_query = next((q.strip() for q in queries if q and q.strip()), "") or str(question).strip()
+    base_query = base_query[:200]
+
+    async def _category(category: str) -> list[dict[str, Any]]:
+        try:
+            raw = await searxng_crawl.searxng_media_search(
+                base_query, category, limit=MEDIA_LIMIT_PER_CATEGORY
+            )
+        except Exception as exc:
+            logger.debug("Медиа: категория %s не ответила: %s", category, exc)
+            return []
+        cards: list[dict[str, Any]] = []
+        for item in raw:
+            url = str(item.get("url") or "").strip()
+            if not url:
+                continue
+            cards.append(
+                {
+                    "title": str(item.get("title") or "").strip()[:200],
+                    "url": url,
+                    "category": category,
+                    "thumbnail": str(item.get("thumbnail") or "").strip(),
+                    "images": [],
+                }
+            )
+        return cards[:MEDIA_LIMIT_PER_CATEGORY]
+
+    videos, images = await asyncio.gather(_category("videos"), _category("images"))
+    media: dict[str, list[dict[str, Any]]] = {}
+    if videos:
+        media["videos"] = videos
+    if images:
+        media["images"] = images
+
+    # Полноразмерные картинки: верхние карточки изображений открываем через
+    # Crawl4AI (media.images результата /crawl) с коротким таймаутом —
+    # best-effort, при сбое карточка остаётся с превью SearXNG.
+    for card in images[:MEDIA_ENRICH_LIMIT]:
+        try:
+            page = await asyncio.wait_for(
+                searxng_crawl.crawl4ai_fetch(card["url"]), timeout=MEDIA_ENRICH_TIMEOUT
+            )
+            card["images"] = [str(src) for src in (page.get("images") or [])][:6]
+        except Exception:
+            continue
+    return media
+
+
+# ---------------------------------------------------------------------------
 # Релевантные выдержки из полных страниц (trafilatura-текст из url_cache)
 # ---------------------------------------------------------------------------
 
@@ -830,12 +949,73 @@ def build_search_block(sources: list[dict[str, Any]]) -> str:
         "источниками явно укажи это.\n"
         "- Рядом с каждым утверждением, взятым из поиска, ставь компактную сноску "
         "вида [1], [2] прямо внутри абзаца (номера — как в выдержках выше).\n"
-        "- НЕ добавляй в конце ответа раздел «Источники», «Ссылки» или нумерованный "
-        "список URL: карточки ссылок интерфейс рендерит сам по сноскам [N]. "
-        "Никаких списков адресов в тексте ответа.\n"
+        "- Смотри по сторонам (Lateral Look): если среди источников нашлась смежная "
+        "модификация, новинка линейки или вариация с иными характеристиками — добавь "
+        "в конце ответа лаконичное полезное примечание об отличиях, не игнорируй находку.\n"
+        "- Подбор товаров и техники (анти-ИИ, сверка карточек): НЕ выдумывай артикулы "
+        "и ссылки маркетплейсов; давай точное название модели и готовые поисковые фразы "
+        "для Ozon / Wildberries / DNS. Сверяй характеристики из названия модели с "
+        "описанием карточки: если продавец ошибся (скрытый Wi-Fi, другая память, "
+        "регион прошивки) — предупреди об этом. Опирайся на живые обзоры (iXBT, 4PDA, "
+        "Reddit, YouTube), а не на нейросетевой спам карточек.\n"
+        "- Режим «Диагност»: если просят починить ошибку, баг или систему, а вводных "
+        "данных (логи, конфиг, версии) не хватает — не гадай наугад: сначала поищи "
+        "похожие кейсы на форумах и GitHub, дай ссылки на них и попроси у пользователя "
+        "конкретные логи или вывод команд.\n"
+        "- ЖЁСТКО ЗАПРЕЩЕНО добавлять в конце ответа разделы «Источники», «Ссылки», "
+        "«Sources» или нумерованный список URL: карточки ссылок интерфейс рендерит сам "
+        "по сноскам [N]. Никаких списков адресов в тексте ответа.\n"
         "- Если в выдержках ответа нет — честно скажи об этом, не выдумывай факты."
     )
     return "\n".join(parts).strip()
+
+
+# ---------------------------------------------------------------------------
+# Защита от двойных источников: пост-обработка вырезает дублирующий список
+# URL в конце ответа, если модель всё-таки сгенерировала раздел «Источники»
+# (build_search_block запрещает его жёстко, это — страховка)
+# ---------------------------------------------------------------------------
+
+_SOURCES_HEADING_RE = re.compile(
+    r"^[ \t]{0,3}(?:#{1,6}[ \t]*)?\*{0,2}[ \t]*"
+    r"(?:Источники|Ссылки|Sources|Links|References)[ \t]*:?[ \t]*\*{0,2}[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SOURCE_LINE_RE = re.compile(
+    r"https?://|www\.|\[\d+\]|^\d+[.)]\s|^[-*•]\s",
+    re.IGNORECASE,
+)
+
+
+def _tail_looks_like_sources(tail: str) -> bool:
+    """Текст после заголовка «Источники» — список ссылок, а не обычный текст?"""
+    lines = [ln.strip() for ln in (tail or "").splitlines() if ln.strip()]
+    if not lines:
+        return True  # висячий заголовок тоже вырезаем
+    marked = sum(1 for ln in lines if _SOURCE_LINE_RE.search(ln))
+    return marked * 2 >= len(lines)
+
+
+def strip_trailing_sources(text: str) -> str:
+    """Вырезает дублирующий список источников в конце ответа модели.
+
+    Страховка после пост-обработки: если модель написала в конце раздел
+    «Источники» / «Ссылки» / «Sources» (инструкция ``build_search_block`` его
+    запрещает — UI и так рендерит карточки ссылок по сноскам [N]), блок от
+    заголовка удаляется, когда текст после заголовка действительно похож на
+    список ссылок (URL, [N], нумерованные/маркированные пункты). Обычный
+    связный текст после заголовка не трогаем.
+    """
+    text = text if isinstance(text, str) else ""
+    if not text.strip():
+        return text
+    matches = list(_SOURCES_HEADING_RE.finditer(text))
+    if not matches:
+        return text
+    match = matches[-1]
+    if not _tail_looks_like_sources(text[match.end():]):
+        return text
+    return text[: match.start()].rstrip()
 
 
 # ---------------------------------------------------------------------------
@@ -998,6 +1178,7 @@ async def deep_research_events(
             "queries": queries,
             "sources": [],
             "stoppedAfterRound1": True,
+            "media": {},
             "diagnostics": diagnostics,
         }
         return
@@ -1070,7 +1251,16 @@ async def deep_research_events(
             if not next_followups:
                 break
             pending = (next_followups, reason, thought)
-    yield {"type": "done", "queries": queries, "sources": sources, "diagnostics": diagnostics}
+    # Медиа-карточки (videos / images) для запросов про видео, стримы, обзоры,
+    # музыку и картинки — в метаданные финального события для фронтенда.
+    media = await collect_media_cards(question, queries, settings=settings)
+    yield {
+        "type": "done",
+        "queries": queries,
+        "sources": sources,
+        "media": media,
+        "diagnostics": diagnostics,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1105,18 +1295,43 @@ _CLASSIFY_PROMPT = """Определи, нужен ли веб-поиск, чт�
 \"\"\"{question}\"\"\"
 
 Ответь СТРОГО одним JSON-объектом без пояснений и без markdown:
-{{"search": true или false, "queries": ["2–3 коротких поисковых запроса на языке запроса"]}}
-Если search=false, queries может быть пустым."""
+{{"search": true или false, "queries": ["..."]}}
+Если search=false, queries может быть пустым. Если search=true — queries должен содержать
+РОВНО 3 запроса такой структуры: 2 прямых смешанных (Hypothesis-Driven: твои знания о точных
+датах, разработчиках, конференциях, версиях + операторы site:huggingface.co, site:github.com,
+site:web.archive.org, filetype:pdf, site:ixbt.com, site:4pda.to) и 1 «боковой» (Lateral Look —
+смежные модификации, альтернативные названия, новинки линейки, частые путаницы по теме).
+КАТЕГОРИЧЕСКИ запрещено выдумывать прямые URL из памяти — только текст поискового запроса."""
 
-_PLANNER_PROMPT = """Веб-поиск будет выполнен ПЕРЕД ответом на этот запрос. Сформулируй 2–3 разных
-поисковых запроса, которые максимально покроют тему (на языке запроса; для названий продуктов,
-библиотек и терминов допустим английский вариант). Не задавай вопросов — только готовые запросы.
+_PLANNER_PROMPT = """Веб-поиск будет выполнен ПЕРЕД ответом на этот запрос.
+
+Сформулируй структурированный набор РОВНО ТРЁХ поисковых запросов (на языке запроса;
+для названий продуктов, библиотек и терминов допустим английский вариант),
+максимально покрывающих тему:
+
+1. Прямой запрос №1 (Hypothesis-Driven): опирайся на СВОИ ЗНАНИЯ о теме — точные даты,
+   разработчиков, конференции, версии, официальные названия — и составь прицельный
+   запрос. Используй поисковые операторы, где уместно: site:huggingface.co,
+   site:github.com, site:web.archive.org, filetype:pdf, site:ixbt.com, site:4pda.to,
+   site:reddit.com.
+2. Прямой запрос №2 (Hypothesis-Driven): второй прицельный запрос по той же теме с
+   другого угла (анонс, утечка, сравнение, документация, обсуждение), тоже с операторами,
+   если уместно.
+3. Боковой запрос (Lateral Look — «смотреть по сторонам»): запрос про смежные
+   модификации, альтернативные названия, новинки линейки, вариации продукта или частые
+   путаницы по этой теме (например, если ищут модель под новым именем — проверь
+   варианты старого имени и линейку марки).
+
+КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выдумывать прямые URL из памяти — передавай только текст
+поискового запроса (операторы site:... / filetype:... внутри запроса разрешены,
+ссылок вида http:// — нет). URL-адреса найдёт сам поисковик.
+Не задавай вопросов — только готовые запросы.
 
 Запрос:
 \"\"\"{question}\"\"\"
 
 Ответь СТРОГО одним JSON-объектом без пояснений и без markdown:
-{{"search": true, "queries": ["запрос 1", "запрос 2", "запрос 3"]}}"""
+{{"search": true, "queries": ["прямой запрос 1", "прямой запрос 2", "боковой запрос 3"]}}"""
 
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 # Блоки размышлений reasoning-моделей внутри content (Gemma/DeepSeek-R1 style).

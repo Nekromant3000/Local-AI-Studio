@@ -15,11 +15,14 @@
 перезапусками переживают.
 
 Если сервисы не подняты, ``ensure_search_stack()`` один раз за процесс:
-для SearXNG — выполняет ``docker compose up -d searxng`` в корне проекта,
-для Crawl4AI — запускает ``crawl4ai_server.py`` (detached, лог в
-``crawl4ai_server.log``), затем опрашивает готовность (первый запуск
-Chromium занимает десятки секунд; поиск при этом не блокируется надолго:
-вызывающая сторона ограничивает бюджет таймаутом).
+для SearXNG — выполняет ``docker compose up -d searxng`` в корне проекта и
+ждёт готовности контейнера (поллинг до 12 с с шагом 0.5 с, чтобы первый
+запрос в новом чате не улетал мимо холодного старта), для Crawl4AI —
+запускает ``crawl4ai_server.py`` абсолютно невидимо в фоне (CREATE_NO_WINDOW:
+чёрное окно консоли не всплывает, лог в ``crawl4ai_server.log``), затем
+опрашивает готовность (первый запуск Chromium занимает десятки секунд; поиск
+при этом не блокируется надолго: вызывающая сторона ограничивает бюджет
+таймаутом).
 """
 
 from __future__ import annotations
@@ -142,6 +145,38 @@ def _compose_up_searxng() -> bool:
         return False
 
 
+# Холодный старт контейнера SearXNG после ``docker compose up -d``: ждём
+# готовности http://127.0.0.1:8888 поллингом до 12 секунд с шагом 0.5 с —
+# самый первый запрос в новом чате не улетает мимо ещё не поднятого SearXNG.
+_SEARXNG_WARMUP_SECONDS = 12.0
+_SEARXNG_WARMUP_STEP = 0.5
+
+
+async def _wait_searxng_ready(
+    timeout_seconds: float = _SEARXNG_WARMUP_SECONDS,
+    step: float = _SEARXNG_WARMUP_STEP,
+) -> bool:
+    """Ждёт готовности SearXNG (SEARXNG_URL, http://127.0.0.1:8888) после
+    ``docker compose up -d``: опрашивает /search до ``timeout_seconds`` секунд
+    с шагом ``step`` секунд. Любой HTTP-ответ — признак готовности.
+    True — готов, False — не успел за отведённое время."""
+    deadline = time.monotonic() + timeout_seconds
+    probe = httpx.Timeout(2.0, connect=1.0)
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=probe) as client:
+                await client.get(f"{SEARXNG_URL}/search", params={"q": "ping"})
+            return True
+        except httpx.HTTPError:
+            if time.monotonic() >= deadline:
+                logger.info(
+                    "SearXNG не ответил за %.0f с ожидания (холодный старт контейнера)",
+                    timeout_seconds,
+                )
+                return False
+            await asyncio.sleep(step)
+
+
 # Запуск crawl4ai_server.py выполняем максимум один раз за процесс.
 _local_server_started = False
 
@@ -156,8 +191,9 @@ def _server_python() -> str:
 
 
 def _start_local_crawl4ai() -> bool:
-    """Detached-запуск crawl4ai_server.py (cwd — корень проекта, stdout/stderr
-    в crawl4ai_server.log). True — запуск состоялся. Ошибок не бросает."""
+    """Абсолютно невидимый фоновый запуск crawl4ai_server.py: CREATE_NO_WINDOW
+    (чёрное окно консоли не всплывает), cwd — корень проекта, stdout/stderr
+    в crawl4ai_server.log. True — запуск состоялся. Ошибок не бросает."""
     global _local_server_started
     if _local_server_started:
         return False
@@ -175,7 +211,9 @@ def _start_local_crawl4ai() -> bool:
                 stdout=log,
                 stderr=log,
                 stdin=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+                # CREATE_NO_WINDOW вместо DETACHED_PROCESS: сервер запускается
+                # без видимой консоли и не моргает чёрным окном на экране.
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         logger.info("Локальный crawl4ai_server.py запущен (лог: %s)", log_path)
         return True
@@ -199,10 +237,12 @@ async def ensure_search_stack(
     """Гарантирует, что локальный стек поиска поднят, и возвращает состояние.
 
     Порядок: (1) быстрый зонд обоих сервисов (кэш 15 с); (2) если SearXNG
-    недоступен — ``docker compose up -d searxng`` (один раз за процесс), если
-    Crawl4AI недоступен — запуск локального crawl4ai_server.py (один раз за
-    процесс); (3) опрос готовности до ``wait_ready_seconds``. Возвращает
-    ``{"searxng": bool, "crawl4ai": bool, "started": bool}``."""
+    недоступен — ``docker compose up -d searxng`` (один раз за процесс) и
+    ожидание его готовности поллингом до 12 с (шаг 0.5 с) — холодный старт
+    контейнера не должен уводить первый запрос мимо SearXNG; если Crawl4AI
+    недоступен — запуск локального crawl4ai_server.py (один раз за процесс,
+    невидимо в фоне); (3) опрос готовности до ``wait_ready_seconds``.
+    Возвращает ``{"searxng": bool, "crawl4ai": bool, "started": bool}``."""
     global _health_cache, _compose_up_started
 
     now = time.monotonic()
@@ -216,6 +256,9 @@ async def ensure_search_stack(
     if not searxng_ok and not _compose_up_started:
         _compose_up_started = True
         started = await asyncio.to_thread(_compose_up_searxng)
+        if started:
+            # Ждём холодного старта контейнера: до 12 с поллингом с шагом 0.5 с.
+            searxng_ok = await _wait_searxng_ready()
     if not crawl4ai_ok:
         server_started = await asyncio.to_thread(_start_local_crawl4ai)
         started = started or server_started
@@ -260,18 +303,9 @@ def _normalize_searxng_results(payload: Any, limit: int) -> list[dict[str, Any]]
     return items
 
 
-async def searxng_search(
-    query: str, categories: str = "general", limit: int = 8
-) -> list[dict[str, Any]]:
-    """Поиск через локальный SearXNG (GET /search, format=json).
-
-    Возвращает список ``{title, url, snippet}`` (не более ``limit``).
-    Бросает ``SearchStackError`` с понятным сообщением при недоступности или
-    некорректном ответе."""
-    query = str(query or "").strip()
-    if not query:
-        raise SearchStackError("Пустой поисковый запрос")
-    params = {"q": query, "format": "json", "categories": categories or "general"}
+async def _searxng_fetch(params: dict[str, Any]) -> Any:
+    """GET /search с параметрами: JSON-ответ либо ``SearchStackError`` с понятной
+    причиной (недоступность, 403 без формата json, не-JSON ответ)."""
     try:
         async with httpx.AsyncClient(timeout=_SEARXNG_TIMEOUT) as client:
             response = await client.get(f"{SEARXNG_URL}/search", params=params)
@@ -288,12 +322,69 @@ async def searxng_search(
     if response.status_code >= 400:
         raise SearchStackError(f"SearXNG вернул HTTP {response.status_code}")
     try:
-        payload = response.json()
+        return response.json()
     except ValueError as exc:
         raise SearchStackError(
             f"SearXNG ({SEARXNG_URL}) вернул не JSON — проверьте settings.yml"
         ) from exc
+
+
+async def searxng_search(
+    query: str, categories: str = "general", limit: int = 8
+) -> list[dict[str, Any]]:
+    """Поиск через локальный SearXNG (GET /search, format=json).
+
+    Возвращает список ``{title, url, snippet}`` (не более ``limit``).
+    Бросает ``SearchStackError`` с понятным сообщением при недоступности или
+    некорректном ответе."""
+    query = str(query or "").strip()
+    if not query:
+        raise SearchStackError("Пустой поисковый запрос")
+    params = {"q": query, "format": "json", "categories": categories or "general"}
+    payload = await _searxng_fetch(params)
     return _normalize_searxng_results(payload, max(1, int(limit)))
+
+
+async def searxng_media_search(query: str, category: str, limit: int = 6) -> list[dict[str, Any]]:
+    """Поиск в специализированной категории SearXNG (``videos`` / ``images``).
+
+    Отличается от ``searxng_search`` сохранением полей превью: карточка
+    ``{title, url, snippet, thumbnail}``, где ``thumbnail`` — img_src/
+    thumbnail_src из ответа SearXNG (для категории images это ссылка на
+    картинку). Бросает ``SearchStackError`` при недоступности движка."""
+    query = str(query or "").strip()
+    if not query:
+        raise SearchStackError("Пустой поисковый запрос")
+    category = (category or "general").strip().lower()
+    params = {"q": query, "format": "json", "categories": category}
+    payload = await _searxng_fetch(params)
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        raise SearchStackError("В ответе SearXNG нет поля results")
+    items: list[dict[str, Any]] = []
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("url") or "").strip()
+        if not url:
+            continue
+        thumbnail = str(
+            entry.get("img_src")
+            or entry.get("thumbnail_src")
+            or entry.get("thumbnail")
+            or ""
+        ).strip()
+        items.append(
+            {
+                "title": str(entry.get("title") or "").strip(),
+                "url": url,
+                "snippet": str(entry.get("content") or entry.get("snippet") or "").strip(),
+                "thumbnail": thumbnail,
+            }
+        )
+        if len(items) >= max(1, int(limit)):
+            break
+    return items
 
 
 # ---------------------------------------------------------------------------

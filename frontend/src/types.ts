@@ -628,11 +628,30 @@ export interface SearchRoundEvent {
   totalSources: number;
 }
 
+/** Медиа-карточка из категорий videos / images SearXNG (для фронтенда). */
+export interface SearchMediaCard {
+  title: string;
+  url: string;
+  category: "videos" | "images";
+  /** Превью из ответа SearXNG (img_src / thumbnail_src). */
+  thumbnail?: string;
+  /** Полноразмерные изображения из media.images Crawl4AI. */
+  images?: string[];
+}
+
+/** Медиа-блок события search_done: {"videos": [...], "images": [...]}. */
+export interface SearchMedia {
+  videos?: SearchMediaCard[];
+  images?: SearchMediaCard[];
+}
+
 export interface SearchDoneEvent {
   type: "search_done";
   round: number;
   queries: string[];
   sources: SearchSourceEvent[];
+  /** Медиа-карточки, если запрос касался видео/стримов/обзоров/музыки/картинок. */
+  media?: SearchMedia;
 }
 
 export interface SearchErrorEvent {
@@ -812,6 +831,8 @@ export interface SearchProgress {
   queries: string[];
   sources: SearchSourceEvent[];
   totalSources: number;
+  /** Медиа-карточки (videos / images) из события search_done. */
+  media?: SearchMedia;
   message?: string;
   /** Шаги live-трассировки, накопленные за текущую генерацию. */
   traceSteps?: TraceStep[];

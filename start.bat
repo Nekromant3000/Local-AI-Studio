@@ -32,6 +32,13 @@ echo  App:     %APP_URL%
 echo  API doc: %APP_URL%/api/docs
 echo ============================================================
 
+rem ---- pre-flight: warm up the SearXNG container (quiet, background) ------
+rem Silent Docker check: if Docker is alive, start las-searxng right away
+rem (all output suppressed) so the container is already warm by the time of
+rem the first web search. The launcher does not wait for this command.
+where docker >nul 2>nul
+if not errorlevel 1 start "" /b cmd /c "docker info >nul 2>&1 && docker compose up -d searxng >nul 2>&1"
+
 rem ---- 0. duplicate guard: backend already running? -----------------
 rem curl.exe ships with Windows 10 1803+. If it is missing or the
 rem request fails, we simply assume "not running" and continue.

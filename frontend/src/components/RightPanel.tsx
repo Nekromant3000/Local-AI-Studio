@@ -384,10 +384,13 @@ const PYTHON_MODE_OPTIONS: Array<{ value: PythonMode; label: string; hint: strin
   { value: "off", label: "Выкл", hint: "Без Python-песочницы: код не выполняется" },
 ];
 
+// Устаревший дублирующий провайдер «SearXNG» (внешний URL) из списка убран:
+// основным по умолчанию остаётся локальный стек «SearXNG + Crawl4AI»,
+// DuckDuckGo / Brave / Tavily — резервные. Бэкенд значение "searxng" ещё
+// принимает, но выбирать его в UI больше не нужно.
 const SEARCH_PROVIDER_OPTIONS: Array<{ value: SearchProvider; label: string }> = [
   { value: "searxng_crawl", label: "SearXNG + Crawl4AI (Локально)" },
   { value: "ddgs", label: "DuckDuckGo (без ключа)" },
-  { value: "searxng", label: "SearXNG" },
   { value: "brave", label: "Brave Search" },
   { value: "tavily", label: "Tavily" },
 ];
