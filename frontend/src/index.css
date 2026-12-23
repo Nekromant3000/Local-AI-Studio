@@ -618,6 +618,50 @@ button {
   }
 }
 
+/* Ховер-карточка источника [N] (Шаг 3: метаданные поиска: домен, автор,
+   дата, заголовок, сниппет). Позиционируется порталом в body (position:fixed) */
+.cite-tooltip {
+  position: fixed;
+  z-index: 70;
+  width: 320px;
+  max-width: calc(100vw - 16px);
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid rgba(135, 148, 255, 0.28);
+  background: #0c1424;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  transform: translate(-50%, calc(-100% - 10px));
+  animation: citeTooltipIn 130ms ease-out;
+}
+
+/* У верхнего края экрана карточка раскрывается вниз от бейджа */
+.cite-tooltip-below {
+  transform: translate(-50%, 12px);
+  animation: citeTooltipInBelow 130ms ease-out;
+}
+
+@keyframes citeTooltipIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-100% - 4px));
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, calc(-100% - 10px));
+  }
+}
+
+@keyframes citeTooltipInBelow {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 12px);
+  }
+}
+
 /* Range input */
 input[type="range"] {
   width: 100%;

@@ -64,7 +64,15 @@ export interface CodeExecutionResult {
 }
 
 export interface GroundingChunk {
-  web?: { uri?: string; title?: string };
+  web?: {
+    uri?: string;
+    title?: string;
+    /** Расширение LAS (Gemini игнорирует): данные для ховер-тултипа источника. */
+    domain?: string;
+    snippet?: string;
+    author?: string;
+    publishedDate?: string;
+  };
   [key: string]: unknown;
 }
 
@@ -79,6 +87,8 @@ export interface GroundingMetadata {
   webSearchQueries?: string[];
   groundingChunks?: GroundingChunk[];
   groundingSupports?: GroundingSupport[];
+  /** Расширение LAS: медиа-карточки (videos/images) для галереи над ответом. */
+  media?: SearchMedia;
   [key: string]: unknown;
 }
 
@@ -611,6 +621,12 @@ export interface SearchSourceEvent {
   url: string;
   domain: string;
   tokens?: number;
+  /** Сниппет (до ~240 симв.) — для ховер-тултипа у сноски [N]. */
+  snippet?: string;
+  /** Автор/канал источника (YouTube, новостные сайты). */
+  author?: string;
+  /** Дата публикации источника. */
+  publishedDate?: string;
 }
 
 export interface SearchStartEvent {
@@ -637,6 +653,12 @@ export interface SearchMediaCard {
   thumbnail?: string;
   /** Полноразмерные изображения из media.images Crawl4AI. */
   images?: string[];
+  /** Канал/автор видео (SearXNG author/channel). */
+  author?: string;
+  /** Дата публикации видео. */
+  publishedDate?: string;
+  /** Длительность видео (секунды или «mm:ss»). */
+  duration?: string;
 }
 
 /** Медиа-блок события search_done: {"videos": [...], "images": [...]}. */

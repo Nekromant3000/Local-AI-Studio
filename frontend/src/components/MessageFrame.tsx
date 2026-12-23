@@ -16,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import clsx from "clsx";
-import type { DisplayTurn, GroundingMetadata } from "../types";
+import type { DisplayTurn, GroundingMetadata, SearchMedia } from "../types";
 import { formatDateTime } from "../lib/format";
 import { isThought } from "../lib/frames";
 import { api, extractErrorMessage } from "../lib/api";
@@ -27,6 +27,7 @@ import CodeBlock from "./CodeBlock";
 import ConfirmDialog from "./ConfirmDialog";
 import CopyButton from "./CopyButton";
 import MarkdownView, { type CitationSource } from "./MarkdownView";
+import MediaGallery from "./MediaGallery";
 import PythonRunFrames from "./PythonRunFrames";
 import HarnessRunFrames from "./HarnessRunFrames";
 import RequestInspectorModal from "./RequestInspectorModal";
@@ -48,23 +49,37 @@ function domainOf(url: string): string {
   }
 }
 
-/** Источники/запросы из GAS-совместимого groundingMetadata (работает и для архивных GAS-чатов). */
+/** Источники/запросы/медиа из GAS-совместимого groundingMetadata (работает и для архивных GAS-чатов). */
 function readGrounding(metadata: GroundingMetadata | null | undefined): {
   sources: CitationSource[];
   queries: string[];
+  media?: SearchMedia;
 } | null {
   if (!metadata || typeof metadata !== "object") return null;
   const sources = (metadata.groundingChunks ?? [])
-    .map((chunk) => ({
-      url: String(chunk?.web?.uri || ""),
-      title: String(chunk?.web?.title || ""),
-    }))
+    .map((chunk) => {
+      const web = chunk?.web;
+      const source: CitationSource = {
+        url: String(web?.uri || ""),
+        title: String(web?.title || ""),
+      };
+      // Расширение LAS: домен/сниппет/автор/дата — для ховер-тултипа сноски [N].
+      if (web?.domain) source.domain = String(web.domain);
+      if (web?.snippet) source.snippet = String(web.snippet);
+      if (web?.author) source.author = String(web.author);
+      if (web?.publishedDate) source.publishedDate = String(web.publishedDate);
+      return source;
+    })
     .filter((source) => source.url);
   const queries = (metadata.webSearchQueries ?? [])
     .map((query) => String(query).trim())
     .filter(Boolean);
-  if (!sources.length && !queries.length) return null;
-  return { sources, queries };
+  const media = metadata.media;
+  const hasMedia = Boolean(
+    media && ((media.videos?.length ?? 0) + (media.images?.length ?? 0)) > 0,
+  );
+  if (!sources.length && !queries.length && !hasMedia) return null;
+  return { sources, queries, media: hasMedia ? media : undefined };
 }
 
 export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps) {
@@ -375,6 +390,9 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
   // фреймами над текстом; у model остаются внутри, но вертикальным столбиком).
   const textBody = (
     <>
+      {/* Шаг 3: медиа-галерея (видео/картинки поиска) — над ответом модели */}
+      {grounding?.media ? <MediaGallery media={grounding.media} /> : null}
+
       {mainChunk?.pythonRuns?.length ? (
         <PythonRunFrames runs={mainChunk.pythonRuns} chatId={chatId} />
       ) : null}
@@ -399,10 +417,11 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
         !mainChunk?.executableCode?.code &&
         !mainChunk?.codeExecutionResult?.output &&
         // Этап 2: «Пустой фрейм» только если реально пусто — без мыслей,
-        // Python-шагов и признака перебивания (steer).
+        // Python-шагов, медиа-галереи и признака перебивания (steer).
         !turn.thoughtIndices.length &&
         !mainChunk?.pythonRuns?.length &&
         !mainChunk?.harnessRuns?.length &&
+        !grounding?.media &&
         !steered ? (
         <div className="py-1 text-[12.5px] italic text-ink-500">Пустой фрейм</div>
       ) : null}
@@ -462,7 +481,8 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
                         {source.title || domainOf(source.url)}
                       </span>
                       <span className="block truncate text-[9.5px] text-ink-500">
-                        {domainOf(source.url)}
+                        {source.author || source.domain || domainOf(source.url)}
+                        {source.publishedDate ? ` · ${source.publishedDate}` : ""}
                       </span>
                     </span>
                     <Link2 size={11} className="mt-0.5 flex-none text-ink-600" />

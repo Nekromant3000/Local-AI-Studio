@@ -35,7 +35,7 @@ import subprocess
 import sys
 import time
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -279,8 +279,25 @@ async def ensure_search_stack(
 # ---------------------------------------------------------------------------
 
 
+def _entry_meta(entry: dict[str, Any]) -> dict[str, str]:
+    """Метаданные записи SearXNG: автор/канал и дата публикации (если движок их отдал).
+
+    SearXNG кладёт их в поля ``author`` / ``channel`` / ``publishedDate`` — для
+    YouTube-роликов и свежих новостей это ключ к пониманию, ЧТО это за источник,
+    даже когда заголовок Shorts состоит из двух слов.
+    """
+    meta: dict[str, str] = {}
+    author = str(entry.get("author") or entry.get("channel") or "").strip()
+    if author:
+        meta["author"] = author[:120]
+    published = str(entry.get("publishedDate") or "").strip()
+    if published:
+        meta["publishedDate"] = published[:40]
+    return meta
+
+
 def _normalize_searxng_results(payload: Any, limit: int) -> list[dict[str, Any]]:
-    """Сырой JSON SearXNG → список ``{title, url, snippet}``."""
+    """Сырой JSON SearXNG → список ``{title, url, snippet[, author, publishedDate]}``."""
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list):
         raise SearchStackError("В ответе SearXNG нет поля results")
@@ -291,13 +308,13 @@ def _normalize_searxng_results(payload: Any, limit: int) -> list[dict[str, Any]]
         url = str(entry.get("url") or "").strip()
         if not url:
             continue
-        items.append(
-            {
-                "title": str(entry.get("title") or "").strip(),
-                "url": url,
-                "snippet": str(entry.get("content") or entry.get("snippet") or "").strip(),
-            }
-        )
+        item: dict[str, Any] = {
+            "title": str(entry.get("title") or "").strip(),
+            "url": url,
+            "snippet": str(entry.get("content") or entry.get("snippet") or "").strip(),
+        }
+        item.update(_entry_meta(entry))
+        items.append(item)
         if len(items) >= limit:
             break
     return items
@@ -348,10 +365,12 @@ async def searxng_search(
 async def searxng_media_search(query: str, category: str, limit: int = 6) -> list[dict[str, Any]]:
     """Поиск в специализированной категории SearXNG (``videos`` / ``images``).
 
-    Отличается от ``searxng_search`` сохранением полей превью: карточка
-    ``{title, url, snippet, thumbnail}``, где ``thumbnail`` — img_src/
-    thumbnail_src из ответа SearXNG (для категории images это ссылка на
-    картинку). Бросает ``SearchStackError`` при недоступности движка."""
+    Отличается от ``searxng_search`` сохранением полей превью и метаданных:
+    карточка ``{title, url, snippet, thumbnail, author?, publishedDate?,
+    duration?}``, где ``thumbnail`` — img_src/thumbnail_src из ответа SearXNG
+    (для категории images это ссылка на картинку), ``duration`` — length
+    видеорезультата (секунды или «mm:ss»). Бросает ``SearchStackError`` при
+    недоступности движка."""
     query = str(query or "").strip()
     if not query:
         raise SearchStackError("Пустой поисковый запрос")
@@ -374,17 +393,164 @@ async def searxng_media_search(query: str, category: str, limit: int = 6) -> lis
             or entry.get("thumbnail")
             or ""
         ).strip()
-        items.append(
-            {
-                "title": str(entry.get("title") or "").strip(),
-                "url": url,
-                "snippet": str(entry.get("content") or entry.get("snippet") or "").strip(),
-                "thumbnail": thumbnail,
-            }
-        )
+        item: dict[str, Any] = {
+            "title": str(entry.get("title") or "").strip(),
+            "url": url,
+            "snippet": str(entry.get("content") or entry.get("snippet") or "").strip(),
+            "thumbnail": thumbnail,
+        }
+        item.update(_entry_meta(entry))
+        duration = str(entry.get("length") or entry.get("duration") or "").strip()
+        if duration:
+            item["duration"] = duration[:16]
+        items.append(item)
         if len(items) >= max(1, int(limit)):
             break
     return items
+
+
+# ---------------------------------------------------------------------------
+# Быстрые метаданные страницы (httpx без браузера): описание, автор/канал, дата
+# ---------------------------------------------------------------------------
+
+# Все <meta …> теги: name/property/itemprop в любом порядке рядом с content.
+_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+_META_KEY_RE = re.compile(r"(?:name|property|itemprop)\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+_META_VALUE_RE = re.compile(r"content\s*=\s*[\"']([^\"']*)[\"']", re.IGNORECASE)
+_META_KEYS = (
+    "description",
+    "og:description",
+    "twitter:description",
+    "author",
+    "article:author",
+    "article:published_time",
+    "og:updated_time",
+    "date",
+    "pubdate",
+    "publish_date",
+)
+_META_DESCRIPTION_KEYS = ("description", "og:description", "twitter:description")
+_META_PUBLISHED_KEYS = (
+    "article:published_time",
+    "og:updated_time",
+    "date",
+    "pubdate",
+    "publish_date",
+)
+
+# YouTube/TikTok: в исходном HTML лежат имя канала и дата загрузки даже тогда,
+# когда заголовок Shorts состоит из двух слов и trafilatura не находит текст.
+_YT_CHANNEL_RES = (
+    re.compile(r'"ownerChannelName"\s*:\s*"((?:\\.|[^"\\]){1,120})"'),
+    re.compile(r'<span[^>]+itemprop="author"[^>]*>([^<]{1,120})</span>', re.IGNORECASE),
+)
+_YT_PUBLISHED_RES = (
+    re.compile(r'"uploadDate"\s*:\s*"([^"]{4,40})"'),
+    re.compile(r'itemprop="datePublished"[^>]*content="([^"]{4,40})"', re.IGNORECASE),
+)
+_TIKTOK_USER_RE = re.compile(r"tiktok\.com/@([A-Za-z0-9_.\-]{1,60})", re.IGNORECASE)
+_HTML_ENTITIES = {
+    "&amp;": "&",
+    "&lt;": "<",
+    "&gt;": ">",
+    "&quot;": '"',
+    "&#39;": "'",
+    "&apos;": "'",
+}
+
+
+def _unescape_meta(value: str) -> str:
+    """Разэкранирует выкопанные из HTML/JSON значения (\\u0026, \\", &amp;…)."""
+    text = str(value or "")
+    text = text.replace("\\u0026", "&").replace('\\"', '"').replace("\\/", "/")
+    text = re.sub(r"&(amp|lt|gt|quot|#39|apos);", lambda m: _HTML_ENTITIES.get(m.group(0), m.group(0)), text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _pick_meta(fields: dict[str, str], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = str(fields.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _extract_meta_fields(html: str) -> dict[str, str]:
+    """description/author/publishedDate из <meta>-тегов (первое непустое побеждает)."""
+    fields: dict[str, str] = {}
+    for tag in _META_TAG_RE.findall(html or ""):
+        key_match = _META_KEY_RE.search(tag)
+        value_match = _META_VALUE_RE.search(tag)
+        if not key_match or not value_match:
+            continue
+        key = key_match.group(1).strip().lower()
+        if key not in _META_KEYS:
+            continue
+        value = _unescape_meta(value_match.group(1))
+        if value and key not in fields:
+            fields[key] = value[:600]
+    return fields
+
+
+async def fetch_page_meta(url: str) -> dict[str, str]:
+    """Быстрый обход страницы РАДИ МЕТАДАННЫХ (httpx, без браузера): описание,
+    автор/канал и дата публикации.
+
+    Для YouTube/TikTok дополнительно выкапывает стартовый JSON (``ownerChannelName``,
+    ``uploadDate``, ``@nickname``): на этих сайтах нет читаемого текста для
+    trafilatura, но meta-теги и JSON дают имя канала и суть видео — это важно
+    для источников поиска с короткими заголовками. При любом сбое возвращает
+    ``{}``: метаданные строго best-effort и поиск не роняют."""
+    url = str(url or "").strip()
+    if not url:
+        return {}
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(8.0, connect=4.0),
+            follow_redirects=True,
+            headers={
+                "User-Agent": BROWSER_USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "ru,en-US;q=0.8,en;q=0.6",
+            },
+        ) as client:
+            response = await client.get(url)
+    except httpx.HTTPError as exc:
+        logger.debug("fetch_page_meta: %s не удался: %s", url, exc.__class__.__name__)
+        return {}
+    # Для метаданных хватает head + стартового JSON: gigantic HTML не читаем.
+    html = (response.text or "")[:400_000]
+    fields = _extract_meta_fields(html)
+    result: dict[str, str] = {}
+    description = _pick_meta(fields, _META_DESCRIPTION_KEYS)
+    if description:
+        result["description"] = description
+    author = _pick_meta(fields, ("author", "article:author"))
+    published = _pick_meta(fields, _META_PUBLISHED_KEYS)
+    host = (urlparse(str(response.url)).netloc or "").lower()
+    if "youtube.com" in host or "youtu.be" in host:
+        if not author:
+            for pattern in _YT_CHANNEL_RES:
+                match = pattern.search(html)
+                if match:
+                    author = _unescape_meta(match.group(1))[:120]
+                    break
+        if not published:
+            for pattern in _YT_PUBLISHED_RES:
+                match = pattern.search(html)
+                if match:
+                    published = match.group(1).strip()[:40]
+                    break
+    elif "tiktok.com" in host:
+        if not author:
+            match = _TIKTOK_USER_RE.search(str(response.url)) or _TIKTOK_USER_RE.search(html)
+            if match:
+                author = "@" + match.group(1)
+    if author:
+        result["author"] = author[:120]
+    if published:
+        result["publishedDate"] = published[:40]
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -488,12 +654,16 @@ async def _fallback_fetch(url: str) -> dict[str, Any]:
         if src:
             images.append(urljoin(base, src))
     text = re.sub(r"\n{3,}", "\n\n", soup.get_text("\n", strip=True))
+    fields = _extract_meta_fields(html)
     return {
         "url": url,
         "final_url": base,
         "title": title,
         "markdown": text,
         "images": images,
+        "description": _pick_meta(fields, _META_DESCRIPTION_KEYS),
+        "author": _pick_meta(fields, ("author", "article:author")),
+        "publishedDate": _pick_meta(fields, _META_PUBLISHED_KEYS),
         "source": "fallback",
         "captcha": _looks_like_antibot(html),
         "status_code": response.status_code,
@@ -513,6 +683,9 @@ async def crawl4ai_fetch(url: str) -> dict[str, Any]:
           "title": заголовок страницы,
           "markdown": чистый Markdown (или текст в режиме фоллбэка),
           "images": [src, ...],       # media.images результата /crawl
+          "description": описание страницы (meta / metadata),
+          "author": автор или канал (meta author / byline),
+          "publishedDate": дата публикации (meta / metadata),
           "source": "crawl4ai" | "fallback",
           "captcha": bool,            # антибот/капча обнаружена
           "status_code": int | None,
@@ -553,14 +726,24 @@ async def crawl4ai_fetch(url: str) -> dict[str, Any]:
                 elif captcha:
                     crawl_error = "страница защищена капчей/антиботом"
                 else:
+                    item_meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+                    # Метаданные страницы: сначала metadata результата /crawl, при
+                    # пустоте — meta-теги из html результата.
+                    page_fields = _extract_meta_fields(str(item.get("html") or ""))
                     return {
                         "url": url,
                         "final_url": str(item.get("url") or url),
-                        "title": str((item.get("metadata") or {}).get("title") or "")
-                        if isinstance(item.get("metadata"), dict)
-                        else "",
+                        "title": str(item_meta.get("title") or ""),
                         "markdown": markdown,
                         "images": _extract_images(item),
+                        "description": str(item_meta.get("description") or "")[:600]
+                        or _pick_meta(page_fields, _META_DESCRIPTION_KEYS),
+                        "author": str(item_meta.get("author") or item_meta.get("byline") or "")[:120]
+                        or _pick_meta(page_fields, ("author", "article:author")),
+                        "publishedDate": str(
+                            item_meta.get("publishedDate") or item_meta.get("date") or ""
+                        )[:40]
+                        or _pick_meta(page_fields, _META_PUBLISHED_KEYS),
                         "source": "crawl4ai",
                         "captcha": False,
                         "status_code": item.get("status_code"),
@@ -581,6 +764,9 @@ async def crawl4ai_fetch(url: str) -> dict[str, Any]:
             "title": "",
             "markdown": "",
             "images": [],
+            "description": "",
+            "author": "",
+            "publishedDate": "",
             "source": "fallback",
             "captcha": False,
             "status_code": None,

@@ -1029,20 +1029,30 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                         "chars": len(search_block),
                         "text": search_block,
                     }
+                    # Источники для SSE: кроме title/url/domain — сниппет (для
+                    # ховер-тултипов) и метаданные (канал/автор, дата публикации).
+                    done_sources: list[dict[str, Any]] = []
+                    for source in search_info["sources"]:
+                        item: dict[str, Any] = {
+                            "title": source["title"],
+                            "url": source["url"],
+                            "domain": source["domain"],
+                            "tokens": source["tokens"],
+                            "snippet": str(source.get("snippet") or "")[:240],
+                        }
+                        author = str(source.get("author") or "")
+                        if author:
+                            item["author"] = author
+                        published = str(source.get("publishedDate") or "")
+                        if published:
+                            item["publishedDate"] = published
+                        done_sources.append(item)
                     yield _sse(
                         {
                             "type": "search_done",
                             "round": last_round,
                             "queries": search_info["queries"],
-                            "sources": [
-                                {
-                                    "title": source["title"],
-                                    "url": source["url"],
-                                    "domain": source["domain"],
-                                    "tokens": source["tokens"],
-                                }
-                                for source in search_info["sources"]
-                            ],
+                            "sources": done_sources,
                             # Медиа-карточки для фронтенда (videos / images).
                             "media": search_info.get("media") or {},
                         }
@@ -1442,7 +1452,12 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             grounding_metadata = None
             if search_info:
                 grounding_metadata = build_grounding_metadata(
-                    search_info["queries"], search_info["sources"], content
+                    search_info["queries"],
+                    search_info["sources"],
+                    content,
+                    # Медиа-карточки (videos/images) — в groundingMetadata, чтобы
+                    # галерея работала и в сохранённом чате, не только в SSE.
+                    media=search_info.get("media") or None,
                 )
             new_chunks = make_generated_chunks(
                 reasoning,

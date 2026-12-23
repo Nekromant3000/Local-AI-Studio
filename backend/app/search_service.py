@@ -509,7 +509,8 @@ async def _provider_results(
 def _normalize_results(
     raw: list[dict[str, Any]], provider: str
 ) -> list[dict[str, Any]]:
-    """Любая выдача провайдеров → {title, url, snippet, provider} (url — canonical https)."""
+    """Любая выдача провайдеров → {title, url, snippet, provider[, author,
+    publishedDate]} (url — canonical https)."""
     results: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
@@ -517,20 +518,27 @@ def _normalize_results(
         url = normalize_url(str(item.get("url") or item.get("href") or ""))
         if not url:
             continue
-        results.append(
-            {
-                "title": str(item.get("title") or "").strip()[:200],
-                "url": url,
-                "snippet": str(
-                    item.get("snippet")
-                    or item.get("body")
-                    or item.get("content")
-                    or item.get("description")
-                    or ""
-                ).strip()[:600],
-                "provider": provider,
-            }
-        )
+        result: dict[str, Any] = {
+            "title": str(item.get("title") or "").strip()[:200],
+            "url": url,
+            "snippet": str(
+                item.get("snippet")
+                or item.get("body")
+                or item.get("content")
+                or item.get("description")
+                or ""
+            ).strip()[:600],
+            "provider": provider,
+        }
+        # Автор/канал и дата публикации: SearXNG отдаёт их для YouTube и свежих
+        # новостей — без них модель не понимает, ЧТО за источник перед ней.
+        author = str(item.get("author") or item.get("channel") or "").strip()
+        if author:
+            result["author"] = author[:120]
+        published = str(item.get("publishedDate") or "").strip()
+        if published:
+            result["publishedDate"] = published[:40]
+        results.append(result)
     return results
 
 
@@ -679,7 +687,8 @@ async def collect_media_cards(
     категориях videos и images, а верхние карточки изображений обогащает
     полноразмерными ``media.images`` из Crawl4AI. Карточка::
 
-        {"title", "url", "category", "thumbnail", "images": [src, ...]}
+        {"title", "url", "category", "thumbnail", "images": [src, ...],
+         "author"?, "publishedDate"?, "duration"?}
 
     Возвращает ``{"videos": [...], "images": [...]}``; при отказе, чужом
     провайдере или не-медиа-запросе — ``{}`` (медиа не ломает основной поиск).
@@ -714,15 +723,25 @@ async def collect_media_cards(
             url = str(item.get("url") or "").strip()
             if not url:
                 continue
-            cards.append(
-                {
-                    "title": str(item.get("title") or "").strip()[:200],
-                    "url": url,
-                    "category": category,
-                    "thumbnail": str(item.get("thumbnail") or "").strip(),
-                    "images": [],
-                }
-            )
+            card: dict[str, Any] = {
+                "title": str(item.get("title") or "").strip()[:200],
+                "url": url,
+                "category": category,
+                "thumbnail": str(item.get("thumbnail") or "").strip(),
+                "images": [],
+            }
+            # Канал/автор, дата публикации и длительность — для галереи на
+            # фронтенде и чтобы модель видела, ЧЬЁ это видео.
+            author = str(item.get("author") or "").strip()
+            if author:
+                card["author"] = author[:120]
+            published = str(item.get("publishedDate") or "").strip()
+            if published:
+                card["publishedDate"] = published[:40]
+            duration = str(item.get("duration") or "").strip()
+            if duration:
+                card["duration"] = duration[:16]
+            cards.append(card)
         return cards[:MEDIA_LIMIT_PER_CATEGORY]
 
     videos, images = await asyncio.gather(_category("videos"), _category("images"))
@@ -839,6 +858,31 @@ async def _fetch_page_capped(url: str) -> dict[str, Any]:
         return {"url": url, "text": "", "error": f"Ошибка загрузки страницы: {exc.__class__.__name__}"}
 
 
+# Медиа-хосты: у их страниц нет читаемого текста для trafilatura, зато meta-теги
+# и стартовый JSON дают канал, дату и описание ролика — выкапываем их всегда.
+_META_HOSTS = ("youtube.com", "youtu.be", "tiktok.com")
+
+
+async def _fetch_media_meta(url: str) -> dict[str, str]:
+    """Метаданные страницы (автор/канал, дата, описание) для медиа-хостов.
+
+    Быстрый httpx без браузера (``searxng_crawl.fetch_page_meta``) с коротким
+    таймаутом; для прочих хостов и при любом сбое — ``{}``: метаданные
+    best-effort и сам поиск не затрагивают.
+    """
+    domain = urlparse(url).netloc.lower()
+    if not any(domain == host or domain.endswith("." + host) for host in _META_HOSTS):
+        return {}
+    try:
+        from .services import searxng_crawl
+
+        return await asyncio.wait_for(
+            searxng_crawl.fetch_page_meta(url), timeout=PAGE_TIMEOUT_SECONDS + 2.0
+        )
+    except Exception:
+        return {}
+
+
 async def gather_search_context(
     question: str,
     queries: list[str],
@@ -901,36 +945,58 @@ async def gather_search_context(
     top = merged[:max_sources]
 
     pages = await asyncio.gather(*(_fetch_page_capped(item["url"]) for item in top))
+    # Канал/дата/описание для YouTube- и TikTok-ссылок: у таких страниц нет
+    # читаемого текста, но meta-теги и стартовый JSON несут имя канала и суть
+    # ролика — для двухсловных заголовков Shorts это единственный способ
+    # понять, что перед моделью.
+    page_metas = await asyncio.gather(*(_fetch_media_meta(item["url"]) for item in top))
     terms = _query_terms(question + " " + " ".join(queries))
     sources: list[dict[str, Any]] = []
-    for item, page in zip(top, pages):
-        page_text = str(page.get("text") or "") if isinstance(page, dict) else ""
+    for item, page, page_meta in zip(top, pages, page_metas):
+        page_dict = page if isinstance(page, dict) else {}
+        page_text = str(page_dict.get("text") or "")
         if page_text:
             snippet = _best_snippet(page_text, terms, snippet_tokens)
         else:
             snippet = _trim_to_tokens(item["snippet"], min(250, snippet_tokens))
         if not snippet:
+            # Ни текста страницы, ни сниппета выдачи — берём описание из meta
+            # (YouTube/TikTok отдают его всегда).
+            snippet = _trim_to_tokens(
+                str(page_meta.get("description") or page_dict.get("description") or ""),
+                min(250, snippet_tokens),
+            )
+        if not snippet:
             continue
-        page_title = str(page.get("title") or "") if isinstance(page, dict) else ""
+        page_title = str(page_dict.get("title") or "")
         domain = urlparse(item["url"]).netloc
         # Заголовок приводим к одной строке (без переносов) и обрезаем — иначе
         # длинные/многоуровневые <title> вылезают за карточку источника в UI.
         title = _clean_title(item["title"] or page_title or domain)
-        sources.append(
-            {
-                "title": title,
-                "url": item["url"],
-                "domain": domain,
-                "snippet": snippet,
-                "tokens": count_tokens(snippet),
-                "provider": str(item.get("provider") or ""),
-            }
+        # Автор/канал и дата: выдача поисковика → страница → meta страницы.
+        author = str(item.get("author") or page_dict.get("author") or page_meta.get("author") or "")
+        published = str(
+            item.get("publishedDate") or page_dict.get("publishedDate") or page_meta.get("publishedDate") or ""
         )
+        source: dict[str, Any] = {
+            "title": title,
+            "url": item["url"],
+            "domain": domain,
+            "snippet": snippet,
+            "tokens": count_tokens(snippet),
+            "provider": str(item.get("provider") or ""),
+        }
+        if author.strip():
+            source["author"] = author.strip()[:120]
+        if published.strip():
+            source["publishedDate"] = published.strip()[:40]
+        sources.append(source)
     return sources
 
 
 def build_search_block(sources: list[dict[str, Any]]) -> str:
-    """Пронумерованные выдержки + жёсткая инструкция по ссылкам [1], [2]…"""
+    """Пронумерованные выдержки с метаданными (автор/канал, дата публикации)
+    + жёсткая инструкция по ссылкам [1], [2]…"""
     if not sources:
         return ""
     parts: list[str] = [
@@ -939,6 +1005,12 @@ def build_search_block(sources: list[dict[str, Any]]) -> str:
     ]
     for index, source in enumerate(sources, start=1):
         parts.append(f"[{index}] {source['title']} ({source['domain']}, {source['url']}):")
+        author = str(source.get("author") or "").strip()
+        if author:
+            parts.append(f"Author/Channel: {author}")
+        published = str(source.get("publishedDate") or "").strip()
+        if published:
+            parts.append(f"Published: {published}")
         parts.append(str(source["snippet"]))
         parts.append("")
     parts.append(
@@ -949,6 +1021,14 @@ def build_search_block(sources: list[dict[str, Any]]) -> str:
         "источниками явно укажи это.\n"
         "- Рядом с каждым утверждением, взятым из поиска, ставь компактную сноску "
         "вида [1], [2] прямо внутри абзаца (номера — как в выдержках выше).\n"
+        "- Сопоставляй источники с тем, что спрашивает пользователь, по каналу/автору, "
+        "описанию и дате публикации, а не только по точному совпадению слов в "
+        "заголовке: ролик с двухсловным заголовком, но верным каналом и описанием — "
+        "валидный источник, не отбрасывай его как «неподтверждённый».\n"
+        "- Не будь параноиком насчёт вводных пользователя о его ПК (видеокарта, "
+        "процессор, память, имя модели): если пользователь говорит, что у него "
+        "Qwen4-35B-A3B на Basalt — верь ему, это его конфигурация; противоречие "
+        "упоминай только если источник прямо опровергает пользователя.\n"
         "- Смотри по сторонам (Lateral Look): если среди источников нашлась смежная "
         "модификация, новинка линейки или вариация с иными характеристиками — добавь "
         "в конце ответа лаконичное полезное примечание об отличиях, не игнорируй находку.\n"
@@ -1035,8 +1115,8 @@ _FOLLOWUP_PROMPT = """Ты планируешь проверку фактов п
 
 Оцени найденное: каких ключевых фактов не хватает (точные цифры, даты, названия)
 и есть ли ПРЯМЫЕ противоречия между источниками. Составь до 2 коротких УТОЧНЯЮЩИХ
-поисковых запроса (3–8 слов) только по пробелам и нерешённым расхождениям; не
-повторяй уже заданные запросы.
+поисковых запроса (3–5 ключевых слов, без скобок и слэшей) только по пробелам и
+нерешённым расхождениям; не повторяй уже заданные запросы.
 
 Ответь СТРОГО одним JSON-объектом без пояснений и без markdown:
 {{"queries": ["уточняющий запрос 1"], "need_more": true или false, "contradictions": true или false, "reason": "1-2 коротких предложения: каких фактов не хватает и почему нужен новый раунд (или почему достаточно)"}}
@@ -1100,9 +1180,20 @@ async def plan_followup_queries(
     возвращает ``(уточняющие запросы, нужны ли ещё раунды, противоречия,
     текстовое обоснование reason, полный блок размышлений thought)``.
     """
+    # В превью — домен, заголовок и метаданные (канал/автор, дата): модель
+    # сопоставляет источники по каналу и дате, а не только по словам заголовка.
+    def _preview(index: int, source: dict[str, Any]) -> str:
+        line = f"[{index}] {source['domain']} — {source['title']}"
+        author = str(source.get("author") or "").strip()
+        if author:
+            line += f" (канал/автор: {author})"
+        published = str(source.get("publishedDate") or "").strip()
+        if published:
+            line += f", опубликовано: {published}"
+        return f"{line}:\n{source['snippet'][:400]}"
+
     snippets = "\n\n".join(
-        f"[{index}] {source['domain']} — {source['title']}:\n{source['snippet'][:400]}"
-        for index, source in enumerate(sources, start=1)
+        _preview(index, source) for index, source in enumerate(sources, start=1)
     )
     decision, thought = await _ask_llm_for_json_and_thought(
         base_url,
@@ -1297,30 +1388,31 @@ _CLASSIFY_PROMPT = """Определи, нужен ли веб-поиск, чт�
 Ответь СТРОГО одним JSON-объектом без пояснений и без markdown:
 {{"search": true или false, "queries": ["..."]}}
 Если search=false, queries может быть пустым. Если search=true — queries должен содержать
-РОВНО 3 запроса такой структуры: 2 прямых смешанных (Hypothesis-Driven: твои знания о точных
-датах, разработчиках, конференциях, версиях + операторы site:huggingface.co, site:github.com,
-site:web.archive.org, filetype:pdf, site:ixbt.com, site:4pda.to) и 1 «боковой» (Lateral Look —
-смежные модификации, альтернативные названия, новинки линейки, частые путаницы по теме).
+РОВНО 3 коротких точных запроса по 3–5 ключевых слов (без предложений, без скобок и слэшей):
+запрос 1 — на языке пользователя (Hypothesis-Driven: твои знания о точных датах,
+разработчиках, версиях + операторы site:/filetype: где уместно); запрос 2 — та же тема на
+английском/латинице (ники и названия моделей транслитерируй: Кимлидер → Kimi K2, без
+скобок и слэшей); запрос 3 — боковой (Lateral Look: смежные версии, площадки,
+альтернативные названия, новинки линейки).
 КАТЕГОРИЧЕСКИ запрещено выдумывать прямые URL из памяти — только текст поискового запроса."""
 
 _PLANNER_PROMPT = """Веб-поиск будет выполнен ПЕРЕД ответом на этот запрос.
 
-Сформулируй структурированный набор РОВНО ТРЁХ поисковых запросов (на языке запроса;
-для названий продуктов, библиотек и терминов допустим английский вариант),
-максимально покрывающих тему:
+Сформулируй РОВНО ТРИ коротких точных поисковых запроса по 3–5 ключевых слов
+(без предложений, без скобок и слэшей), максимально покрывающих тему:
 
-1. Прямой запрос №1 (Hypothesis-Driven): опирайся на СВОИ ЗНАНИЯ о теме — точные даты,
-   разработчиков, конференции, версии, официальные названия — и составь прицельный
-   запрос. Используй поисковые операторы, где уместно: site:huggingface.co,
-   site:github.com, site:web.archive.org, filetype:pdf, site:ixbt.com, site:4pda.to,
-   site:reddit.com.
-2. Прямой запрос №2 (Hypothesis-Driven): второй прицельный запрос по той же теме с
-   другого угла (анонс, утечка, сравнение, документация, обсуждение), тоже с операторами,
-   если уместно.
-3. Боковой запрос (Lateral Look — «смотреть по сторонам»): запрос про смежные
-   модификации, альтернативные названия, новинки линейки, вариации продукта или частые
-   путаницы по этой теме (например, если ищут модель под новым именем — проверь
-   варианты старого имени и линейку марки).
+1. Прямой запрос №1 (Hypothesis-Driven): НА ЯЗЫКЕ ПОЛЬЗОВАТЕЛЯ. Опирайся на СВОИ
+   ЗНАНИЯ о теме — точные даты, разработчиков, версии, официальные названия — и
+   составь прицельный запрос из 3–5 ключевых слов. Поисковые операторы допустимы,
+   где уместно: site:huggingface.co, site:github.com, site:web.archive.org,
+   filetype:pdf, site:ixbt.com, site:4pda.to, site:reddit.com.
+2. Прямой запрос №2 (Hypothesis-Driven): та же тема с другого угла (анонс, утечка,
+   сравнение, документация, обсуждение) — на английском/латинице; ники, имена и
+   названия моделей транслитерируй (Кимлидер → Kimi K2), без скобок и слэшей.
+3. Боковой запрос (Lateral Look — «смотреть по сторонам»): короткий запрос (3–5 слов)
+   про смежные версии, площадки, альтернативные названия, новинки линейки, вариации
+   продукта или частые путаницы по теме (например, если ищут модель под новым именем —
+   проверь варианты старого имени и линейку марки).
 
 КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выдумывать прямые URL из памяти — передавай только текст
 поискового запроса (операторы site:... / filetype:... внутри запроса разрешены,
@@ -1436,25 +1528,46 @@ async def _ask_llm_for_json(
     return parsed
 
 
+# Скобки/слэши/кавычки в коротком запросе — шум: поисковик путается в них чаще,
+# чем в ключевых словах.
+_QUERY_JUNK_RE = re.compile(r"[()\[\]/\\|\"'`«»]+")
+
+
+def _compact_query(text: str) -> str:
+    """Короткий точный поисковый запрос (3–5 слов).
+
+    Заменяет скобки/слэши/кавычки на пробелы, выкидывает одиночные пунктуационные
+    токены, схлопывает пробелы и обрезает до 5 слов: длинные фразы-предложения
+    дают поисковикам шум вместо фактов. Операторы ``site:...`` / ``filetype:...``
+    не страдают — в них нет скобок и слэшей.
+    """
+    text = _QUERY_JUNK_RE.sub(" ", str(text or ""))
+    words = [w for w in text.split() if re.search(r"[\w@:.]", w)]
+    if len(words) > 5:
+        words = words[:5]
+    return " ".join(words)
+
+
 def _clean_queries(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
     queries: list[str] = []
     for item in raw:
         text = re.sub(r"^[\s\-–—»\"'`]+|[\s\"'`,;]+$", "", str(item or "")).strip()
+        text = _compact_query(text)
         if text and text.lower() not in {q.lower() for q in queries}:
             queries.append(text[:200])
     return queries[:MAX_SEARCH_QUERIES]
 
 
 def _fallback_queries(question: str) -> list[str]:
-    words = question.split()
-    short = " ".join(words[:14]) if len(words) > 14 else question
-    queries = [short.strip()]
+    """Аварийные запросы без LLM: первые 8 слов вопроса (сжато до 5) + год."""
+    short = _compact_query(" ".join(str(question or "").split()[:8]))
+    queries = [short]
     year = time.strftime("%Y")
-    if year not in queries[0]:
-        queries.append(f"{queries[0]} {year}")
-    return queries[:MAX_SEARCH_QUERIES]
+    if short and year not in short:
+        queries.append(f"{short} {year}")
+    return [q for q in queries if q][:MAX_SEARCH_QUERIES]
 
 
 async def plan_web_search(

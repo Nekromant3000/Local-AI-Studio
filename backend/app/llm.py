@@ -1103,23 +1103,46 @@ def build_grounding_supports(content: str, source_count: int) -> list[dict[str, 
 
 
 def build_grounding_metadata(
-    queries: list[str], sources: list[dict[str, Any]], content: str
+    queries: list[str],
+    sources: list[dict[str, Any]],
+    content: str,
+    media: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Метаданиз поиска в нативном GAS-формате: webSearchQueries / groundingChunks /
-    groundingSupports — ответ модели остаётся совместимым с Google AI Studio."""
-    return {
+    groundingSupports — ответ модели остаётся совместимым с Google AI Studio.
+
+    Дополнительные поля web-чанка (snippet/author/publishedDate/domain) и ключ
+    ``media`` (видео/картинки для галереи) Gemini API игнорирует, а фронтенд LAS
+    читает их для ховер-тултипов источников и медиа-галереи — так метаданные
+    переживают сохранение чата и работают в истории без SSE.
+    """
+    grounding_chunks: list[dict[str, Any]] = []
+    for source in sources:
+        web: dict[str, Any] = {
+            "uri": str(source.get("url") or ""),
+            "title": str(source.get("title") or source.get("domain") or ""),
+        }
+        domain = str(source.get("domain") or "")
+        if domain:
+            web["domain"] = domain
+        snippet = str(source.get("snippet") or "")
+        if snippet:
+            web["snippet"] = snippet[:600]
+        author = str(source.get("author") or "")
+        if author:
+            web["author"] = author
+        published = str(source.get("publishedDate") or "")
+        if published:
+            web["publishedDate"] = published
+        grounding_chunks.append({"web": web})
+    metadata: dict[str, Any] = {
         "webSearchQueries": [str(q) for q in queries],
-        "groundingChunks": [
-            {
-                "web": {
-                    "uri": str(source.get("url") or ""),
-                    "title": str(source.get("title") or source.get("domain") or ""),
-                }
-            }
-            for source in sources
-        ],
+        "groundingChunks": grounding_chunks,
         "groundingSupports": build_grounding_supports(content, len(sources)),
     }
+    if media:
+        metadata["media"] = media
+    return metadata
 
 
 async def iter_search_events(

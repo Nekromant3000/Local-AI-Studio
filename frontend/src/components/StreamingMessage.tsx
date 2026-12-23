@@ -14,6 +14,7 @@ import { stripRawBlocks } from "../lib/harnessText";
 import { useAppStore } from "../store/useAppStore";
 import type { SearchProgress } from "../types";
 import MarkdownView from "./MarkdownView";
+import MediaGallery from "./MediaGallery";
 import PythonRunFrames from "./PythonRunFrames";
 import HarnessRunFrames from "./HarnessRunFrames";
 
@@ -160,10 +161,20 @@ export default function StreamingMessage() {
           <HarnessRunFrames runs={streaming.harnessRuns} chatId={activeId ?? undefined} />
         ) : null}
 
+        {/* Шаг 3: медиа-галерея из search_done — над ответом модели */}
+        {search?.media ? <MediaGallery media={search.media} /> : null}
+
         {hasContent ? (
           <>
             <MarkdownView
-              citations={search?.sources.map((source) => ({ url: source.url, title: source.title }))}
+              citations={search?.sources.map((source) => ({
+                url: source.url,
+                title: source.title,
+                domain: source.domain,
+                snippet: source.snippet,
+                author: source.author,
+                publishedDate: source.publishedDate,
+              }))}
               citationIdPrefix="cite-stream"
             >
               {content}

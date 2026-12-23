@@ -1,4 +1,14 @@
-import { Children, isValidElement, useMemo, type MouseEvent, type ReactNode } from "react";
+import {
+  Children,
+  isValidElement,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
+import { createPortal } from "react-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -41,6 +51,11 @@ function linkifyCitations(text: string, maxIndex: number): string {
 export interface CitationSource {
   url: string;
   title: string;
+  /** Расширение LAS ( groundingMetadata web-чанка / search_done): для ховер-тултипа. */
+  domain?: string;
+  snippet?: string;
+  author?: string;
+  publishedDate?: string;
 }
 
 function domainOf(url: string): string {
@@ -58,6 +73,131 @@ function jumpToSource(event: MouseEvent<HTMLAnchorElement>, id: string) {
   target.scrollIntoView({ behavior: "smooth", block: "center" });
   target.classList.add("cite-flash");
   setTimeout(() => target.classList.remove("cite-flash"), 1600);
+}
+
+/** Задержка закрытия тултипа (мс): курсор успевает «переехать» с бейджа на карточку. */
+const CITE_TOOLTIP_CLOSE_DELAY = 200;
+
+/**
+ * Бейдж сноски [N] с ховер-тултипом источника (Шаг 3: метаданные поиска).
+ * Карточка рендерится порталом в body (position:fixed): фавиконка, домен,
+ * автор/канал, дата публикации, кликабельный заголовок (новая вкладка) и
+ * сниппет в 2–3 строки. Клик по бейджу по-прежнему ведёт к плашке «Источники».
+ */
+function CitationBadge({
+  href,
+  n,
+  source,
+  idPrefix,
+  children,
+}: {
+  href: string;
+  n: number;
+  source?: CitationSource;
+  idPrefix: string;
+  children?: ReactNode;
+}) {
+  const [pos, setPos] = useState<{ x: number; y: number; below: boolean } | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const scheduleHide = () => {
+    clearTimer();
+    timerRef.current = window.setTimeout(() => setPos(null), CITE_TOOLTIP_CLOSE_DELAY);
+  };
+
+  // Пока тултип открыт: скролл/ресайз закрывают его (иначе карточка «уезжает»).
+  useEffect(() => {
+    if (!pos) return undefined;
+    const close = () => {
+      clearTimer();
+      setPos(null);
+    };
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+      clearTimer();
+    };
+  }, [Boolean(pos)]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const show = (event: MouseEvent<HTMLAnchorElement>) => {
+    clearTimer();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const half = 168; // половина ширины тултипа (320px) + запас
+    const x = Math.min(
+      Math.max(rect.left + rect.width / 2, half + 8),
+      Math.max(window.innerWidth - half - 8, half + 8),
+    );
+    // У верхнего края экрана карточка раскрывается вниз, иначе — вверх.
+    setPos({ x, y: rect.top < 170 ? rect.bottom : rect.top, below: rect.top < 170 });
+  };
+
+  const domain = source ? source.domain || domainOf(source.url) : "";
+
+  return (
+    <>
+      <a
+        href={href}
+        className="cite-badge"
+        onMouseEnter={show}
+        onMouseLeave={scheduleHide}
+        onClick={(event) => jumpToSource(event, `${idPrefix}-${n}`)}
+      >
+        {children}
+      </a>
+      {pos && source
+        ? createPortal(
+            <div
+              className={pos.below ? "cite-tooltip cite-tooltip-below" : "cite-tooltip"}
+              style={{ left: pos.x, top: pos.y }}
+              onMouseEnter={clearTimer}
+              onMouseLeave={scheduleHide}
+            >
+              <div className="flex items-center gap-1.5">
+                <img
+                  src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`}
+                  alt=""
+                  width={16}
+                  height={16}
+                  className="h-4 w-4 flex-none rounded-sm"
+                />
+                <span className="truncate text-[10px] font-medium text-ink-300">{domain}</span>
+                {source.author ? (
+                  <span className="truncate text-[10px] text-ink-500">· {source.author}</span>
+                ) : null}
+                {source.publishedDate ? (
+                  <span className="ml-auto flex-none pl-1.5 text-[9.5px] text-ink-600">
+                    {source.publishedDate}
+                  </span>
+                ) : null}
+              </div>
+              <a
+                href={source.url}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="mt-1 block line-clamp-2 text-[12px] font-medium leading-snug text-sky-200 hover:text-sky-100 hover:underline"
+              >
+                {source.title || domain}
+              </a>
+              {source.snippet ? (
+                <p className="mt-1 line-clamp-3 text-[11px] leading-snug text-ink-400">
+                  {source.snippet}
+                </p>
+              ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  );
 }
 
 function buildComponents(citations: CitationSource[], idPrefix: string): Components {
@@ -82,19 +222,10 @@ function buildComponents(citations: CitationSource[], idPrefix: string): Compone
       if (href && href.startsWith("cite:")) {
         const n = Number(href.slice(5));
         const source = citations[n - 1];
-        const title = source
-          ? `${source.title || domainOf(source.url)}\n${source.url}`
-          : `Источник ${n}`;
         return (
-          <a
-            href={href}
-            {...props}
-            className="cite-badge"
-            title={title}
-            onClick={(event) => jumpToSource(event, `${idPrefix}-${n}`)}
-          >
+          <CitationBadge href={href} n={n} source={source} idPrefix={idPrefix}>
             {children}
-          </a>
+          </CitationBadge>
         );
       }
       const external = Boolean(href && /^https?:\/\//i.test(href));

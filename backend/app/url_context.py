@@ -172,6 +172,30 @@ def _fallback_extract(html: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
+# <meta>-теги (name/property/itemprop в любом порядке рядом с content) — запасной
+# источник автор/даты, когда trafilatura их не вычленил. Хелпер намеренно
+# дублирует searxng_crawl._extract_meta_fields: модули независимы (см. комментарий
+# про хосты YouTube ниже — обратные импорты в этом пакете не создаём).
+_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+_META_KEY_RE = re.compile(r"(?:name|property|itemprop)\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+_META_VALUE_RE = re.compile(r"content\s*=\s*[\"']([^\"']*)[\"']", re.IGNORECASE)
+
+
+def _scan_meta(html: str) -> dict[str, str]:
+    """{name|property|itemprop: content} по всем <meta>-тегам (первое побеждает)."""
+    fields: dict[str, str] = {}
+    for tag in _META_TAG_RE.findall(html or ""):
+        key_match = _META_KEY_RE.search(tag)
+        value_match = _META_VALUE_RE.search(tag)
+        if not key_match or not value_match:
+            continue
+        key = key_match.group(1).strip().lower()
+        value = re.sub(r"\s+", " ", value_match.group(1)).strip()
+        if key and value and key not in fields:
+            fields[key] = value
+    return fields
+
+
 def fetch_url_page(normalized: str, force: bool = False) -> dict[str, Any]:
     """Скачивает страницу, извлекает основной текст и кладёт в кэш.
 
@@ -186,6 +210,9 @@ def fetch_url_page(normalized: str, force: bool = False) -> dict[str, Any]:
     error: str | None = None
     text = ""
     title = ""
+    description = ""
+    author = ""
+    published = ""
     try:
         with httpx.Client(
             timeout=FETCH_TIMEOUT_SECONDS,
@@ -206,6 +233,23 @@ def fetch_url_page(normalized: str, force: bool = False) -> dict[str, Any]:
         )
         metadata = trafilatura.extract_metadata(html)
         title = (metadata.title or "") if metadata else ""
+        description = (metadata.description or "") if metadata else ""
+        author = (metadata.author or "") if metadata else ""
+        # Дата публикации: trafilatura отдаёт её не всегда — смотрим <meta>-теги.
+        meta = _scan_meta(html)
+        for key in ("article:published_time", "og:updated_time", "date", "pubdate", "publish_date"):
+            if not published and meta.get(key):
+                published = meta[key]
+        if not description:
+            for key in ("description", "og:description", "twitter:description"):
+                if meta.get(key):
+                    description = meta[key]
+                    break
+        if not author:
+            for key in ("author", "article:author"):
+                if meta.get(key):
+                    author = meta[key]
+                    break
         if extracted:
             text = extracted
         else:
@@ -219,6 +263,11 @@ def fetch_url_page(normalized: str, force: bool = False) -> dict[str, Any]:
         "urlId": target_id,
         "title": (title or "").strip()[:200],
         "domain": urlparse(normalized).netloc,
+        # Метаданные для контекста модели и карточек источников (старые записи
+        # кэша их не содержат — потребители читают через .get).
+        "description": description.strip()[:600],
+        "author": author.strip()[:120],
+        "publishedDate": published.strip()[:40],
         "fetchedAt": int(time.time()),
         "text": text[:MAX_URL_TEXT_CHARS],
         "truncated": len(text) > MAX_URL_TEXT_CHARS,
@@ -322,5 +371,15 @@ def build_context_blocks(records: list[dict[str, Any]]) -> list[str]:
         title = str(record.get("title") or "").strip()
         if title:
             header += f" ({title})"
+        # Автор/канал и дата — модель видит, КОМУ и КОГДА принадлежит страница.
+        extras = []
+        author = str(record.get("author") or "").strip()
+        if author:
+            extras.append(f"автор: {author}")
+        published = str(record.get("publishedDate") or "").strip()
+        if published:
+            extras.append(f"дата: {published}")
+        if extras:
+            header += " [" + "; ".join(extras) + "]"
         blocks.append(f"{header}:\n```\n{text}\n```")
     return blocks
