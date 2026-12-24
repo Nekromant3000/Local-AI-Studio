@@ -61,6 +61,7 @@ from ..llm import (
     build_local_memory_block,
     build_messages,
     clean_generated_title,
+    CleanRussianStreamFilter,
     fallback_title,
     generate_chat_title,
     generate_thread_answer,
@@ -70,6 +71,7 @@ from ..llm import (
     iter_search_events,
     make_generated_chunks,
     model_thinking_profile,
+    normalize_clean_russian,
     normalize_verbosity,
     prepare_truncation,
     resolve_model_thinking_level,
@@ -1338,11 +1340,24 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             harness_process_callback=_note_harness_pid,
             harness_window_callback=_note_harness_window,
         )
+        # Программа́ет «Чистый русский» (страховка директивы cleanRussian):
+        # CJK-иероглифы и склейки кириллицы/латиницы чистим в SSE-дельтах;
+        # ```-блоки и URL не трогаем. Хвост слова фильтр удерживает до
+        # следующего чанка — пустая дельта не отдаётся клиенту, но цикл
+        # продолжается (проверка cancel ниже выполняется как обычно).
+        clean_filter = CleanRussianStreamFilter() if settings.cleanRussian else None
         try:
             async for event in completion:
                 etype = str(event.get("type") or "")
+                emit = True
                 if etype == "content_delta":
-                    active_stream.buffer_content.append(str(event.get("text") or ""))
+                    text = str(event.get("text") or "")
+                    if clean_filter is not None:
+                        text = clean_filter.feed(text)
+                        emit = bool(text)
+                    if text:
+                        event = {**event, "text": text}
+                    active_stream.buffer_content.append(text)
                 elif etype == "reasoning_delta":
                     active_stream.buffer_reasoning.append(str(event.get("text") or ""))
                 elif etype == "python_result":
@@ -1500,7 +1515,8 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                         live_step["output"] = "\n".join(buf[-HARNESS_LOG_MAX_LINES:])
                     yield _sse(event)
                     continue
-                yield _sse(event)
+                if emit:
+                    yield _sse(event)
         except asyncio.CancelledError:
             raise
         except LLMError as exc:
@@ -1529,6 +1545,15 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                 await completion.aclose()
             except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown не роняет поток
                 pass
+
+        # Хвост «Чистого русского»: удержанные фильтром символы (окончание
+        # слова на стыке чанков) нормализуем и отдаём финальной дельтой; в
+        # буфер — чтобы steered-сохранение и /thinking-thread видели весь текст.
+        if clean_filter is not None:
+            tail = clean_filter.flush()
+            if tail:
+                active_stream.buffer_content.append(tail)
+                yield _sse({"type": "content_delta", "text": tail})
 
         # --- Мягкое прерывание (steering): сохраняем частичный результат ---
         if steered:
@@ -1604,6 +1629,12 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             return
         reasoning = str(final.get("reasoning") or "")
         content = str(final.get("content") or "")
+        if settings.cleanRussian:
+            # Программа́ет «Чистый русский» для СОХРАНЁННОГО ответа: final
+            # собирается из сырых текстов шагов ReAct, стрим-фильтр чистил
+            # только дельты — здесь та же нормализация для всего текста
+            # (```-блоки и URL не трогаются, идемпотентно к уже чищеному).
+            content = normalize_clean_russian(content)
         if search_info:
             # Защита от двойных источников: если модель всё-таки сгенерировала
             # в конце раздел «Источники»/«Ссылки» (инструкция build_search_block
@@ -2447,6 +2478,10 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
             model=settings.model,
             messages=messages,
         )
+        if settings.cleanRussian:
+            # Мини-обсуждение — ответ ассистента: та же программа́ет-страховка
+            # «Чистого русского» (CJK и склейки), пишут в JSON чата.
+            answer = normalize_clean_russian(answer)
         # Пока шёл блиц-ответ, поток мог успеть сохранить свой частичный чанк:
         # перечитываем JSON и цепляем тред к актуальному носителю ЗДЕСЬ, до
         # записи обмена, чтобы не перезаписать сохранение стрима устаревшей

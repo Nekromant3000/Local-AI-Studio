@@ -223,6 +223,151 @@ def build_clean_russian_directive(enabled: bool) -> str:
     return CLEAN_RUSSIAN_DIRECTIVE if enabled else ""
 
 
+# ---------------------------------------------------------------------------
+# Программа́ет «Чистый русский» — страховка поверх системной директивы: модель
+# всё равно иногда вставляет CJK-иероглифы или склеивает слова («объект
+# interesting»). normalize_clean_russian чистит готовый ответ целиком,
+# CleanRussianStreamFilter — SSE-поток дельта за дельтой, удерживая хвосты
+# слов и fence-маркеров между чанками. Внутренности ```-блоков кода и URL
+# не трогаем: в коде иероглифы легитимны, адрес с пробелом ломается.
+# ---------------------------------------------------------------------------
+
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
+# Строка-ограждение ``` (с возможным отступом и info-строкой после): содержимое
+# между парой таких строк — код, его не нормализуем.
+_FENCE_LINE_RE = re.compile(r"(?m)^([ \t]*```[^\n]*)$")
+_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+# Склейки кириллицы и латиницы без разделителя: «объектinteresting» → «объект interesting».
+_JUNCTION_CYR_LAT_RE = re.compile(r"([а-яА-ЯёЁ])([a-zA-Z]{2,})")
+_JUNCTION_LAT_CYR_RE = re.compile(r"([a-zA-Z]{2,})([а-яА-ЯёЁ])")
+# Хвосты, которые потоковый фильтр удерживает до следующего чанка: слово на
+# стыке чанков может дорасти (склейка «объект» + «interesting»), а ``` может
+# разорваться границей чанков.
+_STREAM_TAIL_WORD_RE = re.compile(r"[А-Яа-яЁёA-Za-z]+$")
+_STREAM_TAIL_BACKTICK_RE = re.compile(r"`+$")
+
+
+def _clean_russian_plain(text: str) -> str:
+    """CJK→пробел + пробелы на склейках для куска текста вне ```-блока.
+
+    URL-адреса прячем в плейсхолдеры на время чистки: иероглифы внутри URL
+    легитимны (путь страницы), а пробел в адресе его ломает.
+    """
+    if not text:
+        return text
+    urls: list[str] = []
+
+    def _protect(match: re.Match[str]) -> str:
+        urls.append(match.group(0))
+        return f"\x00{len(urls) - 1}\x00"
+
+    masked = _URL_RE.sub(_protect, text)
+    had_cjk = _CJK_RUN_RE.search(masked) is not None
+    masked = _CJK_RUN_RE.sub(" ", masked)
+    if had_cjk:
+        # После вырезанных иероглифов остаются двойные пробелы и «висячие»
+        # пробелы перед переносом строки — схлопываем (только там, где CJK был).
+        masked = re.sub(r"[ \t]{2,}", " ", masked)
+        masked = re.sub(r"[ \t]+\n", "\n", masked)
+    masked = _JUNCTION_CYR_LAT_RE.sub(r"\1 \2", masked)
+    masked = _JUNCTION_LAT_CYR_RE.sub(r"\1 \2", masked)
+    for index, url in enumerate(urls):
+        masked = masked.replace(f"\x00{index}\x00", url)
+    return masked
+
+
+def normalize_clean_russian(text: Any) -> str:
+    """Программа́ет «Чистый русский» для готового ответа (весь текст сразу).
+
+    Вырезает CJK-иероглифы и расставляет пробелы на склейках кириллицы и
+    латиницы; содержимое ```-блоков кода и URL-адреса не трогает. Применять
+    только при включённом флаге cleanRussian. Идемпотентна: повторный прогон
+    уже чищеного текста ничего не меняет.
+    """
+    if not text:
+        return "" if not isinstance(text, str) else text
+    parts = _FENCE_LINE_RE.split(str(text))
+    result: list[str] = []
+    in_code = False
+    for index, part in enumerate(parts):
+        if index % 2:  # нечётные элементы split — строки-ограждения ```
+            in_code = not in_code
+            result.append(part)
+            continue
+        result.append(part if in_code else _clean_russian_plain(part))
+    return "".join(result)
+
+
+class CleanRussianStreamFilter:
+    """Потоковый «Чистый русский» для content_delta SSE-стрима.
+
+    ``feed()`` возвращает нормализованный текст дельты (пустая строка — всё
+    удержано до следующего чанка: хвост слова или неполный ```-маркер);
+    ``flush()`` в конце стримма отдаёт удержанный хвост. Внутри ```-блоков
+    текст проходит как есть; склейки и CJK на стыках чанков не теряются —
+    хвостовое слово держится целиком до разделителя.
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._fence_count = 0
+
+    def feed(self, text: Any) -> str:
+        if not text:
+            return ""
+        if not isinstance(text, str):
+            text = _extract_delta_text(text)
+        if not text:
+            return ""
+        self._pending += text
+        # Хвост буфера удерживаем: слово (склейка не должна теряться на
+        # границе чанков) и 1–2 бэктика (неполный ``` дорастит следующий
+        # чанк). Разделитель releases хвост — задержка в пределах слова.
+        hold_start = len(self._pending)
+        match = _STREAM_TAIL_WORD_RE.search(self._pending)
+        if match:
+            hold_start = match.start()
+        match = _STREAM_TAIL_BACKTICK_RE.search(self._pending)
+        if match and len(match.group(0)) <= 2:
+            hold_start = min(hold_start, match.start())
+        ready = self._pending[:hold_start]
+        self._pending = self._pending[hold_start:]
+        return self._process(ready)
+
+    def flush(self) -> str:
+        """Хвост в конце стрима: нормализовать и отдать (чанков больше не будет)."""
+        if not self._pending:
+            return ""
+        text = self._pending
+        self._pending = ""
+        return self._process(text)
+
+    def _process(self, text: str) -> str:
+        """Готовый кусок: последовательно по ```-маркерам, каждый сегмент —
+        по состоянию fence на момент его выхода."""
+        if not text:
+            return ""
+        result: list[str] = []
+        position = 0
+        length = len(text)
+        while position < length:
+            marker = text.find("```", position)
+            if marker < 0:
+                segment = text[position:]
+                result.append(
+                    segment if self._fence_count % 2 else _clean_russian_plain(segment)
+                )
+                break
+            segment = text[position:marker]
+            result.append(
+                segment if self._fence_count % 2 else _clean_russian_plain(segment)
+            )
+            result.append("```")
+            self._fence_count += 1
+            position = marker + 3
+        return "".join(result)
+
+
 # Модели, которые заведомо не для чата, скрываем из списка выбора (эндпоинт
 # /v1/models у LM Studio отдаёт и embedding-модели): эмбеддинги, транскрипция
 # речи (whisper), синтез (tts), ранжирование (rerank), vision-проекция mmproj.
