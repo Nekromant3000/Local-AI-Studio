@@ -31,6 +31,7 @@ import type {
   StreamingState,
   ThinkingLevel,
   TokenStats,
+  TraceStep,
   UrlContextItem,
   WorkspaceInfo,
   YoutubeTranscriptMode,
@@ -218,6 +219,18 @@ interface AppState {
    *  учётом отчёта CLI-агента (user-чанк с отчётом + регенерация от него). */
   continueAfterAgentReport: (reportText: string) => Promise<void>;
   refreshActive: () => Promise<void>;
+
+  // ── Режим «Инкогнито» (Шаг 4) ──
+  /** true = активен временный чат: история живёт только в React state (нет
+   *  записи в БД/на диск, память/RAG отключена), исчезает при F5/закрытии. */
+  incognitoActive: boolean;
+  /** Начать инкогнито: эфемерный документ в state, LAST_CHAT_KEY стёрт. */
+  startIncognito: () => void;
+  /** Завершить инкогнито: временный чат уничтожается (без автосохранения). */
+  stopIncognito: () => void;
+  toggleIncognito: () => void;
+  /** «💾 Сохранить в чаты»: запись эфемерного чата в основную БД одним запросом. */
+  saveTemporaryChat: () => Promise<boolean>;
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -231,6 +244,27 @@ let tokenAbort: AbortController | null = null;
 // Счётчик потоков генерации: steerGeneration инкрементит его, чтобы отменить
 // коллбэки старого SSE-потока (данные/finally больше не применяются к store).
 let streamSeq = 0;
+
+// ── Инкогнито (Шаг 4) ──
+// Одноразовые steering-флаги (forceAnswer и пр.) из ответа POST /steer:
+// следующий generate() эфемерного чата уносит их в теле запроса — чат-мет на
+// диске для инкогнито не существует.
+let pendingSteerMeta: Record<string, unknown> | null = null;
+// Partial-буфер стрима, приостановленного ради «Обсудить в мыслях»: к моменту
+// отправки вопроса стрим мог уже умереть (бэкенд снимает active из
+// _ACTIVE_STREAMS в finally), а thinking_thread всё ещё должен получить
+// накопленные мысли/контент как partialThinking/partialContent.
+let pendingThreadPartial: { reasoning: string; content: string } | null = null;
+
+/** Эфемерный id инкогнито-чата: base64url("Incognito <ts>") — проходит
+ *  бэкендовые chat_id_decode + SAFE_CHAT_ID_RE (кириллица — нет), при этом
+ *  файла чата на диске не существует (эфемерность = отсутствие файла). */
+function ephemeralChatId(): string {
+  return btoa(`Incognito ${Date.now()}`)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
 
 const defaultSettings: AppSettings = {
   baseUrl: "http://localhost:1234/v1",
@@ -451,6 +485,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
   draftText: "",
   uploadQueue: [],
   isHistoryOpen: false,
+  incognitoActive: false,
   pythonMode: readPythonMode(),
   setPythonMode: (mode) => {
     localStorage.setItem(PYTHON_MODE_KEY, mode);
@@ -611,6 +646,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       const response = await api.selectChatDir();
       if (response.cancelled || !response.ok) return;
       set({
+        incognitoActive: false,
         chatDir: response.chatDir,
         folder: response.chatDir,
         chats: [],
@@ -662,6 +698,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       saveTimer = null;
     }
     set({
+      incognitoActive: false,
       activeId: id,
       loadingDoc: true,
       doc: null,
@@ -697,6 +734,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     try {
       const doc = await api.createChat(title, autoTitle);
       set((state) => ({
+        incognitoActive: false,
         doc,
         activeId: doc.id,
         chats: upsertSummary(state.chats, doc.summary),
@@ -717,6 +755,162 @@ export const useAppStore = create<AppState>()((set, get) => ({
     } catch (error) {
       set({ error: errorMessage(error) });
       throw error;
+    }
+  },
+
+  // ── Режим «Инкогнито» (Шаг 4) ──
+
+  startIncognito: () => {
+    if (get().incognitoActive) return;
+    // Останавливаем активную генерацию текущего чата: коллбэки SSE-потока
+    // больше не должны применяться к store.
+    if (get().generating) get().stopGeneration();
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (tokenTimer) {
+      clearTimeout(tokenTimer);
+      tokenTimer = null;
+    }
+    // Эфемерный id не должен попасть в localStorage: F5 → bootstrap →
+    // openChat(эфемерный) → 404. После перезагрузки откроем первый обычный чат.
+    localStorage.removeItem(LAST_CHAT_KEY);
+    pendingSteerMeta = null;
+    pendingThreadPartial = null;
+    const id = ephemeralChatId();
+    const now = new Date().toISOString();
+    const doc: ChatDocument = {
+      id,
+      title: "Инкогнито-чат",
+      revision: "",
+      summary: {
+        id,
+        title: "Инкогнито-чат",
+        preview: "",
+        model: "",
+        messageCount: 0,
+        thoughtCount: 0,
+        attachmentCount: 0,
+        gasTokens: 0,
+        systemChars: 0,
+        updatedAt: now,
+        size: 0,
+      },
+      chat: {},
+      requestKeys: [],
+      snapshot: null,
+    };
+    set({
+      incognitoActive: true,
+      activeId: id,
+      doc,
+      loadingDoc: false,
+      error: null,
+      notice: "Режим инкогнито: история не сохраняется, память отключена.",
+      streaming: null,
+      generating: false,
+      tokenStats: null,
+      compaction: null,
+      urlContextItems: [],
+      workspace: null,
+      draftText: "",
+      dirty: false,
+      saveState: "idle",
+    });
+  },
+
+  stopIncognito: () => {
+    if (!get().incognitoActive) return;
+    if (get().generating) get().stopGeneration();
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    pendingSteerMeta = null;
+    pendingThreadPartial = null;
+    // Мета рабочей папки эфемерного id — временный кэш (не история): сносим
+    // best-effort, чтобы не копить сироты в data/workspace_meta/.
+    const ephemeralId = get().doc?.id;
+    if (ephemeralId) void api.clearChatWorkspace(ephemeralId).catch(() => undefined);
+    localStorage.removeItem(LAST_CHAT_KEY);
+    set({
+      incognitoActive: false,
+      activeId: null,
+      doc: null,
+      loadingDoc: false,
+      error: null,
+      notice: "Инкогнито-чат закрыт — история не сохранена.",
+      streaming: null,
+      generating: false,
+      tokenStats: null,
+      compaction: null,
+      urlContextItems: [],
+      workspace: null,
+      draftText: "",
+      dirty: false,
+      saveState: "idle",
+    });
+    // Временный чат НЕ сохраняется автоматически: переходим к первому чату
+    // списка (или остаёмся без чата).
+    const first = get().chats[0];
+    if (first) void get().openChat(first.id);
+  },
+
+  toggleIncognito: () => {
+    if (get().incognitoActive) get().stopIncognito();
+    else get().startIncognito();
+  },
+
+  saveTemporaryChat: async () => {
+    const doc = get().doc;
+    if (!doc || !get().incognitoActive) return false;
+    const chunks = doc.chat.chunkedPrompt?.chunks ?? [];
+    const hasMessage = chunks.some(
+      (chunk) =>
+        chunk &&
+        !isThought(chunk) &&
+        (chunk.role === "user" || chunk.role === "model") &&
+        Boolean(String(chunk.text || "").trim() || chunk.inlineImage || chunk.inlineFile),
+    );
+    if (!hasMessage) {
+      set({ notice: "Пока нечего сохранять: в инкогнито-чате нет сообщений" });
+      return false;
+    }
+    try {
+      // Заголовок не шлём: бэкенд выведет его из первого пользовательского
+      // сообщения (или поставит «Инкогнито-чат»).
+      const saved = await api.persistTemporaryChat(
+        doc.id,
+        doc.chat,
+        undefined,
+        doc.snapshot ?? null,
+      );
+      set((state) => ({
+        incognitoActive: false,
+        doc: saved,
+        activeId: saved.id,
+        chats: upsertSummary(state.chats, saved.summary),
+        dirty: false,
+        saveState: "saved",
+        streaming: null,
+        generating: false,
+        error: null,
+        notice: "Временный чат сохранён в историю чатов",
+      }));
+      localStorage.setItem(LAST_CHAT_KEY, saved.id);
+      void get().refreshTokens();
+      // Мета рабочей папки перенесена бэкендом на новый id — перечитываем.
+      void get().refreshWorkspace();
+      void get().refreshUrlContext();
+      return true;
+    } catch (error) {
+      set({ error: errorMessage(error) });
+      return false;
     }
   },
 
@@ -817,6 +1011,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   refreshCompaction: async () => {
+    // Инкогнито: компакция — дисковая память чата, для эфемерного чата не нужна.
+    if (get().incognitoActive) {
+      set({ compaction: null, compactionLoading: false });
+      return;
+    }
     const id = get().activeId;
     if (!id) {
       set({ compaction: null, compactionLoading: false });
@@ -833,6 +1032,10 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   compactNow: async () => {
+    if (get().incognitoActive) {
+      set({ notice: "Сжатие недоступно в режиме инкогнито" });
+      return false;
+    }
     const id = get().activeId;
     if (!id) return false;
     set({ compactionLoading: true });
@@ -851,6 +1054,10 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   saveCompaction: async (payload) => {
+    if (get().incognitoActive) {
+      set({ notice: "Договорённости не сохраняются в режиме инкогнито" });
+      return false;
+    }
     const id = get().activeId;
     if (!id) return false;
     try {
@@ -865,6 +1072,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   resetCompaction: async () => {
+    if (get().incognitoActive) return;
     const id = get().activeId;
     if (!id) return;
     try {
@@ -877,6 +1085,10 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   togglePin: async (index) => {
+    if (get().incognitoActive) {
+      set({ notice: "Закрепление сообщений недоступно в режиме инкогнито" });
+      return;
+    }
     const id = get().activeId;
     if (!id) return;
     try {
@@ -893,6 +1105,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   refreshUrlContext: async () => {
+    // Инкогнито: чата на диске нет — GET url-context дал бы 404-шум.
+    if (get().incognitoActive) {
+      set({ urlContextItems: [] });
+      return;
+    }
     const doc = get().doc;
     if (!doc) {
       set({ urlContextItems: [] });
@@ -914,6 +1131,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
         item.urlId === urlId ? { ...item, excluded } : item,
       ),
     }));
+    // Инкогнито: список живёт только в этой вкладке — на диск не пишем.
+    if (get().incognitoActive) return;
     try {
       await api.setUrlExcluded(doc.id, urlId, excluded);
       void get().refreshTokens();
@@ -1066,6 +1285,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   saveNow: async () => {
+    // Инкогнито: история живёт только в памяти вкладки — писать на диск нечего.
+    if (get().incognitoActive) return true;
     if (savePromise) {
       saveQueued = true;
       return savePromise;
@@ -1120,6 +1341,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   scheduleSave: (delay = 700) => {
+    // Инкогнито: отложенное сохранение не нужно — документа на диске нет.
+    if (get().incognitoActive) return;
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
@@ -1132,6 +1355,14 @@ export const useAppStore = create<AppState>()((set, get) => ({
     if (!doc) return;
     const chat = cloneChat(doc.chat);
     mutator(chat);
+    if (get().incognitoActive) {
+      // Инкогнито: мутация только in-memory — без dirty/saveState и без
+      // планирования записи (счёту токенов пересчёт нужен как обычно).
+      set({ doc: { ...doc, chat } });
+      if (tokenTimer) clearTimeout(tokenTimer);
+      tokenTimer = setTimeout(() => void get().refreshTokens(), 500);
+      return;
+    }
     set({
       doc: { ...doc, chat },
       dirty: true,
@@ -1384,6 +1615,13 @@ export const useAppStore = create<AppState>()((set, get) => ({
     // коллбэки этого потока игнорируются.
     const seq = ++streamSeq;
     const chatId = get().doc!.id;
+    // Инкогнито (Шаг 4): чат живёт только в памяти вкладки — полный документ
+    // уходит в теле запроса (бэкенд не читает/не пишет диск), а одноразовые
+    // steer-флаги («Хватит думать» и пр.) — из ответа POST /steer через
+    // модульный pendingSteerMeta (чат-меты на диске для эфемерного чата нет).
+    const incognito = Boolean(get().incognitoActive);
+    const steerMeta = incognito ? pendingSteerMeta : null;
+    pendingSteerMeta = null;
     set({
       generating: true,
       error: null,
@@ -1411,6 +1649,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
           useGlobalMemory: Boolean(options?.useGlobalMemory),
           pythonMode: get().pythonMode,
           harnessEnabled: get().harnessEnabled,
+          ...(incognito
+            ? { incognito: true, chat: doc.chat, steerMeta: steerMeta ?? undefined }
+            : {}),
         },
         {
           onEvent: (event: GenerateEvent) => {
@@ -1661,6 +1902,12 @@ export const useAppStore = create<AppState>()((set, get) => ({
             }
             if (event.type === "error") {
               set({ generating: false, streaming: null });
+              if (incognito) {
+                // Инкогнито: чата на бэкенде нет — openChat(chatId) дал бы 404,
+                // показываем ошибку напрямую (эфемерный документ не трогаем).
+                set({ error: event.message });
+                return;
+              }
               void get()
                 .openChat(chatId)
                 .then(() => set({ error: event.message }));
@@ -1668,20 +1915,25 @@ export const useAppStore = create<AppState>()((set, get) => ({
             }
             if (event.type === "done") {
               const traceSteps = get().streaming?.search?.traceSteps ?? [];
-              applyDone(event, chatId, set);
-              if (traceSteps.length) {
-                set((state) => ({
-                  doc: state.doc
-                    ? {
-                        ...state.doc,
-                        trace: { key: event.requestKeys?.[0] ?? "", steps: traceSteps },
-                      }
-                    : state.doc,
-                }));
+              if (incognito) {
+                applyDoneIncognito(event, chatId, traceSteps, set);
+              } else {
+                applyDone(event, chatId, set);
+                if (traceSteps.length) {
+                  set((state) => ({
+                    doc: state.doc
+                      ? {
+                          ...state.doc,
+                          trace: { key: event.requestKeys?.[0] ?? "", steps: traceSteps },
+                        }
+                      : state.doc,
+                  }));
+                }
               }
               set({ generating: false, streaming: null, notice: event.warning || null });
               void get().refreshTokens();
-              void get().refreshUrlContext();
+              // Инкогнито: GET url-context для эфемерного id дал бы 404-шум.
+              if (!incognito) void get().refreshUrlContext();
             }
           },
         },
@@ -1694,9 +1946,15 @@ export const useAppStore = create<AppState>()((set, get) => ({
       } else {
         const message = errorMessage(error);
         set({ generating: false, streaming: null });
-        void get()
-          .openChat(chatId)
-          .then(() => set({ error: message }));
+        if (incognito) {
+          // Инкогнито: перечитывать нечего (эфемерного чата на диске нет) —
+          // просто показываем ошибку, оставляя историю вкладки нетронутой.
+          set({ error: message });
+        } else {
+          void get()
+            .openChat(chatId)
+            .then(() => set({ error: message }));
+        }
       }
     } finally {
       if (activeAbort === controller) activeAbort = null;
@@ -1710,10 +1968,15 @@ export const useAppStore = create<AppState>()((set, get) => ({
       activeAbort = null;
     }
     const chatId = get().activeId;
+    // «Остановить» отбрасывает частичный буфер «Обсудить в мыслях»:
+    // семантика кнопки — незавершённый ответ пропадает.
+    pendingThreadPartial = null;
     // Мгновенная остановка на бэкенде: abort() SSE-соединения может дойти до
     // Uvicorn с задержкой, поэтому параллельно шлём POST /cancel (keepalive —
     // запрос переживёт закрытие страницы): бэкенд сразу выставляет cancel-флаг,
     // harness_cancel_event и убивает дерево процессов CLI-агента taskkill /F /T.
+    // Инкогнито: эндпоинт работает по in-memory реестрам (_ACTIVE_STREAMS /
+    // _HARNESS_WINDOWS) — эфемерный id в них есть, вызов сохраняем.
     if (chatId) {
       const headers: Record<string, string> = {};
       const pin = getAccessPin();
@@ -1727,7 +1990,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       }).catch(() => undefined);
     }
     set({ generating: false, streaming: null, notice: "Генерация остановлена" });
-    if (chatId) {
+    if (chatId && !get().incognitoActive) {
       setTimeout(() => {
         if (!get().generating) void get().openChat(chatId);
       }, 500);
@@ -1739,15 +2002,19 @@ export const useAppStore = create<AppState>()((set, get) => ({
     if (!instruction) return;
     const chatId = get().activeId;
     if (!chatId || !get().generating) return;
+    let steerRes: Awaited<ReturnType<typeof api.steerChat>>;
     try {
       // Бэкенд прерывает активный SSE-поток, сохраняет частичный <think> + Python-шаги
       // и дописывает инструкцию коррекции как пользовательское сообщение.
       // forceAnswer (чипс «⚡ Хватит думать…»): следующий запуск — без размышлений.
-      await api.steerChat(chatId, instruction, forceAnswer);
+      steerRes = await api.steerChat(chatId, instruction, forceAnswer);
     } catch (error) {
       set({ error: `Не удалось прервать генерацию: ${errorMessage(error)}` });
       return;
     }
+    // Инкогнито: чат-мет на диске некуда записать — одноразовые steer-флаги
+    // уходят в следующий generate() через тело запроса (steerMeta).
+    if (steerRes.ephemeral) pendingSteerMeta = steerRes.steerMeta ?? null;
     // Инвалидируем старый поток: его коллбэки больше не применяются к store.
     streamSeq += 1;
     if (activeAbort) {
@@ -1759,10 +2026,37 @@ export const useAppStore = create<AppState>()((set, get) => ({
       saveTimer = null;
     }
     set({ generating: false, streaming: null, draftText: "", error: null, notice: null });
-    try {
-      await get().openChat(chatId);
-    } catch {
-      // Перечитать чат не удалось — продолжаем по последним данным в store.
+    if (steerRes.ephemeral) {
+      // Инкогнито: на диске ничего нет — бэкенд вернул материализованные
+      // partialChunks из своих буферов; дописываем их к эфемерному документу
+      // сами + инструкцию коррекции как steer-чанк (зеркало обычного пути).
+      const partialChunks = steerRes.partialChunks ?? [];
+      get().updateChat(
+        (chat) => {
+          if (!chat.chunkedPrompt) chat.chunkedPrompt = { chunks: [] };
+          const chunks = chat.chunkedPrompt.chunks ?? [];
+          chat.chunkedPrompt.chunks = [
+            ...chunks,
+            ...partialChunks,
+            {
+              role: "user",
+              text: instruction,
+              createTime: new Date().toISOString(),
+              tokenCount: estimateTokens(instruction),
+              isSteer: true,
+              steerLabel: steerRes.steerLabel ?? "Коррекция курса",
+              steerKind: steerRes.steerKind ?? "steer",
+            },
+          ];
+        },
+        { save: false },
+      );
+    } else {
+      try {
+        await get().openChat(chatId);
+      } catch {
+        // Перечитать чат не удалось — продолжаем по последним данным в store.
+      }
     }
     const chunks = get().doc?.chat.chunkedPrompt?.chunks ?? [];
     const lastUser = findLastUserIndex(chunks);
@@ -1776,12 +2070,26 @@ export const useAppStore = create<AppState>()((set, get) => ({
   pauseForThread: async () => {
     const chatId = get().activeId;
     if (!chatId || !get().generating) return;
-    try {
-      // Бэкенд ставит активный стрим на паузу: накопленные <think>/контент
-      // сохраняются в чанк модели (карточка ответа остаётся на экране).
-      await api.pauseThinkingThread(chatId);
-    } catch {
-      // Ошибка паузы не критична: вопрос всё равно уйдёт с partial-буфером.
+    const incognito = Boolean(get().incognitoActive);
+    if (incognito) {
+      // Инкогнито: чата на диске нет — бэкенд-пауза неприменима (load_raw
+      // упал бы). Буфер стрима копим в модульной переменной: к моменту
+      // отправки вопроса стрим мёртв (abort ниже + бэкенд снимает active из
+      // реестра), а thinking_thread всё ещё должен получить накопленные
+      // мысли/контент как partialThinking/partialContent.
+      const streaming = get().streaming;
+      pendingThreadPartial = {
+        reasoning: streaming?.reasoning ?? "",
+        content: streaming?.content ?? "",
+      };
+    } else {
+      try {
+        // Бэкенд ставит активный стрим на паузу: накопленные <think>/контент
+        // сохраняются в чанк модели (карточка ответа остаётся на экране).
+        await api.pauseThinkingThread(chatId);
+      } catch {
+        // Ошибка паузы не критична: вопрос всё равно уйдёт с partial-буфером.
+      }
     }
     // Инвалидируем локальный поток: его коллбэки больше не применяются к store.
     streamSeq += 1;
@@ -1794,10 +2102,12 @@ export const useAppStore = create<AppState>()((set, get) => ({
       saveTimer = null;
     }
     set({ generating: false, streaming: null, error: null, notice: null });
-    try {
-      await get().openChat(chatId);
-    } catch {
-      // Перечитать чат не удалось — продолжаем по последним данным в store.
+    if (!incognito) {
+      try {
+        await get().openChat(chatId);
+      } catch {
+        // Перечитать чат не удалось — продолжаем по последним данным в store.
+      }
     }
   },
 
@@ -1807,22 +2117,21 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const chatId = get().activeId;
     if (!chatId) return;
     const wasGenerating = get().generating;
-    // Фикс гонки: если стрим ещё не успел сохраниться в JSON, передаём
-    // накопленный частичный ответ — бэкенд материализует его в чанк модели.
+    const incognito = Boolean(get().incognitoActive);
+    // Фикс гонки: если стрим ещё не успел сохраниться в JSON (или в
+    // инкогнито — некуда), передаём накопленный частичный ответ: буфер
+    // pauseForThread приоритетнее живого streaming (тот уже мог обнулиться).
     const streaming = get().streaming;
-    try {
-      // Бэкенд ставит активную генерацию на паузу (частичные мысли + Python-шаги
-      // сохраняются), генерирует блиц-ответ и пишет обмен в thinkingThread чанка.
-      await api.thinkingThread(chatId, question, {
-        thinking: streaming?.reasoning ?? "",
+    const partial =
+      pendingThreadPartial ?? {
+        reasoning: streaming?.reasoning ?? "",
         content: streaming?.content ?? "",
-      });
-    } catch (error) {
-      set({ error: `Не удалось обсудить в мыслях: ${errorMessage(error)}` });
-      return;
-    }
-    if (wasGenerating) {
-      // Инвалидируем приостановленный поток: его коллбэки больше не применяются.
+      };
+    pendingThreadPartial = null;
+    if (incognito && wasGenerating) {
+      // Инкогнито: инвалидируем локальный поток ДО запроса — бэкенд-реестр
+      // активного стрима к этому моменту пуст (соединение рвётся), поэтому
+      // все частичные данные несёт именно partialThinking/partialContent.
       streamSeq += 1;
       if (activeAbort) {
         activeAbort.abort();
@@ -1835,15 +2144,113 @@ export const useAppStore = create<AppState>()((set, get) => ({
       set({ generating: false, streaming: null, error: null, notice: null });
     }
     try {
-      await get().openChat(chatId);
-    } catch {
-      // Перечитать чат не удалось — продолжаем по последним данным в store.
+      // Бэкенд ставит активную генерацию на паузу (частичные мысли + Python-шаги
+      // сохраняются), генерирует блиц-ответ и пишет обмен в thinkingThread чанка.
+      // Инкогнито: уносим полный эфемерный чат — бэкенд вернет обновлённые chunks.
+      const res = await api.thinkingThread(
+        chatId,
+        question,
+        { thinking: partial.reasoning, content: partial.content },
+        incognito ? get().doc?.chat ?? null : undefined,
+      );
+      if (incognito && res.chunks) {
+        // Заменяем чанки эфемерного документа целиком: материализованный
+        // partial + тред мини-обсуждения уже внутри res.chunks.
+        get().updateChat(
+          (chat) => {
+            if (!chat.chunkedPrompt) chat.chunkedPrompt = { chunks: [] };
+            chat.chunkedPrompt.chunks = res.chunks!;
+          },
+          { save: false },
+        );
+      }
+    } catch (error) {
+      set({ error: `Не удалось обсудить в мыслях: ${errorMessage(error)}` });
+      return;
+    }
+    if (wasGenerating && !incognito) {
+      // Инвалидируем приостановленный поток: его коллбэки больше не применяются.
+      streamSeq += 1;
+      if (activeAbort) {
+        activeAbort.abort();
+        activeAbort = null;
+      }
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      set({ generating: false, streaming: null, error: null, notice: null });
+    }
+    if (!incognito) {
+      try {
+        await get().openChat(chatId);
+      } catch {
+        // Перечитать чат не удалось — продолжаем по последним данным в store.
+      }
     }
   },
 
   resumeThinkingThread: async () => {
     const chatId = get().activeId;
     if (!chatId || get().generating) return;
+    if (get().incognitoActive) {
+      // Инкогнито: клиентское зеркало бэкенд-/resume — файла чата на диске
+      // нет, мутации выполняем напрямую в эфемерном документе. Итог мини-
+      // обсуждения уходит user-чанком; продолжаем от него, как после steer.
+      const existing = get().doc?.chat.chunkedPrompt?.chunks ?? [];
+      const targetIndex = findThreadChunkIndex(existing);
+      const thread = targetIndex >= 0 ? existing[targetIndex]?.thinkingThread : null;
+      if (!thread?.messages?.length) {
+        set({ error: "Не удалось продолжить задачу: нет мини-обсуждения для продолжения" });
+        return;
+      }
+      const lines: string[] = [];
+      for (const item of thread.messages) {
+        const role = item.role === "user" ? "Пользователь" : "Модель";
+        const text = String(item.text ?? "").trim();
+        if (text) lines.push(`${role}: ${text}`);
+      }
+      const summary =
+        "Продолжи основную задачу, учитывая итоги мини-обсуждения в мыслях:\n" +
+        lines.join("\n");
+      get().updateChat(
+        (chat) => {
+          // Мутация ВНУТРИ мутатора: updateChat передаёт клон чата, ссылка,
+          // найденная выше, больше не указывает на живой объект.
+          const now = new Date().toISOString();
+          const chunks = chat.chunkedPrompt?.chunks ?? [];
+          const idx = findThreadChunkIndex(chunks);
+          const target = idx >= 0 ? chunks[idx] : undefined;
+          if (target?.thinkingThread) {
+            target.thinkingThread.resumed = true;
+            target.thinkingThread.updatedAt = now;
+          }
+          if (!chat.chunkedPrompt) chat.chunkedPrompt = { chunks: [] };
+          chat.chunkedPrompt.chunks = [
+            ...chunks,
+            {
+              role: "user",
+              text: summary,
+              createTime: now,
+              tokenCount: estimateTokens(summary),
+              // Компактная плашка «▶ Продолжено…» (зеркало бэкенд-чанка).
+              isSteer: true,
+              steerLabel: "Продолжено с учётом обсуждения в мыслях",
+              steerKind: "resume",
+            },
+          ];
+        },
+        { save: false },
+      );
+      const chunks = get().doc?.chat.chunkedPrompt?.chunks ?? [];
+      const lastUser = findLastUserIndex(chunks);
+      if (lastUser === null) {
+        set({ notice: "Не найдено сообщение для продолжения основной задачи" });
+        return;
+      }
+      await get().regenerateFrom(lastUser);
+      return;
+    }
     try {
       // Итог мини-обсуждения уходит user-чанком; продолжаем от него, как после steer.
       await api.resumeThinkingThread(chatId);
@@ -1912,6 +2319,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   refreshActive: async () => {
+    // Инкогнито: эфемерный чат не перечитывается с диска (GET дал бы 404).
+    if (get().incognitoActive) return;
     const id = get().activeId;
     if (id) await get().openChat(id);
   },
@@ -1944,6 +2353,53 @@ function applyDone(event: GenerateDoneEvent, chatId: string, set: StoreSetter) {
     saveState: "saved",
   }));
   localStorage.setItem(LAST_CHAT_KEY, nextId);
+}
+
+/** Последний чанк-носитель thinkingThread — зеркало бэкенд-_find_thread_chunk:
+ *  последний модельный чанк без isThought; если его нет — последний чанк мысли
+ *  после последнего пользовательского сообщения. */
+function findThreadChunkIndex(chunks: Chunk[]): number {
+  for (let index = chunks.length - 1; index >= 0; index -= 1) {
+    const chunk = chunks[index];
+    if (chunk && chunk.role === "model" && !chunk.isThought) return index;
+  }
+  let lastUser = -1;
+  for (let index = 0; index < chunks.length; index += 1) {
+    if (chunks[index]?.role === "user") lastUser = index;
+  }
+  for (let index = chunks.length - 1; index > lastUser; index -= 1) {
+    const chunk = chunks[index];
+    if (chunk && chunk.role === "model" && chunk.isThought) return index;
+  }
+  return -1;
+}
+
+/** Инкогнито-аналог applyDone: эфемерного чата на диске нет — список чатов и
+ *  LAST_CHAT_KEY не трогаем. Бэкенд-done эхо-возвращает id и полный in-memory
+ *  чат + инлайн-снапшот инспектора; заголовок остаётся «Инкогнито-чат»,
+ *  requestKeys пуст (снапшот инлайн, не файл в chat_meta). Live-трассировка
+ *  берётся из живых traceSteps с пустым ключом. */
+function applyDoneIncognito(
+  event: GenerateDoneEvent,
+  chatId: string,
+  traceSteps: TraceStep[],
+  set: StoreSetter,
+) {
+  set((state) => {
+    // Защита от гонки: если инкогнито выключили/чат сменился — не применяем.
+    if (!state.incognitoActive || state.doc?.id !== chatId) return {};
+    return {
+      doc: {
+        ...state.doc,
+        title: state.doc.title || "Инкогнито-чат",
+        summary: event.summary ?? state.doc.summary,
+        chat: event.chat ?? state.doc.chat,
+        requestKeys: [],
+        snapshot: event.snapshot ?? null,
+        trace: traceSteps.length ? { key: "", steps: traceSteps } : state.doc.trace,
+      },
+    };
+  });
 }
 
 export function useLocalSettings(): LocalApiSettings {

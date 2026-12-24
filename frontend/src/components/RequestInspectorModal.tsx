@@ -28,6 +28,9 @@ interface RequestInspectorModalProps {
   requestKey: string | null | undefined;
   /** Шаги live-трассировки текущего/последнего запроса (до появления снимка). */
   liveSteps?: TraceStep[] | null;
+  /** Шаг 4: инлайн-снапшот (инкогнито-чат хранит снимок в памяти вкладки):
+   *  при наличии модалка не делает fetch — ключа на диске нет. */
+  inlineSnapshot?: RequestSnapshot | null;
 }
 
 const BLOCK_COLORS: Record<string, string> = {
@@ -449,6 +452,7 @@ export default function RequestInspectorModal({
   chatId,
   requestKey,
   liveSteps,
+  inlineSnapshot = null,
 }: RequestInspectorModalProps) {
   const [snapshot, setSnapshot] = useState<RequestSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
@@ -459,8 +463,14 @@ export default function RequestInspectorModal({
 
   useEffect(() => {
     if (!open) return;
-    setSnapshot(null);
     setError(null);
+    // Инлайн-снапшот (инкогнито): данные уже в памяти — fetch не нужен.
+    if (inlineSnapshot) {
+      setSnapshot(inlineSnapshot);
+      setLoading(false);
+      return;
+    }
+    setSnapshot(null);
     if (!requestKey) {
       if (!hasLive) setError("У этого ответа нет ключа снимка запроса.");
       return;
@@ -481,7 +491,7 @@ export default function RequestInspectorModal({
     return () => {
       cancelled = true;
     };
-  }, [open, chatId, requestKey, hasLive]);
+  }, [open, chatId, requestKey, hasLive, inlineSnapshot]);
 
   const total = snapshot
     ? snapshot.totalTokens ||

@@ -19,7 +19,11 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import urlsplit
 
 from .. import compaction_service, gas_store, memory_retriever, request_snapshot
-from ..attachments import ATTACHMENT_SLOTS, get_attachment_bytes
+from ..attachments import (
+    ATTACHMENT_SLOTS,
+    get_attachment_bytes,
+    hydrate_temp_inline_attachments,
+)
 from ..compaction_service import CompactionError
 from ..config import (
     DEFAULT_HARNESS_PRESET,
@@ -32,7 +36,12 @@ from ..config import (
     normalize_thinking_level,
     THINKING_MAX_OUTPUT_TOKENS,
 )
-from ..python_executor import workspace_dir_for
+from ..python_executor import (
+    clear_workspace_meta,
+    load_workspace_meta,
+    save_workspace_meta,
+    workspace_dir_for,
+)
 from ..harness_runner import (
     HarnessError,
     find_opencode_session,
@@ -262,6 +271,17 @@ class GenerateBody(BaseModel):
     # CLI-агент (Харнес): эфемерный флаг «Авто/Выкл» из Composer; работает
     # только на локальном ПК / доверенном устройстве с выбранной рабочей папкой.
     harnessEnabled: bool = False
+    # Шаг 4: режим «Инкогнито» — временный чат живёт только в памяти браузера.
+    # Флаг НЕ сохраняется: полный документ чата приходит в payload.chat, бэкенд
+    # ничего не пишет на диск и отключает подмешивание памяти (RAG/профильные
+    # факты). Поиск, Deep Research, Python, Харнес и инспектор работают как
+    # обычно.
+    incognito: bool = False
+    # Полный эфемерный документ чата (incognito-режим): вместо чтения с диска.
+    chat: dict[str, Any] | None = None
+    # Одноразовые steering-флаги для инкогнито (чат-меты на диске нет): фронтенд
+    # возвращает их из ответа POST /steer в следующем generate().
+    steerMeta: dict[str, Any] | None = None
 
 
 def _sse(event: dict[str, Any]) -> str:
@@ -337,6 +357,77 @@ def create_chat(payload: ChatCreateBody) -> dict[str, Any]:
     return gas_store.create_chat(
         payload.title, load_settings(), auto_title=bool(payload.autoTitle)
     )
+
+
+class PersistChatBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    # Эфемерный chat_id инкогнито-чата (клиентский, base64url «Incognito <ts>»).
+    chatId: str
+    chat: dict[str, Any]
+    title: str | None = None
+    # Инлайн-снапшот инспектора из done-события (если фронт его сохранил).
+    snapshot: dict[str, Any] | None = None
+
+
+@router.post("/persist", status_code=201)
+async def persist_temporary_chat(payload: PersistChatBody) -> dict[str, Any]:
+    """Шаг 4: «💾 Сохранить в чаты» — запись временного инкогнито-чата в основную БД.
+
+    Одним запросом: создаёт файл обычного чата (заголовок из payload.title, либо
+    из первого пользовательского сообщения, либо «Инкогнито-чат»), записывает всю
+    переписку (сообщения, thinking, источники/медиа, вложения), переносит мету
+    рабочей папки с эфемерного id и кладёт инлайн-снапшот инспектора на диск.
+    Возвращает сохранённый документ — фронт плавно переводит временный чат
+    в обычный."""
+
+    def _persist() -> dict[str, Any]:
+        title = str(payload.title or "").strip()
+        if not title:
+            chunked = (
+                payload.chat.get("chunkedPrompt")
+                if isinstance(payload.chat.get("chunkedPrompt"), dict)
+                else {}
+            )
+            chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
+            for chunk in chunks:
+                if not isinstance(chunk, dict) or chunk.get("role") != "user":
+                    continue
+                if chunk.get("isThought") or chunk.get("isSteer"):
+                    continue
+                text = str(chunk.get("text") or "").strip()
+                if text:
+                    title = text
+                    break
+        if not title:
+            title = "Инкогнито-чат"
+        # create_chat ОБЯЗАТЕЛЬНО до save_document: resolve_path требует
+        # существующего файла чата.
+        doc = gas_store.create_chat(title, load_settings())
+        return gas_store.save_document(doc["id"], payload.chat)
+
+    saved = await run_in_threadpool(_persist)
+
+    # Перенос рабочей папки: мета эфемерного id → мета нового чата.
+    try:
+        ws_meta = load_workspace_meta(payload.chatId)
+        folder = str((ws_meta or {}).get("dir") or "").strip()
+        if folder:
+            save_workspace_meta(saved["id"], folder)
+            clear_workspace_meta(payload.chatId)
+    except Exception:
+        # Привязка папки не должна ломать сохранение переписки.
+        pass
+
+    # Инлайн-снапшот инспектора → на диск нового чата.
+    snapshot = payload.snapshot if isinstance(payload.snapshot, dict) else None
+    if snapshot:
+        try:
+            await run_in_threadpool(request_snapshot.save_snapshot, saved["title"], snapshot)
+        except Exception:
+            pass
+
+    return saved
 
 
 @router.get("/{chat_id}")
@@ -555,7 +646,24 @@ def _last_user_text(chunks: list[dict[str, Any]]) -> str:
 
 @router.post("/{chat_id}/generate")
 async def generate(chat_id: str, payload: GenerateBody, request: Request) -> StreamingResponse:
-    raw = await run_in_threadpool(gas_store.load_raw, chat_id)
+    incognito = bool(payload.incognito)
+    if incognito:
+        # Инкогнито: чат живёт только в памяти браузера — документ берём из
+        # payload, без чтения с диска. Мерж с дефолтом страхует отсутствующие
+        # поля; deepcopy изолирует запрос от мутаций payload.
+        incoming = payload.chat if isinstance(payload.chat, dict) else {}
+        raw = copy.deepcopy({**gas_store.default_chat(load_settings()), **incoming})
+        chunked_raw = (
+            raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
+        )
+        if not isinstance(chunked_raw.get("chunks"), list):
+            chunked_raw["chunks"] = []
+        raw["chunkedPrompt"] = chunked_raw
+        # Вложения фронт шлёт с tempId без base64 — восстанавливаем data из
+        # UPLOAD_DIR, иначе build_messages пропустит картинку/файл мимо модели.
+        hydrate_temp_inline_attachments(raw)
+    else:
+        raw = await run_in_threadpool(gas_store.load_raw, chat_id)
     settings = _merged_settings(raw, payload)
     if not settings.model.strip():
         raise HTTPException(
@@ -578,13 +686,29 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
     except LLMError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
 
-    chat_name = _chat_name_or_none(chat_id)
+    # Инкогнито-чат на диске не существует: chat_name=None глушит ВЕСЮ дисковую
+    # логику (чат-меты, авто-тайтл, снапшоты, сводки). Важно: эфемерный id
+    # «Incognito <ts>» декодируется успешно, поэтому гейт именно по payload.incognito.
+    chat_name = None if incognito else _chat_name_or_none(chat_id)
     # Этап 2: одноразовые флаги steering из чат-меты:
     # - «⚡ Хватит думать, отвечай» / «✂️ Короче, без воды» → принудительно
     #   выключаем размышления для этого запуска (мгновенный финальный текст);
     # - «🐍 Проверь через Python» → thinking low + системная подсказка хода.
     steer_hint = ""
-    if chat_name:
+    if incognito and isinstance(payload.steerMeta, dict) and payload.steerMeta:
+        # Инкогнито: чат-меты нет — флаги приходят из ответа POST /steer.
+        meta = payload.steerMeta
+        if meta.get("steerForceNoThinking"):
+            settings.thinkingLevel = "NONE"
+            settings.reasoningMode = False
+        forced_level = str(meta.get("steerForceThinkingLevel") or "").strip()
+        if forced_level:
+            settings.thinkingLevel = normalize_thinking_level(
+                forced_level, settings.thinkingLevel
+            )
+            settings.reasoningMode = settings.thinkingLevel != "NONE"
+            steer_hint = str(meta.get("steerHint") or "")
+    elif chat_name:
         try:
             meta = load_chat_meta(chat_name)
             if meta.get("steerForceNoThinking"):
@@ -774,12 +898,14 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
 
         # --- Шаг 6.3: Query Expansion + подтяжка памяти (только в памяти запроса,
         # в JSON чата на диске эти блоки никогда не сохраняются) ---
+        # Инкогнито: память полностью отключена — ни записей сжатия, ни RAG.
         compacted_until = 0
-        try:
-            comp_record = await run_in_threadpool(compaction_service.get_compaction, chat_id)
-            compacted_until = int(comp_record.get("compactedUntilIndex") or 0)
-        except Exception:
-            compacted_until = 0
+        if not incognito:
+            try:
+                comp_record = await run_in_threadpool(compaction_service.get_compaction, chat_id)
+                compacted_until = int(comp_record.get("compactedUntilIndex") or 0)
+            except Exception:
+                compacted_until = 0
 
         def _memory_step(scope: str, title: str, info: dict[str, Any], block: str, note: str = "") -> dict[str, Any]:
             """Шаг Live Trace ``memory_search``: синонимы, найденные чанки (чат,
@@ -821,8 +947,9 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             )
 
         # Авто-поиск по сжатым старым сообщениям этого же чата (compacted > 0).
+        # Инкогнито: compacted_until всегда 0, но гейм дублируем явно.
         local_block = ""
-        if compacted_until > 0 and last_question:
+        if compacted_until > 0 and last_question and not incognito:
             local_info = await memory_retriever.retrieve_chat_local_memory(
                 chat_id, last_question, compacted_until
             )
@@ -851,7 +978,8 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             )
 
         # Эфемерный глобальный RAG по другим чатам — только по флагу useGlobalMemory.
-        if payload.useGlobalMemory and last_question:
+        # Инкогнито: подмешивание памяти из других чатов запрещено.
+        if payload.useGlobalMemory and last_question and not incognito:
             global_info = await memory_retriever.retrieve_global_memory(last_question, chat_id)
             global_block = build_global_memory_block(global_info.get("results") or [])
             if global_block:
@@ -1362,7 +1490,13 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             steer_runs = list(active_stream.buffer_runs)
             steer_harness_runs = list(active_stream.buffer_harness_runs)
             saved_partial = False
-            if active_stream.pause_done.is_set():
+            if incognito:
+                # Инкогнито: на диске писать нечего. Эфемерный POST /steer сам
+                # материализует частичные буферы в чанки (он ждёт partial_done и
+                # читает целые буферы active_stream), а SSE-хендлер фронта лишь
+                # чистит состояние стриминга.
+                pass
+            elif active_stream.pause_done.is_set():
                 # Пауза («Обсудить в мыслях») уже материализовала этот буфер в
                 # чанк модели — повторная запись создала бы дубль  («МЫСЛЬ 1
                 # + МЫСЛЬ 2»). Пропускаем сохранение.
@@ -1483,13 +1617,18 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                 settings.thinkingLevel, "THINKING_HIGH"
             )
             raw["runSettings"] = run_settings
-            doc = await run_in_threadpool(gas_store.save_document, chat_id, raw)
+            doc = None if incognito else await run_in_threadpool(
+                gas_store.save_document, chat_id, raw
+            )
         except Exception as exc:
             yield _sse({"type": "error", "message": f"Не удалось сохранить ответ: {exc}"})
             return
 
         # --- Инспектор запроса: компактный снимок в data/chat_meta/ ---
-        if chat_name:
+        # Инкогнито: файла чата нет — снимок строится в памяти и уходит инлайн
+        # в done-событие (фронт хранит его в эфемерном документе).
+        inline_snapshot: dict[str, Any] | None = None
+        if chat_name or incognito:
             try:
                 search_sources = [
                     {
@@ -1503,7 +1642,7 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                 snapshot = request_snapshot.build_snapshot(
                     answer_key=finished_at,
                     chat_id=chat_id,
-                    chat_title=chat_name,
+                    chat_title=chat_name or "Инкогнито-чат",
                     model=settings.model,
                     started_at=started_at_final,
                     finished_at=finished_at,
@@ -1519,10 +1658,35 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                     messages=messages,
                     trace_steps=trace_steps,
                 )
-                await run_in_threadpool(request_snapshot.save_snapshot, chat_name, snapshot)
+                if chat_name:
+                    await run_in_threadpool(request_snapshot.save_snapshot, chat_name, snapshot)
+                else:
+                    inline_snapshot = snapshot
             except Exception:
                 # Инспектор не должен ломать сохранение ответа.
                 pass
+
+        if doc is None:
+            # Инкогнито: готовый документ отдаём как есть — сырые чанки клиента
+            # (_localAsset вложения) целы, сводка строится в памяти без диска.
+            yield _sse(
+                {
+                    "type": "done",
+                    "id": chat_id,
+                    "chat": raw,
+                    "summary": gas_store.build_summary_for_chat(chat_id, "", raw),
+                    "revision": "",
+                    "title": "",
+                    "requestKeys": [],
+                    "removedCount": removed_count,
+                    "finishReason": final.get("finishReason") or "STOP",
+                    "usage": final.get("usage"),
+                    "maxTokens": final.get("maxTokens"),
+                    "warning": warning,
+                    "snapshot": inline_snapshot,
+                }
+            )
+            return
 
         # --- Авто-название черновика после первого сообщения ---
         final_doc = doc
@@ -1618,7 +1782,14 @@ async def steer_chat(chat_id: str, payload: SteerBody) -> dict[str, Any]:
     # чат-меты уровня мышления для следующего generate() («Хватит думать» /
     # «Короче, без воды» → thinking off; «Проверь через Python» → low + хинт).
     steer_label, steer_meta = _steer_chip_profile(text, payload.forceAnswer)
-    chat_name = _chat_name_or_none(chat_id)
+    # Эфемерный чат (инкогнито): файла на диске нет — _chat_name_or_none всё равно
+    # декодирует «Incognito <ts>», поэтому проверяем существование файла чата.
+    try:
+        gas_store.resolve_path(chat_id)
+        ephemeral = False
+    except gas_store.ChatNotFoundError:
+        ephemeral = True
+    chat_name = None if ephemeral else _chat_name_or_none(chat_id)
     if chat_name and steer_meta:
         try:
             for key, value in steer_meta.items():
@@ -1633,6 +1804,38 @@ async def steer_chat(chat_id: str, payload: SteerBody) -> dict[str, Any]:
         # Поток не успел сохраниться (например, прерван на этапе веб-поиска) —
         # инструкцию всё равно добавляем к текущему состоянию чата.
         pass
+    if ephemeral:
+        # Инкогнито: частичные буферы материализуем ЗДЕСЬ (стрим уже выставил
+        # partial_done, буферы active_stream целы) и возвращаем чанки фронту —
+        # на диск ничего не пишем. Фронт добавит их к эфемерному документу.
+        now = utc_now_iso()
+        partial_chunks: list[dict[str, Any]] = []
+        steer_reasoning = "".join(active.buffer_reasoning).strip()
+        steer_content = _strip_python_blocks("".join(active.buffer_content))
+        steer_runs = list(active.buffer_runs)
+        steer_harness_runs = list(active.buffer_harness_runs)
+        if steer_reasoning or steer_content or steer_runs or steer_harness_runs:
+            partial_chunks = make_generated_chunks(
+                steer_reasoning,
+                steer_content,
+                started_at=now,
+                finished_at=utc_now_iso(),
+                finish_reason="STOP",
+                python_runs=steer_runs or None,
+                harness_runs=steer_harness_runs or None,
+                steered=True,
+            )
+        return {
+            "ok": True,
+            "id": chat_id,
+            "title": "",
+            "revision": "",
+            "ephemeral": True,
+            "steerLabel": steer_label,
+            "steerKind": "steer",
+            "steerMeta": steer_meta or None,
+            "partialChunks": partial_chunks,
+        }
     try:
         raw = await run_in_threadpool(gas_store.load_raw, chat_id)
         chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
@@ -1996,6 +2199,10 @@ class ThinkingThreadBody(BaseModel):
     # сбрасывается). Бэкенд материализует его в чанк модели вместо 409.
     partialThinking: str = ""
     partialContent: str = ""
+    # Инкогнито: presence поля = эфемерный путь. Полный чат приходит от фронта,
+    # бэкенд ничего не читает и не пишет на диск, а возвращает обновлённый
+    # массив chunks (материализованный partial + тред) целиком.
+    chat: dict[str, Any] | None = None
 
 
 def _last_thought_text(chunks: list[dict[str, Any]]) -> str:
@@ -2048,6 +2255,7 @@ async def _materialize_partial_model_chunk(
     reasoning: str,
     content: str,
     runs: list[dict[str, Any]] | None = None,
+    persist: bool = True,
 ) -> list[dict[str, Any]] | None:
     """Фикс гонки: материализует буфер стрима в чанк модели на диске.
 
@@ -2055,7 +2263,9 @@ async def _materialize_partial_model_chunk(
     сохранить частичный чанк), собираем чанки из накопленных <think>/контента
     и сохраняем документ. Возвращает обновлённый список чанков или None,
     если материализовать нечего (или носитель уже есть).
-    """
+
+    ``persist=False`` — инкогнито-режим: чанки добавляются к переданному raw
+    в памяти, но на диск ничего не пишется."""
     chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
     chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
     if _find_thread_chunk(chunks) is not None:
@@ -2097,7 +2307,8 @@ async def _materialize_partial_model_chunk(
         )
     chunked["chunks"] = chunks + partial_chunks
     raw["chunkedPrompt"] = chunked
-    await run_in_threadpool(gas_store.save_document, chat_id, raw)
+    if persist:
+        await run_in_threadpool(gas_store.save_document, chat_id, raw)
     return chunked["chunks"]
 
 
@@ -2112,6 +2323,9 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
     text = payload.text.strip()
     if not text:
         raise HTTPException(400, "Пустой вопрос для мини-обсуждения")
+    # Инкогнито: presence payload.chat = эфемерный путь — документ берём из
+    # запроса, без чтения/записи на диск; в ответе возвращаем chunks целиком.
+    ephemeral = payload.chat is not None
     active = _ACTIVE_STREAMS.get(chat_id)
     if active is not None:
         active.cancel = True
@@ -2121,7 +2335,18 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
             # Поток не успел сохраниться — обсуждаем текущее состояние чата.
             pass
     try:
-        raw = await run_in_threadpool(gas_store.load_raw, chat_id)
+        if ephemeral:
+            incoming = payload.chat if isinstance(payload.chat, dict) else {}
+            raw = copy.deepcopy({**gas_store.default_chat(load_settings()), **incoming})
+            chunked0 = (
+                raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
+            )
+            if not isinstance(chunked0.get("chunks"), list):
+                chunked0["chunks"] = []
+            raw["chunkedPrompt"] = chunked0
+            hydrate_temp_inline_attachments(raw)
+        else:
+            raw = await run_in_threadpool(gas_store.load_raw, chat_id)
         chunked = raw.get("chunkedPrompt") if isinstance(raw.get("chunkedPrompt"), dict) else {}
         chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
         target = _find_thread_chunk(chunks)
@@ -2137,7 +2362,7 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
             if not content.strip():
                 content = payload.partialContent or ""
             materialized = await _materialize_partial_model_chunk(
-                chat_id, raw, reasoning, content, runs or None
+                chat_id, raw, reasoning, content, runs or None, persist=not ephemeral
             )
             if materialized is not None:
                 chunks = materialized
@@ -2149,7 +2374,7 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
             raise HTTPException(
                 400, "Модель не выбрана. Укажите модель локального API в правой панели."
             )
-        chat_name = _chat_name_or_none(chat_id)
+        chat_name = None if ephemeral else _chat_name_or_none(chat_id)
         api_key = str(load_settings().get("apiKey") or "")
         # Контекст — полная история чата (включая частичный ответ модели);
         # вложения и URL-контекст в мини-обсуждение не тянем.
@@ -2178,21 +2403,23 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
         # перечитываем JSON и цепляем тред к актуальному носителю ЗДЕСЬ, до
         # записи обмена, чтобы не перезаписать сохранение стрима устаревшей
         # копией чанков и не потерять вопрос/блиц-ответ.
-        fresh = await run_in_threadpool(gas_store.load_raw, chat_id)
-        fresh_chunked = (
-            fresh.get("chunkedPrompt") if isinstance(fresh.get("chunkedPrompt"), dict) else {}
-        )
-        fresh_chunks = (
-            fresh_chunked.get("chunks")
-            if isinstance(fresh_chunked.get("chunks"), list)
-            else []
-        )
-        fresh_target = _find_thread_chunk(fresh_chunks)
-        if fresh_target is not None:
-            raw = fresh
-            chunked = fresh_chunked
-            chunks = fresh_chunks
-            target = fresh_target
+        # Инкогнито: потока на диске нет — in-memory чанки уже актуальны.
+        if not ephemeral:
+            fresh = await run_in_threadpool(gas_store.load_raw, chat_id)
+            fresh_chunked = (
+                fresh.get("chunkedPrompt") if isinstance(fresh.get("chunkedPrompt"), dict) else {}
+            )
+            fresh_chunks = (
+                fresh_chunked.get("chunks")
+                if isinstance(fresh_chunked.get("chunks"), list)
+                else []
+            )
+            fresh_target = _find_thread_chunk(fresh_chunks)
+            if fresh_target is not None:
+                raw = fresh
+                chunked = fresh_chunked
+                chunks = fresh_chunks
+                target = fresh_target
         chunked["chunks"] = chunks
         raw["chunkedPrompt"] = chunked
         now = utc_now_iso()
@@ -2210,13 +2437,24 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
         thread["messages"] = thread_messages
         thread["updatedAt"] = utc_now_iso()
         thread["resumed"] = False
-        doc = await run_in_threadpool(gas_store.save_document, chat_id, raw)
+        if not ephemeral:
+            doc = await run_in_threadpool(gas_store.save_document, chat_id, raw)
     except HTTPException:
         raise
     except LLMError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
     except Exception as exc:
         raise HTTPException(500, f"Не удалось сохранить мини-обсуждение: {exc}") from exc
+    if ephemeral:
+        # Инкогнито: отдаём обновлённый массив чанков (материализованный partial
+        # + тред) — фронт заменит им chunks эфемерного документа.
+        return {
+            "ok": True,
+            "id": chat_id,
+            "revision": "",
+            "thread": thread,
+            "chunks": raw.get("chunkedPrompt", {}).get("chunks", []),
+        }
     return {
         "ok": True,
         "id": doc["id"],

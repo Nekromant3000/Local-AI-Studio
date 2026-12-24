@@ -14,6 +14,7 @@ import {
   Search,
   Sparkles,
   Trash2,
+  VenetianMask,
   X,
 } from "lucide-react";
 import clsx from "clsx";
@@ -213,6 +214,9 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
   const createChat = useAppStore((state) => state.createChat);
   const deleteChat = useAppStore((state) => state.deleteChat);
   const setHistoryOpen = useAppStore((state) => state.setHistoryOpen);
+  // Шаг 4: режим «Инкогнито» — временный чат только в памяти вкладки.
+  const incognitoActive = useAppStore((state) => state.incognitoActive);
+  const toggleIncognito = useAppStore((state) => state.toggleIncognito);
 
   const [query, setQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(CHAT_PAGE_SIZE);
@@ -371,6 +375,28 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
           >
             <PenLine size={14} />
           </button>
+          <button
+            type="button"
+            className={clsx(
+              "btn h-9 w-9 flex-none !px-0",
+              incognitoActive
+                ? "border-violet-400/40 !border bg-violet-500/20 text-violet-200 shadow-glow"
+                : "btn-secondary",
+            )}
+            onClick={() => {
+              toggleIncognito();
+              if (overlay) onClose?.();
+            }}
+            title={
+              incognitoActive
+                ? "Выйти из инкогнито (временный чат будет уничтожен)"
+                : "Инкогнито: временный чат без записи в историю и без памяти"
+            }
+            aria-label="Режим инкогнито"
+            aria-pressed={incognitoActive}
+          >
+            <VenetianMask size={15} />
+          </button>
         </div>
         <div className="relative">
           <Search
@@ -444,7 +470,22 @@ export default function Sidebar({ onClose, overlay }: SidebarProps) {
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+      {incognitoActive ? (
+        <div className="mx-3 mb-2 flex flex-none items-start gap-2 rounded-xl border border-violet-400/25 bg-violet-500/[0.08] px-2.5 py-2">
+          <VenetianMask size={13} className="mt-0.5 flex-none text-violet-300" />
+          <div className="min-w-0 text-[10px] leading-relaxed text-violet-200/85">
+            <span className="font-semibold text-violet-200">Режим инкогнито:</span> история не
+            сохраняется, память отключена.
+          </div>
+        </div>
+      ) : null}
+
+      <div
+        className={clsx(
+          "min-h-0 flex-1 overflow-y-auto px-2 pb-3 transition-opacity duration-200",
+          incognitoActive && "pointer-events-none opacity-30",
+        )}
+      >
         {loadingChats && !chats.length ? (
           <div className="space-y-1.5 px-1">
             {Array.from({ length: 7 }).map((_, index) => (

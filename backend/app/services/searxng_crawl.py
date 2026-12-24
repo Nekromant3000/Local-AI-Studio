@@ -492,6 +492,39 @@ def _extract_meta_fields(html: str) -> dict[str, str]:
     return fields
 
 
+async def _fetch_youtube_oembed(url: str) -> dict[str, str]:
+    """YouTube oEmbed (``www.youtube.com/oembed?url=…&format=json``): заголовок
+    видео и имя канала БЕЗ загрузки HTML страницы — официальный API отвечает
+    быстро и не зависит от consent-стен/антиботов. Таймаут 3 с; при любом сбое
+    (404 на не-видео URL, таймаут, битый JSON) — ``{}``: вызывающая сторона
+    фоллбечит на regex по HTML страницы."""
+    try:
+        async with httpx.AsyncClient(
+            timeout=3.0,
+            headers={"User-Agent": BROWSER_USER_AGENT, "Accept": "application/json"},
+        ) as client:
+            response = await client.get(
+                "https://www.youtube.com/oembed",
+                params={"url": url, "format": "json"},
+            )
+            response.raise_for_status()
+            data = response.json()
+    except Exception as exc:  # noqa: BLE001 — best-effort метаданные
+        logger.debug("oembed для %s не удался: %s", url, exc.__class__.__name__)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, str] = {}
+    # oEmbed экранирует заголовок HTML-сущностями (&amp;) — разэкранируем.
+    title = _unescape_meta(str(data.get("title") or ""))[:200]
+    author = _unescape_meta(str(data.get("author_name") or ""))[:120]
+    if title:
+        result["title"] = title
+    if author:
+        result["author"] = author
+    return result
+
+
 async def fetch_page_meta(url: str) -> dict[str, str]:
     """Быстрый обход страницы РАДИ МЕТАДАННЫХ (httpx, без браузера): описание,
     автор/канал и дата публикации.
@@ -499,11 +532,19 @@ async def fetch_page_meta(url: str) -> dict[str, str]:
     Для YouTube/TikTok дополнительно выкапывает стартовый JSON (``ownerChannelName``,
     ``uploadDate``, ``@nickname``): на этих сайтах нет читаемого текста для
     trafilatura, но meta-теги и JSON дают имя канала и суть видео — это важно
-    для источников поиска с короткими заголовками. При любом сбое возвращает
-    ``{}``: метаданные строго best-effort и поиск не роняют."""
+    для источников поиска с короткими заголовками. Для YouTube первым делом
+    дёргается oEmbed (параллельно с загрузкой HTML): заголовок и канал из него
+    надёжнее regex по consent-странице, regex остаётся фоллбэком. При любом
+    сбое возвращает ``{}`` (или лишь данные oEmbed): метаданные строго
+    best-effort и поиск не роняют."""
     url = str(url or "").strip()
     if not url:
         return {}
+    input_host = (urlparse(url).netloc or "").lower()
+    is_youtube = "youtube.com" in input_host or "youtu.be" in input_host
+    # oEmbed планируем отдельной задачей ДО загрузки HTML — оба запроса идут
+    # параллельно, и медленная страница не задерживает заголовок/канал.
+    oembed_task = asyncio.ensure_future(_fetch_youtube_oembed(url)) if is_youtube else None
     try:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(8.0, connect=4.0),
@@ -517,7 +558,9 @@ async def fetch_page_meta(url: str) -> dict[str, str]:
             response = await client.get(url)
     except httpx.HTTPError as exc:
         logger.debug("fetch_page_meta: %s не удался: %s", url, exc.__class__.__name__)
-        return {}
+        # Страница не ответила, но oEmbed мог успеть — его данных достаточно.
+        return (await oembed_task) if oembed_task is not None else {}
+    oembed = (await oembed_task) if oembed_task is not None else {}
     # Для метаданных хватает head + стартового JSON: gigantic HTML не читаем.
     html = (response.text or "")[:400_000]
     fields = _extract_meta_fields(html)
@@ -529,6 +572,8 @@ async def fetch_page_meta(url: str) -> dict[str, str]:
     published = _pick_meta(fields, _META_PUBLISHED_KEYS)
     host = (urlparse(str(response.url)).netloc or "").lower()
     if "youtube.com" in host or "youtu.be" in host:
+        if not author:
+            author = str(oembed.get("author") or "")
         if not author:
             for pattern in _YT_CHANNEL_RES:
                 match = pattern.search(html)
@@ -550,6 +595,8 @@ async def fetch_page_meta(url: str) -> dict[str, str]:
         result["author"] = author[:120]
     if published:
         result["publishedDate"] = published[:40]
+    if oembed.get("title"):
+        result["title"] = str(oembed["title"])[:200]
     return result
 
 

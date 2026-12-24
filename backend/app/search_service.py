@@ -969,10 +969,13 @@ async def gather_search_context(
         if not snippet:
             continue
         page_title = str(page_dict.get("title") or "")
+        # YouTube-заголовок из oEmbed (fetch_page_meta) — третий эшелон: если
+        # поисковик и trafilatura заголовок не дали, карточка не сваливается в домен.
+        meta_title = str(page_meta.get("title") or "")
         domain = urlparse(item["url"]).netloc
         # Заголовок приводим к одной строке (без переносов) и обрезаем — иначе
         # длинные/многоуровневые <title> вылезают за карточку источника в UI.
-        title = _clean_title(item["title"] or page_title or domain)
+        title = _clean_title(item["title"] or page_title or meta_title or domain)
         # Автор/канал и дата: выдача поисковика → страница → meta страницы.
         author = str(item.get("author") or page_dict.get("author") or page_meta.get("author") or "")
         published = str(

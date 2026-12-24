@@ -138,6 +138,12 @@ def _meta_from_raw(name: str, path: Path, raw: dict[str, Any], mtime_ns: int) ->
                 preview = _preview(str(chunk["text"]))
 
     system = raw.get("systemInstruction") if isinstance(raw.get("systemInstruction"), dict) else {}
+    # Инкогнито: сводка может строиться для чата БЕЗ файла на диске —
+    # stat падает, размер считаем нулевым.
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
     return {
         "id": chat_id_encode(name),
         "title": name,
@@ -152,7 +158,7 @@ def _meta_from_raw(name: str, path: Path, raw: dict[str, Any], mtime_ns: int) ->
         "updatedAt": __import__("datetime").datetime.fromtimestamp(
             mtime_ns / 1_000_000_000, tz=__import__("datetime").timezone.utc
         ).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        "size": path.stat().st_size,
+        "size": size,
     }
 
 
@@ -412,6 +418,19 @@ def build_summary_for_raw(name: str, raw: dict[str, Any], mtime_ns: int | None =
     path = CHAT_DIR / name
     mtime = mtime_ns or (path.stat().st_mtime_ns if path.exists() else int(time.time() * 1e9))
     return _meta_from_raw(name, path, raw, mtime)
+
+
+def build_summary_for_chat(chat_id: str, title: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """Сводка для чата по chat_id (инкогнито: файла на диске может не быть).
+
+    ``id`` всегда переданный chat_id (даже если имя из id не совпадает с ним),
+    ``size`` для несуществующего файла — 0, ``title`` — переданный заголовок."""
+    name = chat_id_decode(chat_id)
+    summary = build_summary_for_raw(name, raw)
+    summary["id"] = chat_id
+    if title:
+        summary["title"] = title
+    return summary
 
 
 def estimate_chat_tokens(raw: dict[str, Any]) -> dict[str, int]:

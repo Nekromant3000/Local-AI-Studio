@@ -3,6 +3,7 @@ import type {
   AuthStatus,
   ChatDocument,
   ChatListResponse,
+  Chunk,
   CompactionRecord,
   DeviceRecord,
   GenerateEvent,
@@ -575,8 +576,25 @@ export const api = {
     });
   },
 
-  /** Мягкое прерывание генерации: сохранить частичный результат + инструкция коррекции. */
-  steerChat(id: string, text: string, forceAnswer = false): Promise<{ ok: boolean; id: string; title: string; revision: string }> {
+  /** Мягкое прерывание генерации: сохранить частичный результат + инструкция коррекции.
+   *  Инкогнито (ephemeral): на диск ничего не пишется — бэкенд возвращает
+   *  материализованные partialChunks из серверных буферов + одноразовые
+   *  steerMeta-флаги для следующего generate(). */
+  steerChat(
+    id: string,
+    text: string,
+    forceAnswer = false,
+  ): Promise<{
+    ok: boolean;
+    id: string;
+    title: string;
+    revision: string;
+    ephemeral?: boolean;
+    steerLabel?: string;
+    steerKind?: string;
+    steerMeta?: Record<string, unknown> | null;
+    partialChunks?: Chunk[];
+  }> {
     return request(`/chats/${encodeURIComponent(id)}/steer`, {
       method: "POST",
       body: JSON.stringify({ text, forceAnswer }),
@@ -585,18 +603,28 @@ export const api = {
 
   /** Этап 2: мини-обсуждение в мыслях (Thinking Thread) — блиц-ответ модели.
    *  partial: накопленный частичный ответ стрима (фикс гонки — если бэкенд
-   *  ещё не успел сохранить его в JSON чата, он материализует буфер сам). */
+   *  ещё не успел сохранить его в JSON чата, он материализует буфер сам).
+   *  chat: инкогнито — полный эфемерный документ (бэкенд не читает/не пишет
+   *  диск и возвращает обновлённый массив chunks). */
   thinkingThread(
     id: string,
     text: string,
     partial?: { thinking?: string; content?: string },
-  ): Promise<{ ok: boolean; id: string; revision: string; thread: import("../types").ThinkingThread }> {
+    chat?: ChatDocument["chat"] | null,
+  ): Promise<{
+    ok: boolean;
+    id: string;
+    revision: string;
+    thread: import("../types").ThinkingThread;
+    chunks?: Chunk[];
+  }> {
     return request(`/chats/${encodeURIComponent(id)}/thinking-thread`, {
       method: "POST",
       body: JSON.stringify({
         text,
         partialThinking: partial?.thinking ?? "",
         partialContent: partial?.content ?? "",
+        ...(chat ? { chat } : {}),
       }),
     });
   },
@@ -615,6 +643,21 @@ export const api = {
   ): Promise<{ ok: boolean; id: string; revision: string; startIndex: number }> {
     return request(`/chats/${encodeURIComponent(id)}/thinking-thread/resume`, {
       method: "POST",
+    });
+  },
+
+  /** Шаг 4: «💾 Сохранить в чаты» — запись эфемерного инкогнито-чата в основную
+   *  БД одним запросом (сообщения, thinking, источники/медиа, снапшот инспектора,
+   *  мета рабочей папки). Возвращает сохранённый документ обычного чата. */
+  persistTemporaryChat(
+    chatId: string,
+    chat: ChatDocument["chat"],
+    title?: string,
+    snapshot?: import("../types").RequestSnapshot | null,
+  ): Promise<ChatDocument> {
+    return request<ChatDocument>(`/chats/persist`, {
+      method: "POST",
+      body: JSON.stringify({ chatId, chat, title: title ?? null, snapshot: snapshot ?? null }),
     });
   },
 
@@ -1065,6 +1108,12 @@ export async function streamGenerate(
     pythonMode?: PythonMode;
     /** CLI-агент (Харнес): флаг «Авто/Выкл» из Composer, эфемерный. */
     harnessEnabled?: boolean;
+    /** Шаг 4: режим «Инкогнито» — временный чат только в памяти вкладки. */
+    incognito?: boolean;
+    /** Инкогнито: полный эфемерный документ чата (вместо чтения с диска). */
+    chat?: ChatDocument["chat"] | null;
+    /** Инкогнито: одноразовые steer-флаги из ответа /steer для этого запуска. */
+    steerMeta?: Record<string, unknown> | null;
   },
   callbacks: StreamCallbacks,
   signal?: AbortSignal,

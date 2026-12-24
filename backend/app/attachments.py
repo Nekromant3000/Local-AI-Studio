@@ -414,6 +414,42 @@ def cleanup_temp_files(temp_ids: list[str]) -> None:
             pass
 
 
+def hydrate_temp_inline_attachments(raw: dict[str, Any]) -> None:
+    """Шаг 4 (инкогнито): inline temp-вложения клиентского документа несут base64
+    только в ``_localAsset.tempId`` — восстанавливаем ``data`` из UPLOAD_DIR.
+
+    В отличие от ``rehydrate_chat`` не вырезаем ``_localAsset`` (нужен UI-превью
+    эфемерного чата) и заполняем ``data`` только при его отсутствии. TEMP-файлы
+    живут до очистки на старте сервера, поэтому в сессии вкладки доступны.
+    Вызывается ТОЛЬКО для in-memory документов (generate/thinking-thread при
+    incognito) — на диск ничего не пишется."""
+    chunks = raw.get("chunkedPrompt", {}).get("chunks")
+    if not isinstance(chunks, list):
+        return
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        for slot in INLINE_SLOTS:
+            obj = chunk.get(slot)
+            if not isinstance(obj, dict):
+                continue
+            data = obj.get("data")
+            if isinstance(data, str) and data:
+                continue
+            meta = obj.get("_localAsset")
+            temp_id = str(meta.get("tempId") or "") if isinstance(meta, dict) else ""
+            if not temp_id:
+                continue
+            try:
+                path = _temp_path(temp_id)
+                raw_bytes = path.read_bytes()
+            except (OSError, AttachmentError):
+                continue
+            if len(raw_bytes) > MAX_INLINE_BYTES:
+                continue
+            obj["data"] = base64.b64encode(raw_bytes).decode("ascii")
+
+
 def get_attachment_bytes(
     raw: dict[str, Any], chunk_index: int, slot: str
 ) -> tuple[bytes, str, str] | None:

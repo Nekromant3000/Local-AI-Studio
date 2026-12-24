@@ -193,6 +193,8 @@ export interface ChatDocument {
   requestKeys?: string[];
   /** Live-трассировка последнего запроса этого чата (ключ = answerKey снимка). */
   trace?: TraceSnapshot;
+  /** Инлайн-снапшот инспектора инкогнито-чата (живёт только в памяти вкладки). */
+  snapshot?: RequestSnapshot | null;
 }
 
 export interface RequestBlock {
@@ -781,6 +783,8 @@ export interface GenerateDoneEvent {
   } | null;
   maxTokens?: number;
   warning?: string | null;
+  /** Инкогнито: снимок инспектора, построенный в памяти бэкенда (на диск не пишется). */
+  snapshot?: RequestSnapshot | null;
 }
 
 export interface GenerateErrorEvent {

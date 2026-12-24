@@ -10,11 +10,13 @@ import {
   Pencil,
   RefreshCw,
   Save,
+  VenetianMask,
   X,
   Zap,
 } from "lucide-react";
 import clsx from "clsx";
 import { api, extractErrorMessage } from "../lib/api";
+import { isThought } from "../lib/frames";
 import { useAppStore } from "../store/useAppStore";
 import ConfirmDialog from "./ConfirmDialog";
 import RequestInspectorModal from "./RequestInspectorModal";
@@ -84,7 +86,10 @@ function TraceRequestButton() {
   const liveSteps = generating ? (streaming?.search?.traceSteps ?? []) : [];
   const archivedSteps = doc.trace?.steps ?? [];
   const steps = generating ? liveSteps : archivedSteps;
-  if (!generating && !archivedSteps.length && !doc.requestKeys?.length) return null;
+  // Шаг 4: инкогнито-чат хранит снапшот инспектора инлайн (doc.snapshot) —
+  // кнопки достаточно даже без trace-шагов и requestKeys.
+  if (!generating && !archivedSteps.length && !doc.requestKeys?.length && !doc.snapshot)
+    return null;
 
   const tokenCount = [...steps]
     .reverse()
@@ -118,6 +123,7 @@ function TraceRequestButton() {
         chatId={doc.id}
         requestKey={requestKey}
         liveSteps={steps.length ? steps : null}
+        inlineSnapshot={doc.snapshot ?? null}
       />
     </>
   );
@@ -210,11 +216,27 @@ export default function ChatHeader({
   const renameActive = useAppStore((state) => state.renameActive);
   const refreshActive = useAppStore((state) => state.refreshActive);
   const generating = useAppStore((state) => state.generating);
+  // Шаг 4: режим «Инкогнито» — переключатель + «💾 Сохранить в чаты».
+  const incognitoActive = useAppStore((state) => state.incognitoActive);
+  const toggleIncognito = useAppStore((state) => state.toggleIncognito);
+  const saveTemporaryChat = useAppStore((state) => state.saveTemporaryChat);
+  const [savingTemp, setSavingTemp] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [confirmReload, setConfirmReload] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // «Сохранить в чаты» показываем, когда в временном чате есть хотя бы одно
+  // сообщение (пользователь/модель, не мысль) — иначе кнопка бессмысленна.
+  const tempChunks = doc?.chat.chunkedPrompt?.chunks ?? [];
+  const canSaveTemp = tempChunks.some(
+    (chunk) =>
+      chunk &&
+      !isThought(chunk) &&
+      (chunk.role === "user" || chunk.role === "model") &&
+      Boolean(String(chunk.text || "").trim() || chunk.inlineImage || chunk.inlineFile),
+  );
 
   useEffect(() => {
     if (!editing) return;
@@ -313,26 +335,42 @@ export default function ChatHeader({
           ) : (
             <div className="flex min-w-0 items-center gap-2">
               {doc ? (
-                <button
-                  type="button"
-                  className="group flex min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-white/[0.04]"
-                  onClick={beginRename}
-                  title={`${doc.title}\nКликните, чтобы переименовать`}
-                >
-                  <h1 className="truncate text-[13.5px] font-semibold text-ink-100">
+                incognitoActive ? (
+                  // Инкогнито: временный чат не переименовывается (файла нет).
+                  <h1 className="truncate px-1 text-[13.5px] font-semibold text-ink-100">
                     {doc.title}
                   </h1>
-                  <Pencil
-                    size={11}
-                    className="flex-none text-ink-500 opacity-0 transition-opacity group-hover:opacity-100"
-                  />
-                </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="group flex min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-white/[0.04]"
+                    onClick={beginRename}
+                    title={`${doc.title}\nКликните, чтобы переименовать`}
+                  >
+                    <h1 className="truncate text-[13.5px] font-semibold text-ink-100">
+                      {doc.title}
+                    </h1>
+                    <Pencil
+                      size={11}
+                      className="flex-none text-ink-500 opacity-0 transition-opacity group-hover:opacity-100"
+                    />
+                  </button>
+                )
               ) : (
                 <h1 className="truncate px-1 text-[13.5px] font-semibold text-ink-100">
                   Local AI Studio
                 </h1>
               )}
-              {doc ? <span className="badge hidden font-mono md:inline-flex">GAS JSON</span> : null}
+              {doc ? (
+                incognitoActive ? (
+                  <span className="badge hidden border-violet-400/25 bg-violet-500/[0.1] !text-violet-200 md:inline-flex">
+                    <VenetianMask size={10} />
+                    Инкогнито
+                  </span>
+                ) : (
+                  <span className="badge hidden font-mono md:inline-flex">GAS JSON</span>
+                )
+              ) : null}
               {summary?.model ? (
                 <span
                   className="badge hidden max-w-[170px] truncate normal-case lg:inline-flex"
@@ -363,7 +401,35 @@ export default function ChatHeader({
         </div>
 
         <div className="flex flex-none items-center gap-1">
-          {doc ? (
+          {incognitoActive ? (
+            <>
+              {/* Инкогнито: инспектор запроса работает полностью (снапшот
+                  инлайн), а SaveIndicator/память/перечитывание не применимы. */}
+              <TraceRequestButton />
+              {canSaveTemp ? (
+                <button
+                  type="button"
+                  className="icon-btn !w-auto shrink-0 !gap-1.5 whitespace-nowrap rounded-full border border-emerald-400/25 bg-emerald-500/[0.08] px-2.5 !text-emerald-200 hover:!text-white"
+                  onClick={() => {
+                    if (savingTemp) return;
+                    setSavingTemp(true);
+                    void saveTemporaryChat().finally(() => setSavingTemp(false));
+                  }}
+                  disabled={savingTemp}
+                  title="Записать временный чат в историю: сообщения, мысли, источники и снапшот инспектора — одним запросом"
+                >
+                  {savingTemp ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <Save size={12} className="flex-none" />
+                  )}
+                  <span className="hidden whitespace-nowrap text-[10px] font-medium sm:inline">
+                    Сохранить в чаты
+                  </span>
+                </button>
+              ) : null}
+            </>
+          ) : doc ? (
             <>
               <SaveIndicator />
               <MemoryExcludeToggle />
@@ -392,6 +458,24 @@ export default function ChatHeader({
               </button>
             </>
           ) : null}
+          <button
+            type="button"
+            className={clsx(
+              "icon-btn",
+              incognitoActive &&
+                "border-violet-400/40 bg-violet-500/20 !text-violet-200 shadow-glow",
+            )}
+            onClick={() => toggleIncognito()}
+            title={
+              incognitoActive
+                ? "Выйти из инкогнито (временный чат будет уничтожен)"
+                : "Инкогнито: временный чат без записи в историю и без памяти"
+            }
+            aria-label="Режим инкогнито"
+            aria-pressed={incognitoActive}
+          >
+            <VenetianMask size={16} />
+          </button>
           <button
             type="button"
             className={clsx("icon-btn ml-0.5", rightOpen && "bg-white/[0.07] !text-white")}

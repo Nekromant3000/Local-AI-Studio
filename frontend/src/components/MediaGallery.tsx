@@ -4,10 +4,29 @@ import type { SearchMedia, SearchMediaCard } from "../types";
 
 function domainOf(url: string): string {
   try {
-    return new URL(url).hostname;
+    // Чистый домен без ведущего «www.» — фолбэк автор-строки (youtube.com,
+    // tiktok.com вместо www.youtube.com).
+    return new URL(url).hostname.replace(/^www\./, "");
   } catch {
     return url;
   }
+}
+
+/** Длительность видео: SearXNG отдаёт секунды («4254.0», «655») либо «mm:ss».
+ *  Число-секунды форматируем в H:MM:SS / MM:SS (4254.0 → «1:10:54»,
+ *  655 → «10:55»); строку «м:сс/ч:мм:сс» оставляем как есть. */
+function formatDuration(raw?: string | null): string {
+  const value = String(raw ?? "").trim();
+  if (!value) return "";
+  if (/^\d{1,3}(:\d{2}){1,2}$/.test(value)) return value;
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0) return value;
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(secs)}` : `${minutes}:${pad(secs)}`;
 }
 
 /**
@@ -28,6 +47,7 @@ function imageTarget(card: SearchMediaCard): string {
 
 function VideoCard({ card }: { card: SearchMediaCard }) {
   const thumb = cardThumb(card);
+  const durationText = formatDuration(card.duration);
   return (
     <a
       href={card.url}
@@ -49,9 +69,9 @@ function VideoCard({ card }: { card: SearchMediaCard }) {
             <Play size={12} fill="currentColor" />
           </span>
         </span>
-        {card.duration ? (
+        {durationText ? (
           <span className="absolute bottom-1 right-1 rounded bg-black/70 px-1 py-px font-mono text-[9px] text-white">
-            {card.duration}
+            {durationText}
           </span>
         ) : null}
       </div>
