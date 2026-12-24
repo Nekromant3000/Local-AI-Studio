@@ -13,7 +13,12 @@ URL-парсером (``url_context``: httpx + trafilatura + кэш ``data/url_c
 найденному (правило «Детектив»/Follow the Lead: если найдена главная канала/
 профиля автора, а не конкретный ролик/пост — раунды 2–3 ведут след автора по
 нику и кросс-платформам) и, при противоречиях, третий раунд (бюджет контекста
-~6-7k токенов).
+~6-7k токенов). При отборе URLs раундов уточнения прямые ссылки на конкретные
+видео/посты (``/watch?v=``, ``/shorts/``, ``/video/``, ``/status/``, ``/posts/``)
+ставятся выше главных страниц каналов/профилей (``/@…``, ``/channel/…``), и с
+раунда берётся до 4–5 лучших URL; для видео-тем уточняющие раунды параллельно
+опрашивают SearXNG в категории ``videos`` (прямые ссылки на ролики TikTok и
+YouTube Shorts).
 
 Во всех режимах планер формирует структурированный набор из 3 запросов:
 2 прямых смешанных (Hypothesis-Driven — знания модели о датах, разработчиках,
@@ -886,6 +891,36 @@ async def _fetch_media_meta(url: str) -> dict[str, str]:
         return {}
 
 
+# ---------------------------------------------------------------------------
+# Приоритет ссылок при отборе результатов: конкретный ролик/пост выше главной
+# канала/профиля (Deep Research ищет именно прямой URL на видео/пост)
+# ---------------------------------------------------------------------------
+
+# Прямая ссылка на конкретный ролик/пост: YouTube watch/Shorts, TikTok video,
+# X/Twitter status, Facebook posts — такой URL и есть ответ, а не зацепка.
+_DIRECT_LINK_RE = re.compile(r"/(?:watch\?v=|shorts/|video/|status/|posts/)", re.IGNORECASE)
+# Главная канала/профиля (youtube.com/@nick, tiktok.com/@nick, /channel/…, /c/…,
+# /user/…): главная канала ≠ ответ — такой URL уходит на последний приоритет.
+_PROFILE_LINK_RE = re.compile(r"^/(?:@|channel/|c/|user/|u/)", re.IGNORECASE)
+
+
+def _link_priority(url: str) -> int:
+    """2 — прямая ссылка на конкретное видео/пост; 1 — обычная страница;
+    0 — главная канала/профиля (``/@nick``, ``/channel/…``).
+
+    Сортировка при отборе выдачи устойчива (stable sort): внутри одного уровня
+    сохраняется исходный порядок round-robin по запросам.
+    """
+    parsed = urlparse(str(url or ""))
+    path = parsed.path or ""
+    haystack = f"{path}?{parsed.query}" if parsed.query else path
+    if _DIRECT_LINK_RE.search(haystack):
+        return 2
+    if _PROFILE_LINK_RE.match(path):
+        return 0
+    return 1
+
+
 async def gather_search_context(
     question: str,
     queries: list[str],
@@ -945,6 +980,10 @@ async def gather_search_context(
                 if item["url"] not in seen:
                     seen.add(item["url"])
                     merged.append(item)
+    # Прямые ссылки на конкретные видео/посты (watch?v=, /shorts/, /video/,
+    # /status/, /posts/) всплывают наверх, главные страницы каналов/профилей
+    # (/«@nick» и /channel/…) — напоследок; порядок внутри уровня сохраняется.
+    merged.sort(key=lambda item: _link_priority(item["url"]), reverse=True)
     top = merged[:max_sources]
 
     pages = await asyncio.gather(*(_fetch_page_capped(item["url"]) for item in top))
@@ -1248,6 +1287,106 @@ async def plan_followup_queries(
     )
 
 
+# Уточняющие раунды (2–3) берут до 4–5 лучших URL с приоритетом прямых ссылок
+# на видео/посты над главными страницами каналов (раньше — только 2–3).
+SEARCH_DEEP_FOLLOWUP_SOURCES = 5
+# Параллельный опрос SearXNG (categories=videos) для видео-тем: до
+# DEEP_VIDEO_QUERY_LIMIT результатов на запрос и до DEEP_VIDEO_TOTAL_LIMIT
+# прямых видеоссылок после дедупликации и приоритизации.
+DEEP_VIDEO_QUERY_LIMIT = 3
+DEEP_VIDEO_TOTAL_LIMIT = 5
+
+
+async def _deep_videos_category_results(
+    queries: list[str], settings: dict[str, Any], exclude_urls: set[str]
+) -> list[dict[str, Any]]:
+    """Опрос SearXNG в категории ``videos`` для уточняющего раунда (best-effort).
+
+    Запускается ПАРАЛЛЕЛЬНО с обычным поиском раунда (вызывающая сторона):
+    категория ``videos`` бьёт прямо по видеодвижкам YouTube/TikTok — там лежат
+    прямые ссылки на ролики и Shorts, которые общая категория иногда не отдаёт.
+    Возвращает нормализованные ``{title, url, snippet, provider[, author,
+    publishedDate]}``, отсортированные по приоритету прямой ссылки (сначала
+    ``/watch?v=``, ``/shorts/``, ``/video/``…). При чужом провайдере, недоступном
+    стеке или таймауте — ``[]``: уточняющий раунд при этом не ломается.
+    """
+    provider = str(settings.get("searchProvider") or DEFAULT_SEARCH_PROVIDER).strip().lower()
+    if provider != "searxng_crawl":
+        return []  # категории есть только у локального стека SearXNG
+    from .services import searxng_crawl
+
+    try:
+        stack = await searxng_crawl.ensure_search_stack(wait_ready_seconds=10.0)
+        if not stack.get("searxng"):
+            return []
+    except Exception as exc:
+        logger.debug("Deep Research videos: стек SearXNG недоступен: %s", exc)
+        return []
+
+    try:
+        batches = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    searxng_crawl.searxng_search(
+                        q, categories="videos", limit=DEEP_VIDEO_QUERY_LIMIT
+                    )
+                    for q in queries
+                ),
+                return_exceptions=True,
+            ),
+            timeout=SEARCH_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.debug("Deep Research videos: категория videos не ответила за бюджет поиска")
+        return []
+    raw = [entry for batch in batches if isinstance(batch, list) for entry in batch]
+    fresh: list[dict[str, Any]] = []
+    seen = set(exclude_urls)
+    for item in _normalize_results(raw, "searxng_crawl"):
+        if item["url"] in seen:
+            continue
+        seen.add(item["url"])
+        fresh.append(item)
+    fresh.sort(key=lambda item: _link_priority(item["url"]), reverse=True)
+    return fresh[:DEEP_VIDEO_TOTAL_LIMIT]
+
+
+async def _video_items_to_sources(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Результаты категории ``videos`` → источники Deep Research того же вида,
+    что и ``gather_search_context`` (title/url/domain/snippet/tokens/provider).
+
+    Канал/дата/описание подтягиваются через ``_fetch_media_meta`` (YouTube и
+    TikTok отдают их в meta-тегах); позиции ни со сниппетом выдачи, ни с
+    описанием пропускаются — как в основном отборе.
+    """
+    metas = await asyncio.gather(*(_fetch_media_meta(item["url"]) for item in items))
+    sources: list[dict[str, Any]] = []
+    for item, meta in zip(items, metas):
+        url = str(item.get("url") or "")
+        snippet = _trim_to_tokens(
+            str(item.get("snippet") or meta.get("description") or ""),
+            min(250, SEARCH_DEEP_SHORT_SNIPPET_TOKENS),
+        )
+        if not snippet:
+            continue
+        source: dict[str, Any] = {
+            "title": _clean_title(str(item.get("title") or meta.get("title") or urlparse(url).netloc)),
+            "url": url,
+            "domain": urlparse(url).netloc,
+            "snippet": snippet,
+            "tokens": count_tokens(snippet),
+            "provider": str(item.get("provider") or "searxng_crawl"),
+        }
+        author = str(item.get("author") or meta.get("author") or "").strip()
+        if author:
+            source["author"] = author[:120]
+        published = str(item.get("publishedDate") or meta.get("publishedDate") or "").strip()
+        if published:
+            source["publishedDate"] = published[:40]
+        sources.append(source)
+    return sources
+
+
 async def deep_research_events(
     question: str,
     *,
@@ -1262,11 +1401,17 @@ async def deep_research_events(
     Раунд 1 — 2–3 широких запроса (выдержки ~500 токенов на источник).
     Раунд 2 — всегда: модель анализирует выдачу (лёгкое мышление) и формулирует
     уточнения; её ``reason`` и ``thought`` уходят в событие этого раунда.
-    После Раунда 2 — обязательный ``decision``-шаг: текст решения («перехожу к
-    ответу» / «запускаю Раунд 3») и мысли модели после прочтения страниц.
-    Раунд 3 — только если модель сообщила о прямых противоречиях или отсутствии
-    ключевых фактов. Суммарный бюджет выдержек — SEARCH_DEEP_BUDGET_TOKENS.
-    Если Раунд 1 не дал ни одного источника, дальнейшие раунды не запускаются.
+    Раунды 2–3 берут до ``SEARCH_DEEP_FOLLOWUP_SOURCES`` (4–5) лучших URL: при
+    отборе прямые ссылки на видео/посты (``/watch?v=``, ``/shorts/``,
+    ``/video/``, ``/status/``, ``/posts/``) ставятся выше главных страниц
+    каналов/профилей; для видео-тем параллельно с обычным поиском опрашивается
+    SearXNG в категории ``videos`` (прямые ссылки на ролики TikTok / YouTube
+    Shorts). После Раунда 2 — обязательный ``decision``-шаг: текст решения
+    («перехожу к ответу» / «запускаю Раунд 3») и мысли модели после прочтения
+    страниц. Раунд 3 — только если модель сообщила о прямых противоречиях или
+    отсутствии ключевых фактов. Суммарный бюджет выдержек —
+    SEARCH_DEEP_BUDGET_TOKENS. Если Раунд 1 не дал ни одного источника,
+    дальнейшие раунды не запускаются.
     """
     settings = settings or load_settings()
     round1 = await plan_web_search(
@@ -1324,15 +1469,40 @@ async def deep_research_events(
         if not followups:
             break
         round_diagnostics = _new_diagnostics()
-        new_sources = await gather_search_context(
-            question,
-            followups,
-            settings=settings,
-            max_sources=3,
-            snippet_tokens=SEARCH_DEEP_SHORT_SNIPPET_TOKENS,
-            exclude_urls={source["url"] for source in sources},
-            diagnostics=round_diagnostics,
+        exclude_urls = {source["url"] for source in sources}
+        # Видео-тема: параллельно с обычным поиском опрашиваем SearXNG в
+        # категории videos — прямые ссылки на ролики TikTok и YouTube Shorts.
+        video_topic = wants_media(question) or any(wants_media(q) for q in followups)
+
+        async def _round_videos() -> list[dict[str, Any]]:
+            if not video_topic:
+                return []
+            return await _deep_videos_category_results(followups, settings, exclude_urls)
+
+        new_sources, video_items = await asyncio.gather(
+            gather_search_context(
+                question,
+                followups,
+                settings=settings,
+                max_sources=SEARCH_DEEP_FOLLOWUP_SOURCES,
+                snippet_tokens=SEARCH_DEEP_SHORT_SNIPPET_TOKENS,
+                exclude_urls=exclude_urls,
+                diagnostics=round_diagnostics,
+            ),
+            _round_videos(),
         )
+        if video_items:
+            known_urls = {item["url"] for item in new_sources}
+            video_extra = [
+                source
+                for source in await _video_items_to_sources(video_items)
+                if source["url"] not in known_urls
+            ]
+            if video_extra:
+                # Устойчивая сортировка по приоритету: прямые ссылки на видео
+                # поднимаются в начало раунда и не режутся бюджетом контекста.
+                new_sources = new_sources + video_extra
+                new_sources.sort(key=lambda source: _link_priority(source["url"]), reverse=True)
         queries += followups
         sources = fit_sources_to_budget(
             sources + new_sources, SEARCH_DEEP_BUDGET_TOKENS
