@@ -232,43 +232,78 @@ def build_clean_russian_directive(enabled: bool) -> str:
 # не трогаем: в коде иероглифы легитимны, адрес с пробелом ломается.
 # ---------------------------------------------------------------------------
 
+# Только сами CJK-иероглифы: Unified Ideographs (U+4E00–U+9FFF) и Extension A
+# (U+3400–U+4DBF). Кириллица (U+0400–U+04FF) и латиница в эти диапазоны НЕ
+# входят, поэтому regex структурно не может задеть соседние русские или
+# английские буквы — совпадение возможно лишь с самими иероглифами.
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
 # Строка-ограждение ``` (с возможным отступом и info-строкой после): содержимое
 # между парой таких строк — код, его не нормализуем.
 _FENCE_LINE_RE = re.compile(r"(?m)^([ \t]*```[^\n]*)$")
 _URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 # Склейки кириллицы и латиницы без разделителя: «объектinteresting» → «объект interesting».
+# Применяются ТОЛЬКО после вырезания CJK-иероглифов (шаг 2 в _clean_russian_plain):
+# замена «\1 \2» сохраняет обе стороны склейки без изменений и лишь вставляет
+# между ними пробел — ни одной буквы они не удаляют и не подменяют.
 _JUNCTION_CYR_LAT_RE = re.compile(r"([а-яА-ЯёЁ])([a-zA-Z]{2,})")
 _JUNCTION_LAT_CYR_RE = re.compile(r"([a-zA-Z]{2,})([а-яА-ЯёЁ])")
 # Хвосты, которые потоковый фильтр удерживает до следующего чанка: слово на
 # стыке чанков может дорасти (склейка «объект» + «interesting»), а ``` может
-# разорваться границей чанков.
+# разорваться границей чанков. Незавершённый URL (схема + всё до конца буфера)
+# тоже держим: иначе CJK внутри адреса, разорванного чанками, съедается по
+# кускам и ломает ссылку.
 _STREAM_TAIL_WORD_RE = re.compile(r"[А-Яа-яЁёA-Za-z]+$")
 _STREAM_TAIL_BACKTICK_RE = re.compile(r"`+$")
+_STREAM_TAIL_URL_RE = re.compile(r"(?:https?://|www\.)\S*$", re.IGNORECASE)
 
 
-def _clean_russian_plain(text: str) -> str:
-    """CJK→пробел + пробелы на склейках для куска текста вне ```-блока.
-
-    URL-адреса прячем в плейсхолдеры на время чистки: иероглифы внутри URL
-    легитимны (путь страницы), а пробел в адресе его ломает.
+def _split_protected_urls(text: str) -> tuple[str, list[str]]:
+    """URL-адреса прячем в плейсхолдеры ``\\x00N\\x00`` на время чистки:
+    иероглифы внутри URL легитимны (путь страницы), а пробел в адресе его
+    ломает. Возвращает ``(замаскированный_текст, список_url)``.
     """
-    if not text:
-        return text
     urls: list[str] = []
 
     def _protect(match: re.Match[str]) -> str:
         urls.append(match.group(0))
         return f"\x00{len(urls) - 1}\x00"
 
-    masked = _URL_RE.sub(_protect, text)
+    return _URL_RE.sub(_protect, text), urls
+
+
+def _clean_russian_plain(text: str, prev_ends_space: bool = False) -> str:
+    """Два аккуратных шага для куска текста вне ```-блока.
+
+    ШАГ 1 — вырезаются ИСКЛЮЧИТЕЛЬНО сами символы CJK-иероглифов
+    (``_CJK_RUN_RE``: U+4E00–U+9FFF и U+3400–U+4DBF; кириллица U+0400–U+04FF
+    и латиница в эти диапазоны не входят — соседние русские/английские буквы
+    не затрагиваются ни при каком раскладе). Серия иероглифов заменяется
+    ОДНИМ пробелом, затем схлопываются двойные пробелы и «висячие» пробелы
+    перед переносом строки (только там, где CJK действительно был).
+
+    ШАГ 2 — и только после вырезания расставляются пробелы на стыках
+    кириллицы и латиницы (``объектinteresting`` → ``объект interesting``).
+
+    ``prev_ends_space`` — у потокового фильтра предыдущий выданный кусок
+    заканчивается пробелом, оставшимся от вырезанных CJK: начальный пробел
+    текущего куска в этом случае не дублируется на стыке чанков стрима.
+    """
+    if not text:
+        return text
+    masked, urls = _split_protected_urls(text)
     had_cjk = _CJK_RUN_RE.search(masked) is not None
+    # ШАГ 1: сами иероглифы → пробел; соседние буквы regex не трогает.
     masked = _CJK_RUN_RE.sub(" ", masked)
     if had_cjk:
         # После вырезанных иероглифов остаются двойные пробелы и «висячие»
         # пробелы перед переносом строки — схлопываем (только там, где CJK был).
         masked = re.sub(r"[ \t]{2,}", " ", masked)
         masked = re.sub(r"[ \t]+\n", "\n", masked)
+    if prev_ends_space and masked[:1] in (" ", "\t"):
+        # Предыдущий чанк стрима уже закончился CJK-пробелом: начальный
+        # пробел этого куска — его продолжение, а не второй пробел.
+        masked = masked.lstrip(" \t")
+    # ШАГ 2: пробелы на склейках кириллицы и латиницы — после вырезания CJK.
     masked = _JUNCTION_CYR_LAT_RE.sub(r"\1 \2", masked)
     masked = _JUNCTION_LAT_CYR_RE.sub(r"\1 \2", masked)
     for index, url in enumerate(urls):
@@ -311,6 +346,10 @@ class CleanRussianStreamFilter:
     def __init__(self) -> None:
         self._pending = ""
         self._fence_count = 0
+        # Последний выданный символ — пробел, оставшийся от вырезанных CJK:
+        # начальный пробел следующего куска на стыке чанков не дублируем
+        # (иначе стрим расходился бы с полнотекстовой нормализацией).
+        self._prev_cjk_space = False
 
     def feed(self, text: Any) -> str:
         if not text:
@@ -330,6 +369,11 @@ class CleanRussianStreamFilter:
         match = _STREAM_TAIL_BACKTICK_RE.search(self._pending)
         if match and len(match.group(0)) <= 2:
             hold_start = min(hold_start, match.start())
+        match = _STREAM_TAIL_URL_RE.search(self._pending)
+        if match:
+            # Незавершённый URL держим целиком: адрес, разорванный чанками,
+            # иначе чистился бы по кусочкам и CJK в его пути ломал ссылку.
+            hold_start = min(hold_start, match.start())
         ready = self._pending[:hold_start]
         self._pending = self._pending[hold_start:]
         return self._process(ready)
@@ -342,6 +386,24 @@ class CleanRussianStreamFilter:
         self._pending = ""
         return self._process(text)
 
+    def _clean_segment(self, segment: str) -> str:
+        """Один сегмент между ```-маркерами: внутри кода — дословно, иначе —
+        чистка с учётом CJK-пробела предыдущего выданного куска."""
+        if self._fence_count % 2:  # внутри ```-блока: код не нормализуем
+            self._prev_cjk_space = False
+            return segment
+        masked, _ = _split_protected_urls(segment)
+        cjk_touched = _CJK_RUN_RE.search(masked) is not None
+        cleaned = _clean_russian_plain(segment, prev_ends_space=self._prev_cjk_space)
+        if cleaned:
+            # Хвостовой пробел продолжает CJK-пробел лишь если CJK действительно
+            # был в этом сегменте или в предыдущем (URL под защитой — его
+            # иероглифы не вырезаем, и «чистый» пробел там не при чём).
+            self._prev_cjk_space = cleaned[-1] in " \t" and (
+                cjk_touched or self._prev_cjk_space
+            )
+        return cleaned
+
     def _process(self, text: str) -> str:
         """Готовый кусок: последовательно по ```-маркерам, каждый сегмент —
         по состоянию fence на момент его выхода."""
@@ -353,17 +415,13 @@ class CleanRussianStreamFilter:
         while position < length:
             marker = text.find("```", position)
             if marker < 0:
-                segment = text[position:]
-                result.append(
-                    segment if self._fence_count % 2 else _clean_russian_plain(segment)
-                )
+                result.append(self._clean_segment(text[position:]))
                 break
-            segment = text[position:marker]
-            result.append(
-                segment if self._fence_count % 2 else _clean_russian_plain(segment)
-            )
+            result.append(self._clean_segment(text[position:marker]))
             result.append("```")
             self._fence_count += 1
+            # После строки-ограждения ``` хвост — перевод строки, CJK-пробела нет.
+            self._prev_cjk_space = False
             position = marker + 3
         return "".join(result)
 
