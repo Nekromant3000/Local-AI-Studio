@@ -449,6 +449,18 @@ _YT_PUBLISHED_RES = (
     re.compile(r'itemprop="datePublished"[^>]*content="([^"]{4,40})"', re.IGNORECASE),
 )
 _TIKTOK_USER_RE = re.compile(r"tiktok\.com/@([A-Za-z0-9_.\-]{1,60})", re.IGNORECASE)
+# Хэштеги из описания TikTok (теги ролика): #слово — латиница/кириллица/цифры.
+_TIKTOK_HASHTAG_RE = re.compile(r"#(\w{1,60})", re.UNICODE)
+# YouTube отдаёт oEmbed надёжнее всего для канонического watch-формата: ссылки
+# shorts/embed/live и короче youtu.be перед запросом к oEmbed конвертируются
+# в https://www.youtube.com/watch?v=<ID> (тот же ролик, точный title + author_name).
+_YT_WATCH_RES = (
+    re.compile(
+        r"^https?://(?:www\.|m\.)?youtube\.com/(?:shorts|embed|live)/([A-Za-z0-9_-]{6,20})",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^https?://youtu\.be/([A-Za-z0-9_-]{6,20})(?:[?#/]|$)", re.IGNORECASE),
+)
 _HTML_ENTITIES = {
     "&amp;": "&",
     "&lt;": "<",
@@ -475,6 +487,18 @@ def _pick_meta(fields: dict[str, str], keys: tuple[str, ...]) -> str:
     return ""
 
 
+def _youtube_watch_url(url: str) -> str:
+    """Конвертирует shorts/embed/live-ссылку YouTube и короче youtu.be в
+    канонический ``https://www.youtube.com/watch?v=<ID>`` — oEmbed отвечает на
+    канонический формат стабильнее всего. Прочие ссылки — как есть."""
+    text = str(url or "").strip()
+    for pattern in _YT_WATCH_RES:
+        match = pattern.match(text)
+        if match:
+            return f"https://www.youtube.com/watch?v={match.group(1)}"
+    return text
+
+
 def _extract_meta_fields(html: str) -> dict[str, str]:
     """description/author/publishedDate из <meta>-тегов (первое непустое побеждает)."""
     fields: dict[str, str] = {}
@@ -495,9 +519,12 @@ def _extract_meta_fields(html: str) -> dict[str, str]:
 async def _fetch_youtube_oembed(url: str) -> dict[str, str]:
     """YouTube oEmbed (``www.youtube.com/oembed?url=…&format=json``): заголовок
     видео и имя канала БЕЗ загрузки HTML страницы — официальный API отвечает
-    быстро и не зависит от consent-стен/антиботов. Таймаут 3 с; при любом сбое
-    (404 на не-видео URL, таймаут, битый JSON) — ``{}``: вызывающая сторона
-    фоллбечит на regex по HTML страницы."""
+    быстро и не зависит от consent-стен/антиботов. Ссылки ``/shorts/<ID>``
+    (и embed/live/youtu.be) конвертируются в канонический
+    ``https://www.youtube.com/watch?v=<ID>`` — точное название ролика и канал
+    (``author_name``) приходят мгновенно и для Shorts. Таймаут 3 с; при любом
+    сбое (404 на не-видео URL, таймаут, битый JSON) — ``{}``: вызывающая
+    сторона фоллбечит на regex по HTML страницы."""
     try:
         async with httpx.AsyncClient(
             timeout=3.0,
@@ -505,7 +532,7 @@ async def _fetch_youtube_oembed(url: str) -> dict[str, str]:
         ) as client:
             response = await client.get(
                 "https://www.youtube.com/oembed",
-                params={"url": url, "format": "json"},
+                params={"url": _youtube_watch_url(url), "format": "json"},
             )
             response.raise_for_status()
             data = response.json()
@@ -525,6 +552,45 @@ async def _fetch_youtube_oembed(url: str) -> dict[str, str]:
     return result
 
 
+async def _fetch_tiktok_oembed(url: str) -> dict[str, str]:
+    """TikTok oEmbed (``www.tiktok.com/oembed?url=…``) — быстрый JSON-вызов
+    tiktok.com, который WAF не блокирует (в отличие от HTML-страницы ролика,
+    отдающей httpx JS-челлендж «Please wait…»): точное описание видео (``title``
+    — подпись с хэштегами), теги (хэштеги из описания) и имя автора
+    (``author_name``). Таймаут 3 с; при любом сбое (404 на не-видео URL,
+    таймаут, битый JSON) — ``{}``: вызывающая сторона фоллбечит на meta-теги
+    и @nickname-regex."""
+    try:
+        async with httpx.AsyncClient(
+            timeout=3.0,
+            headers={"User-Agent": BROWSER_USER_AGENT, "Accept": "application/json"},
+        ) as client:
+            response = await client.get(
+                "https://www.tiktok.com/oembed",
+                params={"url": url},
+            )
+            response.raise_for_status()
+            data = response.json()
+    except Exception as exc:  # noqa: BLE001 — best-effort метаданные
+        logger.debug("tiktok oembed для %s не удался: %s", url, exc.__class__.__name__)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, str] = {}
+    # title оEmbed — это описание (подпись) видео, часто с хэштегами.
+    title = _unescape_meta(str(data.get("title") or ""))[:300]
+    author = _unescape_meta(str(data.get("author_name") or ""))[:120]
+    if title:
+        result["title"] = title
+        result["description"] = title
+        tags = _TIKTOK_HASHTAG_RE.findall(title)
+        if tags:
+            result["tags"] = " ".join(dict.fromkeys(tags))[:200]
+    if author:
+        result["author"] = author
+    return result
+
+
 async def fetch_page_meta(url: str) -> dict[str, str]:
     """Быстрый обход страницы РАДИ МЕТАДАННЫХ (httpx, без браузера): описание,
     автор/канал и дата публикации.
@@ -532,19 +598,26 @@ async def fetch_page_meta(url: str) -> dict[str, str]:
     Для YouTube/TikTok дополнительно выкапывает стартовый JSON (``ownerChannelName``,
     ``uploadDate``, ``@nickname``): на этих сайтах нет читаемого текста для
     trafilatura, но meta-теги и JSON дают имя канала и суть видео — это важно
-    для источников поиска с короткими заголовками. Для YouTube первым делом
-    дёргается oEmbed (параллельно с загрузкой HTML): заголовок и канал из него
-    надёжнее regex по consent-странице, regex остаётся фоллбэком. При любом
-    сбое возвращает ``{}`` (или лишь данные oEmbed): метаданные строго
-    best-effort и поиск не роняют."""
+    для источников поиска с короткими заголовками. Для YouTube и TikTok первым
+    делом дёргается быстрый oEmbed-эндпоинт (параллельно с загрузкой HTML):
+    YouTube отдаёт оттуда точный title и канал (в т.ч. для /shorts/<ID> —
+    ссылка конвертируется в watch?v=<ID>), TikTok — описание ролика, теги и
+    автора; regex по HTML остаётся фоллбэком. При любом сбое возвращает ``{}``
+    (или лишь данные oEmbed): метаданные строго best-effort и поиск не роняют."""
     url = str(url or "").strip()
     if not url:
         return {}
     input_host = (urlparse(url).netloc or "").lower()
     is_youtube = "youtube.com" in input_host or "youtu.be" in input_host
+    is_tiktok = "tiktok.com" in input_host
     # oEmbed планируем отдельной задачей ДО загрузки HTML — оба запроса идут
     # параллельно, и медленная страница не задерживает заголовок/канал.
-    oembed_task = asyncio.ensure_future(_fetch_youtube_oembed(url)) if is_youtube else None
+    if is_youtube:
+        oembed_task: asyncio.Future | None = asyncio.ensure_future(_fetch_youtube_oembed(url))
+    elif is_tiktok:
+        oembed_task = asyncio.ensure_future(_fetch_tiktok_oembed(url))
+    else:
+        oembed_task = None
     try:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(8.0, connect=4.0),
@@ -587,6 +660,9 @@ async def fetch_page_meta(url: str) -> dict[str, str]:
                     published = match.group(1).strip()[:40]
                     break
     elif "tiktok.com" in host:
+        # Автор: meta author → оEmbed author_name → @nickname из URL/HTML.
+        if not author:
+            author = str(oembed.get("author") or "")
         if not author:
             match = _TIKTOK_USER_RE.search(str(response.url)) or _TIKTOK_USER_RE.search(html)
             if match:
@@ -597,6 +673,14 @@ async def fetch_page_meta(url: str) -> dict[str, str]:
         result["publishedDate"] = published[:40]
     if oembed.get("title"):
         result["title"] = str(oembed["title"])[:200]
+    if "tiktok.com" in host:
+        # WAF не пускает httpx к HTML ролика — подпись из оEmbed (title) и есть
+        # описание видео; если в описании нет хэштегов — дописываем теги.
+        if not result.get("description") and oembed.get("description"):
+            result["description"] = str(oembed["description"])[:600]
+        tags = str(oembed.get("tags") or "")
+        if tags and result.get("description") and "#" not in result["description"]:
+            result["description"] = (result["description"] + " " + tags)[:600]
     return result
 
 
