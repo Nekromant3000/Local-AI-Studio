@@ -13,9 +13,12 @@ URL-парсером (``url_context``: httpx + trafilatura + кэш ``data/url_c
 найденному (правило «Детектив»/Follow the Lead: если найдена главная канала/
 профиля автора, а не конкретный ролик/пост — раунды 2–3 ведут след автора по
 нику и кросс-платформам) и, при противоречиях, третий раунд (бюджет контекста
-~6-7k токенов). После Раунда 1, если найдена страница YouTube-канала, но не
-тематическое видео, свежая лента канала (последние видео/Shorts) подтягивается
-в контекст раунда уточнения (провайдер ``youtube_channel_feed``). При отборе
+~6-7k токенов). В конце обработки результатов КАЖДОГО раунда (и в однопроходном
+режиме Авто/Always тоже), если среди ссылок найдена страница YouTube-канала, а
+прямого ролика с ключевыми словами вопроса ещё нет, подтягивается свежая лента
+канала (последние видео/Shorts, провайдер ``youtube_channel_feed``). Если
+oEmbed подтвердил точное совпадение заголовка ленты с вопросом — Deep
+Research сразу завершает цикл раундов и переходит к генерации ответа. При отборе
 URLs раундов уточнения прямые ссылки на конкретные
 видео/посты (``/watch?v=``, ``/shorts/``, ``/video/``, ``/status/``, ``/posts/``)
 ставятся выше главных страниц каналов/профилей (``/@…``, ``/channel/…``), и с
@@ -1302,14 +1305,21 @@ SEARCH_DEEP_FOLLOWUP_SOURCES = 5
 # прямых видеоссылок после дедупликации и приоритизации.
 DEEP_VIDEO_QUERY_LIMIT = 3
 DEEP_VIDEO_TOTAL_LIMIT = 5
-# Свежая лента канала (Follow the Lead для YouTube): если после Раунда 1 среди
-# источников есть страница канала (/ @nick, /channel/…), но нет тематического
-# видео — тянем последние видео/Shorts канала (fetch_youtube_channel_feed),
-# совпавшие с вопросом элементы обогащаем oEmbed (до SEARCH_DEEP_OEMBED_CAP).
+# Свежая лента канала (Follow the Lead для YouTube): в конце обработки
+# результатов каждого раунда (и в однопроходном Авто/Always), если среди
+# источников есть страница канала (/ @nick, /channel/…), но нет прямого
+# тематического видео — тянем последние видео/Shorts канала
+# (fetch_youtube_channel_feed), совпавшие с вопросом элементы обогащаем
+# oEmbed (до SEARCH_DEEP_OEMBED_CAP). Точное совпадение заголовка с
+# ключевыми сущностями вопроса, подтверждённое oEmbed, досрочно завершает
+# цикл раундов Deep Research (early exit).
 SEARCH_DEEP_CHANNEL_FEED_LIMIT = 30
 SEARCH_DEEP_CHANNEL_FEED_TIMEOUT = 30.0
 SEARCH_DEEP_OEMBED_CAP = 6
 SEARCH_DEEP_OEMBED_TIMEOUT = 8.0
+# Минимум пересечений заголовка элемента ленты со словами вопроса для
+# «точного совпадения» (early exit): не меньше половины округлённо вверх.
+SEARCH_DEEP_FEED_EXACT_MIN_HITS = 2
 
 
 async def _deep_videos_category_results(
@@ -1405,14 +1415,33 @@ def _topic_video_terms(question: str) -> set[str]:
     return terms
 
 
-def _find_channel_in_sources(sources: list[dict[str, Any]]) -> str:
-    """Первый корень YouTube-канала среди источников (по приоритету списка)
-    или "" — если канала в выдаче нет."""
+def _feed_title_matches_question(title: str, terms: set[str]) -> bool:
+    """Точное совпадение заголовка элемента ленты с ключевыми сущностями вопроса?
+
+    Заголовок должен покрыть не меньше половины (округлённо вверх) значимых
+    слов вопроса, но минимум ``SEARCH_DEEP_FEED_EXACT_MIN_HITS`` слов — одно
+    случайное совпадение (например, только ник канала) точным не считается."""
+    if not terms:
+        return False
+    overlap = terms & _query_terms(title)
+    needed = min(
+        len(terms),
+        max(SEARCH_DEEP_FEED_EXACT_MIN_HITS, (len(terms) + 1) // 2),
+    )
+    return len(overlap) >= needed
+
+
+def _youtube_channel_roots(sources: list[dict[str, Any]]) -> list[str]:
+    """Все корни YouTube-каналов среди источников (в порядке списка,
+    дедуп по корню) — хук обхода канала перебирает их по убыванию приоритета."""
+    roots: list[str] = []
+    seen: set[str] = set()
     for source in sources:
         root = _youtube_channel_root(str(source.get("url") or ""))
-        if root:
-            return root
-    return ""
+        if root and root not in seen:
+            seen.add(root)
+            roots.append(root)
+    return roots
 
 
 def _has_direct_topic_video(
@@ -1439,23 +1468,25 @@ def _has_direct_topic_video(
     return False
 
 
-async def _channel_feed_sources(
-    sources: list[dict[str, Any]], question: str
-) -> list[dict[str, Any]]:
-    """Свежие видео/Shorts YouTube-канала как источники Deep Research (раунд 2).
+async def _fetch_channel_feed(
+    root: str, sources: list[dict[str, Any]], question: str
+) -> tuple[list[dict[str, Any]], bool]:
+    """Свежие видео/Shorts конкретного YouTube-канала как источники Deep Research.
 
-    Вызывается после Раунда 1, когда в источниках есть канал, но нет прямого
-    тематического видео: «заглядываем внутрь» канала через
-    ``fetch_youtube_channel_feed`` и превращаем элементы ленты в источники
-    вида ``{title, url, domain, snippet, tokens, provider}``. Элементы, чей
-    заголовок пересекается с вопросом, обогащаются oEmbed (точный title +
-    автор-канал) и идут первыми; остальные — компактным списком после них.
-    При любом сбое — ``[]`` (лента best-effort, поиск не ломает)."""
+    Строительный блок хука конца раунда ``channel_feed_hook``: тянет ленту
+    ``fetch_youtube_channel_feed`` по корню канала ``root`` и превращает
+    элементы в источники вида ``{title, url, domain, snippet, tokens,
+    provider}``. Элементы, чей заголовок пересекается с вопросом,
+    обогащаются oEmbed (точный title + автор-канал) и идут первыми; остальные
+    — компактным списком после них.
+
+    Возвращает ``(feed_sources, exact_hit)``: ``exact_hit`` — среди элементов
+    ленты есть ролик/Short с точным совпадением заголовка с ключевыми
+    сущностями вопроса, подтверждённым oEmbed: целевой ролик найден, цикл
+    раундов Deep Research можно досрочно завершить. При любом сбое —
+    ``([], False)`` (лента best-effort, поиск не ломает)."""
     from .services import searxng_crawl
 
-    root = _find_channel_in_sources(sources)
-    if not root:
-        return []
     try:
         items = await asyncio.wait_for(
             searxng_crawl.fetch_youtube_channel_feed(
@@ -1465,9 +1496,9 @@ async def _channel_feed_sources(
         )
     except Exception as exc:  # noqa: BLE001 — лента best-effort
         logger.debug("Channel feed %s не удался: %s", root, exc)
-        return []
+        return [], False
     if not items:
-        return []
+        return [], False
 
     terms = _topic_video_terms(question)
     known_urls = {str(source.get("url") or "") for source in sources}
@@ -1507,7 +1538,7 @@ async def _channel_feed_sources(
         except Exception:  # noqa: BLE001 — oEmbed best-effort
             oembed_results = {}
 
-    channel_name = ""
+    exact_hit = False
     feed_sources: list[dict[str, Any]] = []
     for item in matched + rest:
         url = str(item.get("url") or "")
@@ -1518,9 +1549,12 @@ async def _channel_feed_sources(
         title = _clean_title(str(meta.get("title") or item.get("title") or ""))
         if not title:
             continue
+        # Точное совпадение с вопросом, подтверждённое oEmbed: целевой ролик
+        # уже в ленте канала — досрочный выход из цикла раундов Deep Research.
+        oembed_title = str(meta.get("title") or "").strip()
+        if not exact_hit and oembed_title and _feed_title_matches_question(oembed_title, terms):
+            exact_hit = True
         author = str(meta.get("author") or item.get("channel") or "").strip()
-        if author:
-            channel_name = channel_name or author[:120]
         kind = str(item.get("type") or "Video")
         # Компактный сниппет: тип + канал + заголовок — модель видит, что это
         # свежая лента канала, и может сопоставить заголовок с темой вопроса.
@@ -1539,10 +1573,54 @@ async def _channel_feed_sources(
         feed_sources.append(source)
     if feed_sources:
         logger.info(
-            "Deep Research: лента канала %s дала %d свежих элементов",
+            "Поиск: лента канала %s дала %d свежих элементов%s",
             root, len(feed_sources),
+            " (точное совпадение с вопросом, oEmbed подтвердил)" if exact_hit else "",
         )
-    return feed_sources
+    return feed_sources, exact_hit
+
+
+async def channel_feed_hook(
+    sources: list[dict[str, Any]],
+    question: str,
+    *,
+    tried_roots: set[str] | None = None,
+    budget_tokens: int = SEARCH_DEEP_BUDGET_TOKENS,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Хук конца раунда (Follow the Lead): «зайти внутрь» найденного YouTube-канала.
+
+    Вызывается в конце обработки результатов каждого раунда — в Deep Research
+    для всех раундов 1–N и в однопроходном режиме Авто/Always. Если среди
+    ссылок раунда обнаружена страница канала YouTube (``/@nick``,
+    ``/channel/…``), а прямого ролика с ключевыми словами вопроса ещё не
+    найдено — тянет свежие видео/Shorts канала через
+    ``fetch_youtube_channel_feed`` (каждый канал пробуем один раз за поиск —
+    ``tried_roots``) и добавляет элементы ленты в источники в бюджете
+    ``budget_tokens``.
+
+    Возвращает ``(sources, exact_hit)``: обновлённый список источников (без
+    изменений, если хук не сработал) и ``exact_hit`` — oEmbed подтвердил
+    ролик/Short с точным совпадением заголовка с ключевыми сущностями вопроса.
+    В Deep Research ``exact_hit`` завершает цикл раундов досрочно: целевой
+    ролик уже найден, лишний раунд поисковых запросов не тратим."""
+    if _has_direct_topic_video(sources, question):
+        return sources, False  # прямой ролик с ключевыми словами уже найден
+    tried = tried_roots if tried_roots is not None else set()
+    root = next(
+        (
+            candidate
+            for candidate in _youtube_channel_roots(sources)
+            if candidate not in tried
+        ),
+        "",
+    )
+    if not root:
+        return sources, False
+    tried.add(root)  # в следующих раундах тот же канал не трогаем повторно
+    feed_sources, exact_hit = await _fetch_channel_feed(root, sources, question)
+    if not feed_sources:
+        return sources, exact_hit
+    return fit_sources_to_budget(sources + feed_sources, budget_tokens), exact_hit
 
 
 async def _video_items_to_sources(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1600,10 +1678,13 @@ async def deep_research_events(
     ``/video/``, ``/status/``, ``/posts/``) ставятся выше главных страниц
     каналов/профилей; для видео-тем параллельно с обычным поиском опрашивается
     SearXNG в категории ``videos`` (прямые ссылки на ролики TikTok / YouTube
-    Shorts). После Раунда 1, если среди источников есть страница YouTube-канала
-    (``/@nick``, ``/channel/…``), но нет тематического видео, свежая лента
-    канала (последние видео/Shorts) подтягивается и становится источниками
-    Раунда 2 (совпавшие по теме — с oEmbed-заголовками). После Раунда 2 —
+    Shorts). В конце обработки результатов каждого раунда, если среди источников
+    есть страница YouTube-канала (``/@nick``, ``/channel/…``), но нет прямого
+    тематического видео, свежая лента канала (последние видео/Shorts)
+    подтягивается и становится источниками следующего раунда (совпавшие по
+    теме — с oEmbed-заголовками). Если oEmbed подтвердил точное совпадение
+    заголовка ленты с вопросом — цикл раундов завершается досрочно (early
+    exit) и переходим сразу к генерации ответа. После Раунда 2 —
     обязательный ``decision``-шаг: текст решения
     («перехожу к ответу» / «запускаю Раунд 3») и мысли модели после прочтения
     страниц. Раунд 3 — только если модель сообщила о прямых противоречиях или
@@ -1620,6 +1701,16 @@ async def deep_research_events(
     diagnostics = _new_diagnostics()
     sources = await gather_search_context(
         question, round1, settings=settings, max_sources=MAX_SOURCES + 1, diagnostics=diagnostics
+    )
+    # Конец обработки результатов Раунда 1 (Follow the Lead): если среди ссылок
+    # есть страница канала (/ @nick, /channel/…), но прямого тематического
+    # видео ещё нет — заходим «внутрь» канала и тянем его свежие видео/Shorts.
+    # Точное совпадение, подтверждённое oEmbed, сразу пропустит цикл раундов
+    # (early exit). Своего события не эмиттим: новые источники видны в counts
+    # события раунда и в финальном done (фронт не меняется).
+    channel_roots_tried: set[str] = set()
+    sources, exact_hit = await channel_feed_hook(
+        sources, question, tried_roots=channel_roots_tried
     )
     yield {
         "type": "round",
@@ -1645,17 +1736,6 @@ async def deep_research_events(
         }
         return
 
-    # Follow the Lead (YouTube): если Раунд 1 нашёл страницу канала
-    # (/@nick, /channel/…), но НЕ тематическое видео — заходим «внутрь»
-    # канала и тянем его свежие видео/Shorts, чтобы Раунд 2 видел реальный
-    # контент канала, а не только главную. Своего события не эмиттим: новые
-    # источники видны в Раунде 2 и в финальном done (фронт не меняется).
-    channel_sources = await _channel_feed_sources(sources, question)
-    if channel_sources:
-        sources = fit_sources_to_budget(
-            sources + channel_sources, SEARCH_DEEP_BUDGET_TOKENS
-        )
-
     need_more = True  # раунд 2 выполняется всегда
     contradictions = False
     reason = ""
@@ -1664,6 +1744,10 @@ async def deep_research_events(
     # (запросы, reason, thought) — не зовём модель дважды на один и тот же анализ.
     pending: tuple[list[str], str, str] | None = None
     for round_no in range(2, SEARCH_DEEP_ROUNDS + 1):
+        if exact_hit:
+            # Лента канала уже дала целевой ролик (oEmbed подтвердил точное
+            # совпадение заголовка) — лишний раунд поисковых запросов не тратим.
+            break
         if round_no > 2 and not (need_more or contradictions):
             break
         if pending is not None:
@@ -1716,6 +1800,12 @@ async def deep_research_events(
         sources = fit_sources_to_budget(
             sources + new_sources, SEARCH_DEEP_BUDGET_TOKENS
         )
+        # Конец обработки результатов раунда: тот же хук канала (Follow the
+        # Lead). Точное совпадение из ленты (oEmbed подтвердил) прерывает цикл
+        # раундов досрочно — без post-раундового анализа и лишних запросов.
+        sources, exact_hit = await channel_feed_hook(
+            sources, question, tried_roots=channel_roots_tried
+        )
         # reason/thought — мысли модели МЕЖДУ раундами (планирование этого раунда).
         yield {
             "type": "round",
@@ -1727,6 +1817,8 @@ async def deep_research_events(
             "totalSources": len(sources),
             "diagnostics": round_diagnostics,
         }
+        if exact_hit:
+            break  # целевой ролик уже найден в ленте канала — раунды не нужны
         if round_no < SEARCH_DEEP_ROUNDS:
             # Анализ ПОСЛЕ раунда (модель уже прочитала страницы нового раунда):
             # обязательный отдельный шаг с решением — нужен ли следующий раунд.

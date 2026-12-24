@@ -1348,6 +1348,12 @@ async def iter_search_events(
     В ``deep`` если Раунд 1 вернул 0 результатов, раунды 2–3 не запускаются вовсе:
     искать дальше бессмысленно, сразу отдаём управление модели. Каждое событие
     несёт ``diagnostics`` — точную картину попыток и ошибок поиска.
+
+    Во всех режимах в конце обработки результатов раунда срабатывает хук
+    YouTube-канала (``search_service.channel_feed_hook``): если среди ссылок
+    есть страница канала, а прямого тематического видео нет — подтягиваются
+    свежие видео/Shorts канала; в ``deep`` точное совпадение (oEmbed
+    подтвердил) завершает цикл раундов досрочно.
     """
     if search_mode == "deep":
         queries: list[str] = []
@@ -1388,6 +1394,12 @@ async def iter_search_events(
         sources = await search_service.gather_search_context(
             question, queries, settings=settings, diagnostics=diagnostics
         )
+        # Конец обработки результатов раунда (Follow the Lead): если среди
+        # ссылок нашлась страница YouTube-канала, а прямого тематического
+        # ролика ещё нет — тянем свежие видео/Shorts канала дополнительными
+        # источниками (в однопроходном режиме Авто/Always точное совпадение
+        # лишь обогащает источники — раундов для досрочного выхода здесь нет).
+        sources, _ = await search_service.channel_feed_hook(sources, question)
         yield {
             "type": "round",
             "round": 1,
