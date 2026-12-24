@@ -28,9 +28,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -903,3 +905,396 @@ async def crawl4ai_fetch(url: str) -> dict[str, Any]:
             "status_code": None,
             "error": f"{crawl_error}; фоллбэк также не сработал: {exc}",
         }
+
+
+# ---------------------------------------------------------------------------
+# Свежая лента YouTube-канала (последние видео/Shorts) для Deep Research
+# ---------------------------------------------------------------------------
+
+# YouTube-хосты, которые принимаем как страницу канала (www/m/music равноценны).
+_YT_FEED_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com")
+# Сегмент пути канала: /@nick, /channel/ID, /c/name, /user/name, /handle/name.
+_YT_FEED_CHANNEL_RE = re.compile(
+    r"^/(?:@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+|handle/[^/]+)(?:/|$)"
+)
+# Обходимые вкладки контента канала: Shorts и видео.
+_YT_FEED_TABS = ("shorts", "videos")
+# 11-символьный id видео из ссылок любого формата (shorts/watch/embed/live…).
+_YT_VIDEO_ID_RE = re.compile(
+    r"(?:shorts/|watch\?v=|youtu\.be/|embed/|live/|v/)([A-Za-z0-9_-]{11})"
+)
+# Markdown-ссылки отрендеренной Crawl4AI страницы: [заголовок](/shorts/ID |
+# /watch?v=ID | абсолютный https-вариант).
+_YT_MD_LINK_RE = re.compile(
+    r"\[([^\]\n]{1,160})\]\("
+    r"(?:https?://(?:www\.|m\.)?youtube\.com)?"
+    r"(?:shorts/([A-Za-z0-9_-]{11})|watch\?v=([A-Za-z0-9_-]{11}))"
+    r"[^\s)]*\)"
+)
+# ytInitialData статической страницы канала: JSON-блок со всеми карточками
+# видео — самый лёгкий фоллбэк httpx (без браузера и без yt-dlp).
+_YT_INITIAL_DATA_RE = re.compile(
+    r"var\s+ytInitialData\s*=\s*(\{.*?\});\s*</script>", re.DOTALL
+)
+
+# Таймауты стратегий: yt-dlp flat-playlist обычно отвечает за 1–2 с, 20 с на
+# вкладку — уже зависание; рендеринг Crawl4AI — внутренний page_timeout 45 с;
+# httpx — 15 с.
+_YT_FEED_TAB_TIMEOUT = 20.0
+_YT_FEED_CRAWL_TIMEOUT = 60.0
+_YT_FEED_HTTPX_TIMEOUT = 15.0
+
+
+def _ytdlp_command() -> list[str] | None:
+    """Как запустить yt-dlp: PATH → yt-dlp.exe рядом с python → -m yt_dlp."""
+    exe = shutil.which("yt-dlp")
+    if exe:
+        return [exe]
+    candidate = os.path.join(os.path.dirname(sys.executable), "yt-dlp.exe")
+    if os.path.isfile(candidate):
+        return [candidate]
+    try:
+        import yt_dlp  # noqa: F401
+    except ImportError:
+        return None
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def _youtube_channel_root(channel_url: str) -> str:
+    """Канонический корень канала ``https://www.youtube.com/<сегмент>``
+    (``/@nick``, ``/channel/ID``, ``/c/…``, ``/user/…``, ``/handle/…``).
+    Хвостовые вкладки (``/videos``, ``/shorts``, ``/streams``, ``/featured``)
+    и query отбрасываются. Пустая строка — URL не является страницей канала
+    (голый ``youtube.com``, watch-ссылка, чужой сайт)."""
+    text = str(channel_url or "").strip()
+    if not text:
+        return ""
+    candidate = text if "//" in text else f"https://{text}"
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return ""
+    host = (parsed.netloc or "").lower().partition(":")[0]
+    if host not in _YT_FEED_HOSTS:
+        return ""
+    match = _YT_FEED_CHANNEL_RE.match(parsed.path or "")
+    if not match:
+        return ""
+    return f"https://www.youtube.com/{match.group(0).strip('/')}"
+
+
+def _flat_playlist_entries_sync(root: str, tab: str, limit: int) -> list[dict[str, Any]]:
+    """``yt-dlp --flat-playlist --dump-json`` по вкладке канала → нормализованные
+    элементы ``{title, url, type, channel}``. Синхронный subprocess.run:
+    вызывающая сторона оборачивает в ``asyncio.to_thread``. Без браузера:
+    чистый JSON за 1–2 с. Нет yt-dlp / сбой / ненулевой код возврата — ``[]``."""
+    cmd = _ytdlp_command()
+    if not cmd:
+        return []
+    cmd += [
+        "--flat-playlist",
+        "--dump-json",
+        "--no-warnings",
+        "--playlist-end",
+        str(limit),
+        f"{root}/{tab}",
+    ]
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": _YT_FEED_TAB_TIMEOUT,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        result = subprocess.run(cmd, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        logger.debug("yt-dlp %s/%s не запустился или завис по таймауту", root, tab)
+        return []
+    if result.returncode != 0:
+        logger.debug("yt-dlp %s/%s: код возврата %d", root, tab, result.returncode)
+        return []
+    items: list[dict[str, Any]] = []
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        video_id = str(payload.get("id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            id_match = _YT_VIDEO_ID_RE.search(str(payload.get("url") or ""))
+            video_id = id_match.group(1) if id_match else ""
+        if not video_id:
+            continue
+        duration = payload.get("duration")
+        # Shorts-вкладка всегда даёт Short; во вкладке видео — короткое видео
+        # (≤90 с) тоже считаем Short (лента Shorts дублируется там реже).
+        is_short = tab == "shorts" or (
+            isinstance(duration, (int, float))
+            and not isinstance(duration, bool)
+            and duration <= 90
+        )
+        channel = _unescape_meta(
+            str(payload.get("playlist_channel") or payload.get("playlist_uploader_id") or "")
+        )[:120]
+        title = _unescape_meta(str(payload.get("title") or ""))[:160]
+        items.append(
+            {
+                "title": title or video_id,
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "type": "Short" if is_short else "Video",
+                "channel": channel,
+            }
+        )
+    return items
+
+
+async def _crawl4ai_tab_items(root: str, tab: str, limit: int) -> list[dict[str, Any]]:
+    """Crawl4AI рендерит вкладку канала → из markdown выковыриваем ссылки
+    ``/shorts/ID`` и ``/watch?v=ID`` с заголовками (``[заголовок](href)``).
+    Приоритет заголовка — текст анкор-ссылки; при пустом — id видео."""
+    try:
+        page = await crawl4ai_fetch(f"{root}/{tab}")
+    except Exception as exc:  # noqa: BLE001 — best-effort извлечение
+        logger.debug("Crawl4AI %s/%s: %s", root, tab, exc.__class__.__name__)
+        return []
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for match in _YT_MD_LINK_RE.finditer(str(page.get("markdown") or "")):
+        video_id = match.group(2) or match.group(3)
+        if not video_id or video_id in seen:
+            continue
+        seen.add(video_id)
+        title = _unescape_meta(match.group(1))[:160]
+        items.append(
+            {
+                "title": title or video_id,
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "type": "Short" if match.group(2) else "Video",
+                "channel": str(page.get("author") or "")[:120],
+            }
+        )
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _initialdata_items(html: str, limit: int) -> list[dict[str, Any]]:
+    """Карточки видео из ``ytInitialData`` статического HTML (фоллбэк httpx
+    без браузера): ``shortsLockupViewModel`` — Shorts; ``lockupViewModel``
+    (новая разметка) и ``videoRenderer`` (старая) — видео."""
+    match = _YT_INITIAL_DATA_RE.search(html or "")
+    if not match:
+        return []
+    try:
+        data = json.loads(match.group(1))
+    except ValueError:
+        return []
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(video_id: str, title: str, is_short: bool) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) or video_id in seen:
+            return
+        if len(items) >= limit:
+            return
+        seen.add(video_id)
+        items.append(
+            {
+                "title": _unescape_meta(title)[:160] or video_id,
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "type": "Short" if is_short else "Video",
+                "channel": "",
+            }
+        )
+
+    def walk(node: Any) -> None:
+        if len(items) >= limit:
+            return
+        if isinstance(node, dict):
+            shorts = node.get("shortsLockupViewModel")
+            if isinstance(shorts, dict):
+                primary = (shorts.get("overlayMetadata") or {}).get("primaryText") or {}
+                endpoint = (
+                    ((shorts.get("onTap") or {}).get("innertubeCommand") or {}).get("reelWatchEndpoint")
+                ) or {}
+                add(
+                    str(endpoint.get("videoId") or ""),
+                    str(primary.get("content") or ""),
+                    True,
+                )
+            lockup = node.get("lockupViewModel")
+            if isinstance(lockup, dict):
+                endpoint = (
+                    ((lockup.get("onTap") or {}).get("innertubeCommand") or {}).get("watchEndpoint")
+                ) or {}
+                title_box = (
+                    (lockup.get("metadata") or {})
+                    .get("lockupMetadataViewModel", {})
+                    .get("title", {})
+                ) or {}
+                add(
+                    str(lockup.get("contentId") or endpoint.get("videoId") or ""),
+                    str(title_box.get("content") or ""),
+                    False,
+                )
+            renderer = node.get("videoRenderer")
+            if isinstance(renderer, dict):
+                runs = (renderer.get("title") or {}).get("runs") or []
+                add(
+                    str(renderer.get("videoId") or ""),
+                    "".join(str(run.get("text") or "") for run in runs),
+                    False,
+                )
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(data)
+    return items
+
+
+async def _httpx_tab_items(root: str, tab: str, limit: int) -> list[dict[str, Any]]:
+    """httpx + статический HTML: лёгкий фоллбэк, когда yt-dlp и Crawl4AI оба
+    не сработали. YouTube отдаёт ``ytInitialData`` голому httpx (без cookies
+    и JS-рендеринга)."""
+    headers = {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(_YT_FEED_HTTPX_TIMEOUT, connect=6.0),
+            follow_redirects=True,
+            headers=headers,
+        ) as client:
+            response = await client.get(f"{root}/{tab}")
+    except httpx.HTTPError:
+        logger.debug("httpx %s/%s не ответил", root, tab)
+        return []
+    if response.status_code >= 400:
+        return []
+    return _initialdata_items(response.text, limit)
+
+
+async def _yt_dlp_feed_batch(root: str, per_tab: int) -> list[list[dict[str, Any]]]:
+    """Стратегия 1: yt-dlp flat-playlist по вкладкам /shorts и /videos
+    ПАРАЛЛЕЛЬНО (asyncio.to_thread на каждую)."""
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            *(
+                asyncio.to_thread(_flat_playlist_entries_sync, root, tab, per_tab)
+                for tab in _YT_FEED_TABS
+            ),
+            return_exceptions=True,
+        ),
+        timeout=_YT_FEED_TAB_TIMEOUT + 5.0,
+    )
+    return [result for result in results if isinstance(result, list)]
+
+
+async def _crawl4ai_feed_batch(root: str, per_tab: int) -> list[list[dict[str, Any]]]:
+    """Стратегия 2: рендеринг обеих вкладок канала через Crawl4AI (параллельно)."""
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            *(_crawl4ai_tab_items(root, tab, per_tab) for tab in _YT_FEED_TABS),
+            return_exceptions=True,
+        ),
+        timeout=_YT_FEED_CRAWL_TIMEOUT,
+    )
+    return [result for result in results if isinstance(result, list)]
+
+
+async def _httpx_feed_batch(root: str, per_tab: int) -> list[list[dict[str, Any]]]:
+    """Стратегия 3: httpx + ytInitialData по обеим вкладкам (параллельно)."""
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            *(_httpx_tab_items(root, tab, per_tab) for tab in _YT_FEED_TABS),
+            return_exceptions=True,
+        ),
+        timeout=_YT_FEED_HTTPX_TIMEOUT + 5.0,
+    )
+    return [result for result in results if isinstance(result, list)]
+
+
+def _merge_feed_items(
+    batches: list[list[dict[str, Any]]], limit: int
+) -> list[dict[str, str]]:
+    """Склеивает батчи стратегий (Shorts-вкладка идёт первой): дедупликация
+    по URL и обрезка до limit элементов."""
+    merged: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for batch in batches:
+        for item in batch:
+            url = str(item.get("url") or "")
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            merged.append(item)
+            if len(merged) >= limit:
+                return merged
+    return merged
+
+
+async def fetch_youtube_channel_feed(channel_url: str, limit: int = 30) -> list[dict[str, str]]:
+    """Свежие видео и Shorts YouTube-канала — «зайти внутрь» канала для
+    Deep Research.
+
+    ``channel_url`` — любая ссылка на страницу канала (``/@nick``,
+    ``/channel/ID``, ``/c/…``, ``/user/…``, ``/handle/…``; хвостовые вкладки
+    ``/videos``, ``/shorts``, ``/streams`` допустимы). Стратегии обхода
+    (первая успешная побеждает):
+
+    1. ``yt-dlp --flat-playlist --dump-json`` по вкладкам ``/shorts`` и
+       ``/videos`` (параллельно) — чистый JSON за 1–2 с без браузера;
+    2. рендеринг обеих вкладок через Crawl4AI — ссылки с заголовками из
+       markdown;
+    3. httpx + ``ytInitialData`` из статического HTML (лёгкий фоллбэк).
+
+    Возвращает компактный список (Shorts первыми, дедуп по id видео, ≤ limit):
+    ``[{"title": …, "url": "https://www.youtube.com/watch?v=…",
+    "type": "Short" | "Video", "channel": …}, …]`` — по заголовкам модель
+    найдёт релевантный теме ролик, даже если тот ещё не проиндексирован
+    поисковиками. URL не канала (голый ``youtube.com``, watch-ссылка, чужой
+    сайт) или провал всех трёх стратегий — ``[]``: исключений не бросает."""
+    root = _youtube_channel_root(channel_url)
+    if not root:
+        logger.debug("YouTube channel feed: %s — не URL канала", channel_url)
+        return []
+    limit = max(5, min(int(limit or 30), 60))
+    per_tab = (limit + 1) // 2
+    for strategy in (_yt_dlp_feed_batch, _crawl4ai_feed_batch, _httpx_feed_batch):
+        try:
+            batches = await strategy(root, per_tab)
+        except Exception as exc:  # noqa: BLE001 — лента best-effort
+            logger.debug(
+                "YouTube channel feed %s: %s не сработала: %s",
+                root, strategy.__name__, exc,
+            )
+            batches = []
+        merged = _merge_feed_items(batches, limit)
+        if merged:
+            logger.info(
+                "YouTube channel feed %s: %d элементов (%s)",
+                root, len(merged), strategy.__name__,
+            )
+            return merged
+    logger.debug("YouTube channel feed %s: ничего не найдено", root)
+    return []
+
+
+async def fetch_youtube_video_oembed(url: str) -> dict[str, str]:
+    """Публичный YouTube oEmbed: ``{"title", "author"}`` для ссылки на видео/
+    Short. Тонкая обёртка над ``_fetch_youtube_oembed`` (канонический watch-
+    формат, таймаут 3 с, при сбое ``{}``) — для обогащения свежих элементов
+    ленты канала в Deep Research (точный заголовок + имя канала)."""
+    return await _fetch_youtube_oembed(url)

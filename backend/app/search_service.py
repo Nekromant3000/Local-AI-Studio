@@ -13,7 +13,10 @@ URL-парсером (``url_context``: httpx + trafilatura + кэш ``data/url_c
 найденному (правило «Детектив»/Follow the Lead: если найдена главная канала/
 профиля автора, а не конкретный ролик/пост — раунды 2–3 ведут след автора по
 нику и кросс-платформам) и, при противоречиях, третий раунд (бюджет контекста
-~6-7k токенов). При отборе URLs раундов уточнения прямые ссылки на конкретные
+~6-7k токенов). После Раунда 1, если найдена страница YouTube-канала, но не
+тематическое видео, свежая лента канала (последние видео/Shorts) подтягивается
+в контекст раунда уточнения (провайдер ``youtube_channel_feed``). При отборе
+URLs раундов уточнения прямые ссылки на конкретные
 видео/посты (``/watch?v=``, ``/shorts/``, ``/video/``, ``/status/``, ``/posts/``)
 ставятся выше главных страниц каналов/профилей (``/@…``, ``/channel/…``), и с
 раунда берётся до 4–5 лучших URL; для видео-тем уточняющие раунды параллельно
@@ -1179,6 +1182,10 @@ _FOLLOWUP_PROMPT = """Ты планируешь проверку фактов п
 — Если найден конкретный ролик/пост, но из фрагмента не ясна суть (двухсловный
   заголовок, пустое описание) — уточняющий запрос строй из точного названия +
   имени канала/автора + темы вопроса.
+— Если среди источников есть элементы со сниппетом «Свежий … канала …»
+  (свежая лента YouTube-канала — его последние видео/Shorts) — целевой ролик
+  мог уже быть среди них: выбирай подходящий по теме, а если его нет — строй
+  запрос из точного названия ближайшего и имени канала.
 
 Ответь СТРОГО одним JSON-объектом без пояснений и без markdown:
 {{"queries": ["уточняющий запрос 1"], "need_more": true или false, "contradictions": true или false, "reason": "1-2 коротких предложения: каких фактов не хватает и почему нужен новый раунд (или почему достаточно)"}}
@@ -1295,6 +1302,14 @@ SEARCH_DEEP_FOLLOWUP_SOURCES = 5
 # прямых видеоссылок после дедупликации и приоритизации.
 DEEP_VIDEO_QUERY_LIMIT = 3
 DEEP_VIDEO_TOTAL_LIMIT = 5
+# Свежая лента канала (Follow the Lead для YouTube): если после Раунда 1 среди
+# источников есть страница канала (/ @nick, /channel/…), но нет тематического
+# видео — тянем последние видео/Shorts канала (fetch_youtube_channel_feed),
+# совпавшие с вопросом элементы обогащаем oEmbed (до SEARCH_DEEP_OEMBED_CAP).
+SEARCH_DEEP_CHANNEL_FEED_LIMIT = 30
+SEARCH_DEEP_CHANNEL_FEED_TIMEOUT = 30.0
+SEARCH_DEEP_OEMBED_CAP = 6
+SEARCH_DEEP_OEMBED_TIMEOUT = 8.0
 
 
 async def _deep_videos_category_results(
@@ -1349,6 +1364,185 @@ async def _deep_videos_category_results(
         fresh.append(item)
     fresh.sort(key=lambda item: _link_priority(item["url"]), reverse=True)
     return fresh[:DEEP_VIDEO_TOTAL_LIMIT]
+
+
+# ---------------------------------------------------------------------------
+# Свежая лента YouTube-канала (Follow the Lead): «зайти внутрь» найденного канала
+# ---------------------------------------------------------------------------
+
+# Канонический корень YouTube-канала: /@nick, /channel/ID, /c/…, /user/…,
+# /handle/… (хвостовые вкладки /videos, /shorts, /streams отбрасываются).
+_YT_CHANNEL_ROOT_RE = re.compile(
+    r"^https://(?:www\.|m\.|music\.)?youtube\.com/"
+    r"(@[A-Za-z0-9._\-]+|channel/[A-Za-z0-9\-]+|c/[A-Za-z0-9._\-]+|"
+    r"user/[A-Za-z0-9._\-]+|handle/[A-Za-z0-9._\-]+)",
+    re.IGNORECASE,
+)
+
+
+def _youtube_channel_root(url: str) -> str:
+    """Канонический корень YouTube-канала из URL источника или "".
+
+    ``https://www.youtube.com/@xQc/videos`` → ``https://www.youtube.com/@xQc``;
+    watch/shorts-ссылки и не-YT URL → "" (лента канала им не нужна)."""
+    match = _YT_CHANNEL_ROOT_RE.match(str(url or "").strip())
+    if not match:
+        return ""
+    return f"https://www.youtube.com/{match.group(1)}"
+
+
+def _topic_video_terms(question: str) -> set[str]:
+    """Слова темы вопроса для сопоставления заголовков ленты канала с запросом
+    (без служебных слов, только значимые токены ≥3 символов)."""
+    terms = _query_terms(question)
+    # Служебные слова не участвуют в сопоставлении заголовков.
+    terms -= {
+        "найди", "поищи", "ищи", "посмотри", "проверь", "какой", "какая",
+        "какие", "когда", "где", "что", "как", "почему", "зачем", "это",
+        "эти", "для", "или", "the", "and", "for", "what", "when",
+        "where", "who", "why", "how",
+    }
+    return terms
+
+
+def _find_channel_in_sources(sources: list[dict[str, Any]]) -> str:
+    """Первый корень YouTube-канала среди источников (по приоритету списка)
+    или "" — если канала в выдаче нет."""
+    for source in sources:
+        root = _youtube_channel_root(str(source.get("url") or ""))
+        if root:
+            return root
+    return ""
+
+
+def _has_direct_topic_video(
+    sources: list[dict[str, Any]], question: str
+) -> bool:
+    """Есть ли среди источников ПРЯМАЯ ссылка на видео YouTube, чей заголовок
+    пересекается с словами вопроса? Тогда «залезать» в ленту канала не нужно:
+    целевой ролик уже найден поиском."""
+    terms = _topic_video_terms(question)
+    if not terms:
+        return False
+    for source in sources:
+        url = str(source.get("url") or "")
+        host = (urlparse(url).netloc or "").lower()
+        if "youtube.com" not in host and "youtu.be" not in host:
+            continue
+        parsed = urlparse(url)
+        haystack = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+        if not _DIRECT_LINK_RE.search(haystack):
+            continue
+        title_terms = _query_terms(f"{source.get('title') or ''} {haystack}")
+        if terms & title_terms:
+            return True
+    return False
+
+
+async def _channel_feed_sources(
+    sources: list[dict[str, Any]], question: str
+) -> list[dict[str, Any]]:
+    """Свежие видео/Shorts YouTube-канала как источники Deep Research (раунд 2).
+
+    Вызывается после Раунда 1, когда в источниках есть канал, но нет прямого
+    тематического видео: «заглядываем внутрь» канала через
+    ``fetch_youtube_channel_feed`` и превращаем элементы ленты в источники
+    вида ``{title, url, domain, snippet, tokens, provider}``. Элементы, чей
+    заголовок пересекается с вопросом, обогащаются oEmbed (точный title +
+    автор-канал) и идут первыми; остальные — компактным списком после них.
+    При любом сбое — ``[]`` (лента best-effort, поиск не ломает)."""
+    from .services import searxng_crawl
+
+    root = _find_channel_in_sources(sources)
+    if not root:
+        return []
+    try:
+        items = await asyncio.wait_for(
+            searxng_crawl.fetch_youtube_channel_feed(
+                root, limit=SEARCH_DEEP_CHANNEL_FEED_LIMIT
+            ),
+            timeout=SEARCH_DEEP_CHANNEL_FEED_TIMEOUT,
+        )
+    except Exception as exc:  # noqa: BLE001 — лента best-effort
+        logger.debug("Channel feed %s не удался: %s", root, exc)
+        return []
+    if not items:
+        return []
+
+    terms = _topic_video_terms(question)
+    known_urls = {str(source.get("url") or "") for source in sources}
+
+    def _matches(item: dict[str, Any]) -> int:
+        """Число пересечений заголовка элемента с словами вопроса (чем больше,
+        тем релевантнее — такие элементы идут наверх и получают oEmbed)."""
+        if not terms:
+            return 0
+        return len(terms & _query_terms(str(item.get("title") or "")))
+
+    # Совпавшие с темой — первыми (по убыванию пересечений), остальные — в
+    # исходном порядке ленты (Shorts уже идут первыми из fetch).
+    ranked = sorted(items, key=lambda item: -_matches(item))
+    matched = [item for item in ranked if _matches(item) > 0][:SEARCH_DEEP_OEMBED_CAP]
+    matched_urls = {str(item.get("url") or "") for item in matched}
+    rest = [item for item in items if str(item.get("url") or "") not in matched_urls]
+
+    # oEmbed только для совпавших (до 6 параллельно, ~8 с): точный заголовок
+    # и имя канала. Остальные элементы идут с заголовком из ленты как есть.
+    oembed_results: dict[str, dict[str, str]] = {}
+    if matched:
+        try:
+            metas = await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        searxng_crawl.fetch_youtube_video_oembed(str(item.get("url") or ""))
+                        for item in matched
+                    ),
+                    return_exceptions=True,
+                ),
+                timeout=SEARCH_DEEP_OEMBED_TIMEOUT,
+            )
+            for item, meta in zip(matched, metas):
+                if isinstance(meta, dict) and meta:
+                    oembed_results[str(item.get("url") or "")] = meta
+        except Exception:  # noqa: BLE001 — oEmbed best-effort
+            oembed_results = {}
+
+    channel_name = ""
+    feed_sources: list[dict[str, Any]] = []
+    for item in matched + rest:
+        url = str(item.get("url") or "")
+        if not url or url in known_urls:
+            continue
+        known_urls.add(url)
+        meta = oembed_results.get(url, {})
+        title = _clean_title(str(meta.get("title") or item.get("title") or ""))
+        if not title:
+            continue
+        author = str(meta.get("author") or item.get("channel") or "").strip()
+        if author:
+            channel_name = channel_name or author[:120]
+        kind = str(item.get("type") or "Video")
+        # Компактный сниппет: тип + канал + заголовок — модель видит, что это
+        # свежая лента канала, и может сопоставить заголовок с темой вопроса.
+        snippet = f"Свежий {kind} канала{f' «{author}»' if author else ''}: {title}"
+        snippet = _trim_to_tokens(snippet, min(120, SEARCH_DEEP_SHORT_SNIPPET_TOKENS))
+        source: dict[str, Any] = {
+            "title": title,
+            "url": url,
+            "domain": urlparse(url).netloc,
+            "snippet": snippet,
+            "tokens": count_tokens(snippet),
+            "provider": "youtube_channel_feed",
+        }
+        if author:
+            source["author"] = author[:120]
+        feed_sources.append(source)
+    if feed_sources:
+        logger.info(
+            "Deep Research: лента канала %s дала %d свежих элементов",
+            root, len(feed_sources),
+        )
+    return feed_sources
 
 
 async def _video_items_to_sources(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1406,7 +1600,11 @@ async def deep_research_events(
     ``/video/``, ``/status/``, ``/posts/``) ставятся выше главных страниц
     каналов/профилей; для видео-тем параллельно с обычным поиском опрашивается
     SearXNG в категории ``videos`` (прямые ссылки на ролики TikTok / YouTube
-    Shorts). После Раунда 2 — обязательный ``decision``-шаг: текст решения
+    Shorts). После Раунда 1, если среди источников есть страница YouTube-канала
+    (``/@nick``, ``/channel/…``), но нет тематического видео, свежая лента
+    канала (последние видео/Shorts) подтягивается и становится источниками
+    Раунда 2 (совпавшие по теме — с oEmbed-заголовками). После Раунда 2 —
+    обязательный ``decision``-шаг: текст решения
     («перехожу к ответу» / «запускаю Раунд 3») и мысли модели после прочтения
     страниц. Раунд 3 — только если модель сообщила о прямых противоречиях или
     отсутствии ключевых фактов. Суммарный бюджет выдержек —
@@ -1446,6 +1644,17 @@ async def deep_research_events(
             "diagnostics": diagnostics,
         }
         return
+
+    # Follow the Lead (YouTube): если Раунд 1 нашёл страницу канала
+    # (/@nick, /channel/…), но НЕ тематическое видео — заходим «внутрь»
+    # канала и тянем его свежие видео/Shorts, чтобы Раунд 2 видел реальный
+    # контент канала, а не только главную. Своего события не эмиттим: новые
+    # источники видны в Раунде 2 и в финальном done (фронт не меняется).
+    channel_sources = await _channel_feed_sources(sources, question)
+    if channel_sources:
+        sources = fit_sources_to_budget(
+            sources + channel_sources, SEARCH_DEEP_BUDGET_TOKENS
+        )
 
     need_more = True  # раунд 2 выполняется всегда
     contradictions = False
