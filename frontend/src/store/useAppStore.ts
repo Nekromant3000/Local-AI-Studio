@@ -78,6 +78,10 @@ interface AppState {
   activeId: string | null;
   doc: ChatDocument | null;
   settings: AppSettings;
+  /** Глобальные настройки загружены с бэкенда (bootstrap): до этого момента
+   *  settings — дефолты, и авто-синхронизации (выбор модели по каталогу)
+   *  молчать: иначе каждый F5 давал бы ложный тост «модель переключена». */
+  settingsLoaded: boolean;
   loadingChats: boolean;
   loadingDoc: boolean;
   error: string | null;
@@ -283,6 +287,7 @@ const defaultSettings: AppSettings = {
   searxngUrl: "",
   hasApiKey: false,
   responseVerbosity: "concise",
+  cleanRussian: true,
 };
 
 const THINKING_LEVEL_VALUES: ThinkingLevel[] = ["NONE", "LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"];
@@ -405,6 +410,7 @@ function localSettingsFor(doc: ChatDocument | null, settings: AppSettings): Loca
         : settings.searchEnabled ?? false,
     searchMode: local?.searchMode ?? settings.searchMode ?? "auto",
     responseVerbosity: local?.responseVerbosity ?? settings.responseVerbosity ?? "concise",
+    cleanRussian: local?.cleanRussian ?? settings.cleanRussian ?? true,
   };
 }
 
@@ -464,6 +470,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
   activeId: null,
   doc: null,
   settings: defaultSettings,
+  settingsLoaded: false,
   loadingChats: false,
   loadingDoc: false,
   error: null,
@@ -602,6 +609,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       ]);
       set({
         settings: settingsResponse.settings,
+        settingsLoaded: true,
         chatDir: settingsResponse.chatDir,
         chats: chatList.chats,
         folder: chatList.folder,

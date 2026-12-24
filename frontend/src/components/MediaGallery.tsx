@@ -12,6 +12,18 @@ function domainOf(url: string): string {
   }
 }
 
+// SearXNG местами отдаёт мусорные заголовок/автор («url», «video», «link») —
+// под видео-превью такое смотреться хуже домена. Считаем такие значения
+// пустыми: фолбэк — чистый домен (никогда сырой URL и никогда буквальный
+// «url»).
+const GARBAGE_LABELS = new Set(["url", "video", "link", "http", "https", "web"]);
+
+function cleanLabel(value?: string | null): string {
+  const text = String(value ?? "").trim();
+  if (!text || GARBAGE_LABELS.has(text.toLowerCase())) return "";
+  return text;
+}
+
 /** Длительность видео: SearXNG отдаёт секунды («4254.0», «655») либо «mm:ss».
  *  Число-секунды форматируем в H:MM:SS / MM:SS (4254.0 → «1:10:54»,
  *  655 → «10:55»); строку «м:сс/ч:мм:сс» оставляем как есть. */
@@ -48,12 +60,17 @@ function imageTarget(card: SearchMediaCard): string {
 function VideoCard({ card }: { card: SearchMediaCard }) {
   const thumb = cardThumb(card);
   const durationText = formatDuration(card.duration);
+  // Заголовок/автор: мусор («url») и пустота → чистый домен; сырой URL в
+  // подписи не показываем (он остаётся в href и тултипе).
+  const fallbackLabel = domainOf(card.url);
+  const titleText = cleanLabel(card.title) || fallbackLabel;
+  const authorText = cleanLabel(card.author) || fallbackLabel;
   return (
     <a
       href={card.url}
       target="_blank"
       rel="noreferrer noopener"
-      title={card.title || card.url}
+      title={cleanLabel(card.title) || card.url}
       className="group flex w-44 flex-none flex-col overflow-hidden rounded-lg border border-white/[0.08] bg-white/[0.02] transition-colors hover:border-sky-300/30 hover:bg-sky-400/[0.06]"
     >
       <div className="relative h-24 w-full flex-none overflow-hidden bg-[#0a1120]">
@@ -77,10 +94,10 @@ function VideoCard({ card }: { card: SearchMediaCard }) {
       </div>
       <div className="flex min-w-0 flex-col gap-0.5 px-2 py-1.5">
         <span className="line-clamp-2 text-[10.5px] leading-snug text-ink-200">
-          {card.title || card.url}
+          {titleText}
         </span>
         <span className="truncate text-[9.5px] text-ink-500">
-          {card.author || domainOf(card.url)}
+          {authorText}
           {card.publishedDate ? ` · ${card.publishedDate}` : ""}
         </span>
       </div>
@@ -95,7 +112,7 @@ function ImageCard({ card }: { card: SearchMediaCard }) {
       href={imageTarget(card)}
       target="_blank"
       rel="noreferrer noopener"
-      title={card.title || card.url}
+      title={cleanLabel(card.title) || card.url}
       className="group flex w-36 flex-none flex-col overflow-hidden rounded-lg border border-white/[0.08] bg-white/[0.02] transition-colors hover:border-sky-300/30 hover:bg-sky-400/[0.06]"
     >
       <div className="h-24 w-full flex-none overflow-hidden bg-[#0a1120]">
@@ -109,7 +126,7 @@ function ImageCard({ card }: { card: SearchMediaCard }) {
       </div>
       <div className="px-2 py-1.5">
         <span className="block truncate text-[10px] text-ink-300">
-          {card.title || domainOf(card.url)}
+          {cleanLabel(card.title) || domainOf(card.url)}
         </span>
       </div>
     </a>

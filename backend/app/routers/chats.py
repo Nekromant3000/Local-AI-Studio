@@ -125,6 +125,9 @@ class LocalApiSettings(BaseModel):
     # Плотность ответа: concise («по делу», по умолчанию) | brief («1–3 фразы»)
     # | detailed («Подробно»). Хранится в runSettings.localApi JSON чата.
     responseVerbosity: str = DEFAULT_VERBOSITY
+    # «Чистый русский» (по умолчанию включён): системная директива бэкенда —
+    # без CJK-иероглифов и случайных англицизмов в русских ответах.
+    cleanRussian: bool = True
 
 
 class SteerBody(BaseModel):
@@ -306,6 +309,7 @@ def _merged_settings(raw: dict[str, Any], body: GenerateBody | None = None) -> L
         "responseVerbosity": str(
             global_settings.get("responseVerbosity") or DEFAULT_VERBOSITY
         ),
+        "cleanRussian": bool(global_settings.get("cleanRussian", True)),
     }
     run_settings = raw.get("runSettings") if isinstance(raw.get("runSettings"), dict) else {}
     local = run_settings.get("localApi") if isinstance(run_settings.get("localApi"), dict) else {}
@@ -747,6 +751,7 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                 chat_id=chat_id,
                 debug=context_debug,
                 verbosity=settings.responseVerbosity,
+                clean_russian=settings.cleanRussian,
             )
         )
     except LLMError as exc:
@@ -2390,6 +2395,7 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
                 chat_id=chat_id,
                 debug={},
                 verbosity=settings.responseVerbosity,
+                clean_russian=settings.cleanRussian,
             )
         )
         messages.append({"role": "user", "content": text})

@@ -158,6 +158,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "searchEnabled": False,
     "searchMode": DEFAULT_SEARCH_MODE,
     "responseVerbosity": "concise",
+    # «Чистый русский» (по умолчанию включён): системная директива против
+    # CJK-иероглифов и случайных англицизмов в русских ответах (llm.py).
+    "cleanRussian": True,
     "chatDir": str(DEFAULT_CHAT_DIR),
     # Сетевой доступ (Tailscale / LAN): хост биндинга и PIN для внешних клиентов.
     "networkAccessEnabled": True,

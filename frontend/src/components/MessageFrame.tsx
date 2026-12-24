@@ -43,10 +43,21 @@ interface MessageFrameProps {
 
 function domainOf(url: string): string {
   try {
-    return new URL(url).hostname;
+    // Чистый домен без ведущего «www.» (единый вид с MediaGallery).
+    return new URL(url).hostname.replace(/^www\./, "");
   } catch {
     return url;
   }
+}
+
+// Мусорные значения SearXNG («url», «video», «link») считаем пустыми: под
+// источником показываем заголовок/автор либо чистый домен, но не сырой URL.
+const GARBAGE_LABELS = new Set(["url", "video", "link", "http", "https", "web"]);
+
+function cleanLabel(value?: string | null): string {
+  const text = String(value ?? "").trim();
+  if (!text || GARBAGE_LABELS.has(text.toLowerCase())) return "";
+  return text;
 }
 
 /** Источники/запросы/медиа из GAS-совместимого groundingMetadata (работает и для архивных GAS-чатов). */
@@ -478,10 +489,10 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
                     </span>
                     <span className="min-w-0 flex-1 overflow-hidden">
                       <span className="block truncate text-[11px] text-ink-200">
-                        {source.title || domainOf(source.url)}
+                        {cleanLabel(source.title) || domainOf(source.url)}
                       </span>
                       <span className="block truncate text-[9.5px] text-ink-500">
-                        {source.author || source.domain || domainOf(source.url)}
+                        {cleanLabel(source.author) || cleanLabel(source.domain) || domainOf(source.url)}
                         {source.publishedDate ? ` · ${source.publishedDate}` : ""}
                       </span>
                     </span>

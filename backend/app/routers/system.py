@@ -105,6 +105,7 @@ class SettingsUpdate(BaseModel):
     searchEnabled: bool | None = None
     searchMode: str | None = None
     responseVerbosity: str | None = None
+    cleanRussian: bool | None = None
     searchProvider: str | None = None
     searxngUrl: str | None = None
     braveApiKey: str | None = None
@@ -194,10 +195,11 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
         if clear_flag:
             current[key] = ""
 
-    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext", "searchEnabled", "searchMode", "responseVerbosity", "searchProvider", "searxngUrl"):
+    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext", "searchEnabled", "searchMode", "responseVerbosity", "cleanRussian", "searchProvider", "searxngUrl"):
         if key in changed and changed[key] is not None:
             current[key] = changed[key]
 
+    current["cleanRussian"] = bool(current.get("cleanRussian", True))
     current["thinkingLevel"] = normalize_thinking_level(current.get("thinkingLevel"))
     current["responseVerbosity"] = normalize_verbosity(current.get("responseVerbosity"))
     current["reasoningMode"] = current["thinkingLevel"] != "NONE"
@@ -1187,6 +1189,130 @@ def _basalt_expected_served_ids(model_id: str) -> list[str]:
     return expected
 
 
+def _basalt_config_entry(model_id: str) -> tuple[Path, dict[str, Any]] | None:
+    """(путь конфига, запись модели) из basalt*.json по id модели: id
+    сравнивается case-insensitive с alias и со stem файла из поля "model"."""
+    folded = model_id.casefold()
+    for config_path in _basalt_config_files():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(models, list):
+            continue
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            alias = str(entry.get("alias") or "").strip()
+            stem = Path(str(entry.get("model") or "")).stem
+            if folded == alias.casefold() or (stem and folded == stem.casefold()):
+                return config_path, entry
+    return None
+
+
+# «--config basalt_config.json» внутри start_basalt*.bat: имя конфига после
+# флага (до конца строки или кавычки).
+_BASALT_CONFIG_ARG_RE = re.compile(r"--config\s+([^\s\"]+)")
+
+
+def _basalt_launcher_for_config(config_path: Path) -> Path | None:
+    """Лаунчер start_basalt*.bat, поднимающий указанный конфиг: аргумент
+    --config внутри батника сравнивается с именем конфига case-insensitive.
+    None — если батника с такой ссылкой нет."""
+    if not BASALT_DIR.is_dir():
+        return None
+    target = config_path.name.casefold()
+    for launcher in sorted(BASALT_DIR.glob("start_basalt*.bat")):
+        try:
+            text = launcher.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        match = _BASALT_CONFIG_ARG_RE.search(text)
+        if match and Path(match.group(1)).name.casefold() == target:
+            return launcher
+    return None
+
+
+def _basalt_derive_config_and_launcher(
+    model_id: str, base_url: str
+) -> tuple[Path, Path] | None:
+    """Для stem файла models/*.basalt, на который не ссылается ни один
+    конфиг, выводит пару basalt_<stem>.json + start_basalt_<stem>.bat:
+    тюнинг копируется из первой записи модели первого найденного конфига
+    (без model/alias), alias = stem, версия — из конфига-источника, порт —
+    из baseUrl или 8080. Существующие файлы НЕ перезаписываются; None —
+    если stem не найден в models/ или не откуда брать тюнинг. Производный
+    конфиг попадает в _basalt_config_files() (глоб basalt*.json), поэтому
+    последующие сканы каталога видят его как обычную запись (alias = stem)."""
+    folded = model_id.casefold()
+    stem = ""
+    models_dir = BASALT_DIR / "models"
+    if models_dir.is_dir():
+        for model_file in sorted(models_dir.glob("*.basalt")):
+            if (
+                model_file.stem.casefold() == folded
+                or model_file.name.casefold() == folded
+            ):
+                stem = model_file.stem
+                break
+    if not stem:
+        return None
+    tuning: dict[str, Any] = {}
+    version: Any = 2
+    for config_path in _basalt_config_files():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("version") is not None:
+            version = data["version"]
+        models = data.get("models")
+        if isinstance(models, list):
+            for entry in models:
+                if isinstance(entry, dict):
+                    tuning = {
+                        key: value
+                        for key, value in entry.items()
+                        if key not in ("model", "alias")
+                    }
+                    break
+        if tuning:
+            break
+    if not tuning:
+        return None
+    config_path = BASALT_DIR / f"basalt_{stem}.json"
+    launcher_path = BASALT_DIR / f"start_basalt_{stem}.bat"
+    if not config_path.exists():
+        config_data: dict[str, Any] = {
+            "version": version,
+            "models": [{"model": f"models/{stem}.basalt", "alias": stem, **tuning}],
+            "server": {"port": _url_port(base_url) or 8080},
+        }
+        config_path.write_text(
+            json.dumps(config_data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    if not launcher_path.exists():
+        title = re.sub(r"[^A-Za-z0-9._-]", "-", stem)
+        launcher_path.write_text(
+            "\r\n".join(
+                (
+                    "@echo off",
+                    f"title Basalt Server - {title}",
+                    f"cd /d {BASALT_DIR}",
+                    f".\\bin\\basalt.exe serve --config {config_path.name}",
+                )
+            )
+            + "\r\n",
+            encoding="ascii",
+            errors="replace",
+        )
+    return config_path, launcher_path
+
+
 def _strata_app_settings() -> dict[str, Any]:
     """Содержимое app-settings.json (%LOCALAPPDATA%\\Strata): data_dir
     (хранилище моделей) и installs (директории установок Strata). Пустой
@@ -1535,11 +1661,16 @@ async def _lmstudio_load_model(base_url: str, model_id: str) -> dict[str, Any]:
 
 
 async def _basalt_load_model(base_url: str, model_id: str) -> dict[str, Any]:
-    """Загрузка модели в Basalt: добиваем старый basalt.exe (освобождаем VRAM
-    и порт 8080), запускаем подходящий лаунчер в новом окне консоли
+    """Загрузка модели в Basalt: находим лаунчер, добиваем старый basalt.exe
+    (освобождаем VRAM и порт), запускаем лаунчер в новом окне консоли и ждём
+    модель в /v1/models до 240 секунд — 34-гиговую модель Basalt грузит
+    несколько минут. Выбор лаунчера: 1) конфиг basalt*.json, ссылающийся на
+    модель (alias или stem *.basalt) → его start_basalt*.bat (аргумент
+    --config); 2) для неописанного конфигами файла models/*.basalt — выводим
+    пару basalt_<stem>.json + start_basalt_<stem>.bat; 3) страховка по имени
     (uncensored/Abliterated → start_basalt_uncensored.bat, иначе
-    start_basalt.bat) и ждём модель в /v1/models до 240 секунд — 34-гиговую
-    модель Basalt грузит несколько минут."""
+    start_basalt.bat). Лаунчер ищем ДО остановки движка: при отсутствии
+    лаунчера рабочий сервер не трогаем."""
     # Сверяемся с каталогом Basalt (alias в конфигах или models/*.basalt):
     # не убивать работающий движок ради неизвестного id.
     disk_ids = {
@@ -1550,18 +1681,26 @@ async def _basalt_load_model(base_url: str, model_id: str) -> dict[str, Any]:
         raise HTTPException(
             400, f"Модель {model_id} не найдена в каталоге Basalt ({BASALT_DIR})"
         )
+    folded = model_id.casefold()
+    entry = await run_in_threadpool(_basalt_config_entry, model_id)
+    script: Path | None = None
+    if entry is not None:
+        script = await run_in_threadpool(_basalt_launcher_for_config, entry[0])
+    if script is None:
+        derived = await run_in_threadpool(
+            _basalt_derive_config_and_launcher, model_id, base_url
+        )
+        if derived is not None:
+            script = derived[1]
+    if script is None and ("uncensored" in folded or "ablated" in folded):
+        script = BASALT_DIR / "start_basalt_uncensored.bat"
+    if script is None:
+        script = BASALT_DIR / "start_basalt.bat"
+    if not script.is_file():
+        raise LLMError(f"Не найден лаунчер Basalt: {script}", 500)
     stopped_previous = await run_in_threadpool(
         _engine_stop_sequence, "basalt.exe", "", 10.0
     )
-    folded = model_id.casefold()
-    script_name = (
-        "start_basalt_uncensored.bat"
-        if ("uncensored" in folded or "ablated" in folded)
-        else "start_basalt.bat"
-    )
-    script = BASALT_DIR / script_name
-    if not script.is_file():
-        raise LLMError(f"Не найден лаунчер Basalt: {script}", 500)
     _spawn_engine_console(str(script))
     loaded = await _wait_model_in_v1_models(
         base_url, _basalt_expected_served_ids(model_id), 240.0

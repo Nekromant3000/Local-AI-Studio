@@ -33,19 +33,33 @@ const CODE_SPAN_RE = /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)/g;
 /**
  * Превращает ссылки вида [1], [2] в markdown-ссылки cite:N — их рисует
  * кастомный компонент `a` кликабельными бейджами (Шаг 5.2, Grounding UI).
+ * `[N](` НЕ трогаем: это готовая markdown-ссылка вида [3](https://...) — её
+ * перехватывает компонент `a` (числовой текст → бейдж с тултипом источника).
  */
 function linkifyCitations(text: string, maxIndex: number): string {
   return text
     .split(CODE_SPAN_RE)
     .map((part, index) => {
       if (index % 2 === 1) return part;
-      return part.replace(/\[(\d{1,2})\]/g, (match, digits: string) => {
+      return part.replace(/\[(\d{1,2})\](?!\()/g, (match, digits: string) => {
         const n = Number(digits);
         if (n < 1 || n > maxIndex) return match;
         return `[\\[${digits}\\]](cite:${digits})`;
       });
     })
     .join("");
+}
+
+/** Номер сноски из текста ссылки: «3», «[3]» или «\[3\]» → 3; иначе null.
+ *  Нужно для markdown-ссылок [3](https://...), которые модель пишет сама. */
+function citationLinkNumber(text: string): number | null {
+  const normalized = text
+    .trim()
+    .replace(/\\\[/g, "[")
+    .replace(/\\\]/g, "]");
+  const match = /^\[?(\d{1,2})\]?$/.exec(normalized);
+  if (!match) return null;
+  return Number(match[1]);
 }
 
 export interface CitationSource {
@@ -60,7 +74,8 @@ export interface CitationSource {
 
 function domainOf(url: string): string {
   try {
-    return new URL(url).hostname;
+    // Чистый домен без ведущего «www.» (единый вид с MediaGallery/MessageFrame).
+    return new URL(url).hostname.replace(/^www\./, "");
   } catch {
     return url;
   }
@@ -224,6 +239,18 @@ function buildComponents(citations: CitationSource[], idPrefix: string): Compone
         const source = citations[n - 1];
         return (
           <CitationBadge href={href} n={n} source={source} idPrefix={idPrefix}>
+            {children}
+          </CitationBadge>
+        );
+      }
+      // Сноски, которые модель оформила как markdown-ссылку [3](https://...):
+      // числовой текст в диапазоне источников → тот же бейдж с ховер-тултипом
+      // (клик ведёт к плашке «Источники»). Обычные ссылки с цифрами
+      // («2024», [10] при 3 источниках и т.п.) не трогаем.
+      const n = citationLinkNumber(nodeText(children));
+      if (n !== null && n >= 1 && n <= citations.length) {
+        return (
+          <CitationBadge href={href ?? ""} n={n} idPrefix={idPrefix} source={citations[n - 1]}>
             {children}
           </CitationBadge>
         );

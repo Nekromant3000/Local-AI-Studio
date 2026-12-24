@@ -197,6 +197,32 @@ def build_verbosity_directive(verbosity: str) -> str:
     return VERBOSITY_DIRECTIVES.get(normalize_verbosity(verbosity), "")
 
 
+# ---------------------------------------------------------------------------
+# «Чистый русский» (тумблер в «Параметры генерации», по умолчанию включён):
+# директива системного промпта против китайских иероглифов и случайных
+# английских слов внутри русских предложений. Флаг хранится в настройках
+# (cleanRussian) и в runSettings.localApi JSON чата.
+# ---------------------------------------------------------------------------
+
+CLEAN_RUSSIAN_DIRECTIVE = (
+    "Отвечай строго на грамотном русском языке. Категорически запрещено "
+    "вставлять китайские иероглифы (CJK), а также случайные английские "
+    "глаголы, наречия и обычные слова внутрь русских предложений (например, "
+    "вместо «не understands» пиши «не поддерживает», вместо «перед download» "
+    "— «перед скачиванием»). Устоявшиеся англоязычные технические термины "
+    "при первом упоминании пиши на русском и приводи английский оригинал в "
+    "скобках — например: «послойная выгрузка (layer offloading)», "
+    "«контекстное окно (context window)». Чистую латиницу без перевода "
+    "используй только для точных имён файлов, моделей, команд, CLI-флагов и "
+    "программного кода."
+)
+
+
+def build_clean_russian_directive(enabled: bool) -> str:
+    """Системная директива «Чистый русский» (выключено — пустая строка)."""
+    return CLEAN_RUSSIAN_DIRECTIVE if enabled else ""
+
+
 # Модели, которые заведомо не для чата, скрываем из списка выбора (эндпоинт
 # /v1/models у LM Studio отдаёт и embedding-модели): эмбеддинги, транскрипция
 # речи (whisper), синтез (tts), ранжирование (rerank), vision-проекция mmproj.
@@ -683,6 +709,7 @@ def build_messages(
     chat_id: str | None = None,
     debug: dict[str, Any] | None = None,
     verbosity: str = DEFAULT_VERBOSITY,
+    clean_russian: bool = True,
 ) -> list[dict[str, Any]]:
     chunks = raw.get("chunkedPrompt", {}).get("chunks", [])
     system = raw.get("systemInstruction", {})
@@ -1002,16 +1029,27 @@ def build_messages(
         messages.insert(0, {"role": "system", "content": system_text.strip()})
     reminder = inject_depth_reminder(messages, system_text, thinking_level, native_xhigh)
 
-    # Плотность ответа: директиваverbosity уходит системным сообщением сразу
-    # после основного системного промпта (только в памяти запроса).
-    verb_directive = build_verbosity_directive(verbosity)
-    if verb_directive:
+    # Системные директивы стиля: плотность ответа (verbosity) и «Чистый
+    # русский» уходят системным сообщением сразу после основного системного
+    # промпта (только в памяти запроса).
+    directives = [
+        directive
+        for directive in (
+            build_verbosity_directive(verbosity),
+            build_clean_russian_directive(clean_russian),
+        )
+        if directive
+    ]
+    if directives:
+        directive_text = "\n\n".join(directives)
         if messages and messages[0].get("role") == "system":
             first_content = messages[0].get("content")
             if isinstance(first_content, str):
-                messages[0]["content"] = f"{first_content}\n\n{verb_directive}"
+                messages[0]["content"] = f"{first_content}\n\n{directive_text}"
+            else:
+                messages.insert(0, {"role": "system", "content": directive_text})
         else:
-            messages.insert(0, {"role": "system", "content": verb_directive})
+            messages.insert(0, {"role": "system", "content": directive_text})
 
     if debug is not None:
         url_text = "\n\n".join(text for text in url_block_texts if text)

@@ -386,6 +386,9 @@ export interface LocalApiSettings {
   searchEnabled: boolean;
   searchMode: SearchMode;
   responseVerbosity: ResponseVerbosity;
+  /** «Чистый русский» (по умолчанию true): системная директива бэкенда —
+   *  без CJK-иероглифов и случайных англицизмов в русских ответах. */
+  cleanRussian: boolean;
 }
 
 export interface AppSettings extends LocalApiSettings {

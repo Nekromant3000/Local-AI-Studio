@@ -10,6 +10,7 @@ import {
   Globe,
   Info,
   KeyRound,
+  Languages,
   Link2,
   Loader2,
   Lock,
@@ -106,6 +107,13 @@ const BUILTIN_PRESETS: EnginePreset[] = [
 // Пользовательские пресеты движков живут в localStorage (не в data/settings.json:
 // это чисто UI-удобство, бэкенд о них ничего не знает).
 const ENGINE_PRESETS_STORAGE_KEY = "las-engine-presets";
+
+// Тост авто-переключения модели показывается НЕ более одного раза на страницу:
+// модульный флаг переживает закрытие/открытие панели (перемонтирование
+// RightPanel), но сбрасывается на F5. После первого авто-переключения id
+// модели сразу пишется в настройки/чат — на следующий F5 расхождения уже нет
+// и тост не появляется вовсе.
+let autoSwitchToastShown = false;
 
 // Правки встроенных пресетов (команда запуска / команда остановки / имя
 // процесса) храним как overrides поверх BUILTIN_PRESETS — исходный список
@@ -462,6 +470,7 @@ function friendlyDeviceName(device: DeviceRecord): string {
 
 export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const doc = useAppStore((state) => state.doc);
+  const settingsLoaded = useAppStore((state) => state.settingsLoaded);
   const tokenStats = useAppStore((state) => state.tokenStats);
   const tokenLoading = useAppStore((state) => state.tokenLoading);
   const refreshTokens = useAppStore((state) => state.refreshTokens);
@@ -1191,23 +1200,67 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   // другой модели) — переключаемся на первую доступную: в приоритете модели,
   // уже загруженные в память (loaded=true), иначе — первая из каталога (в
   // сводном каталоге «в памяти» идут первыми). Ручной ввод ID не трогаем.
+  //
+  // Защита от «тост на каждом F5»:
+  //  * до загрузки настроек (settingsLoaded=false) молчим — settings ещё
+  //    дефолтные (model=""), и «автовыбор» сработал бы на пустом движении;
+  //  * пустая текущая модель — тихий выбор без тоста (это не «предыдущая
+  //    недоступна», а первый запуск);
+  //  * совпадение без учёта регистра — тихая нормализация id (пишем точный
+  //    id каталога в настройки/чат), без тоста;
+  //  * реальное расхождение — тост не более одного раза на страницу
+  //    (модульный флаг autoSwitchToastShown), и новый id сразу персистится
+  //    через updateLocalApi (чат + глобальные настройки).
   const syncModelSelectionWithCatalog = (items: CatalogModel[]) => {
-    if (modelManual || !items.length) return;
+    if (!settingsLoaded || modelManual || !items.length) return;
     const current = settings.model.trim();
-    if (current && items.some((item) => item.id === current)) return;
+    const persist = (modelId: string) => {
+      setModelDraft(modelId);
+      // doc ещё не загружен (окно F5): updateChat — no-op, но updateLocalApi
+      // всё равно пишет глобальные настройки; после загрузки чата расхождение
+      // локального localApi.model пересинхронизируется эффектом по doc?.id.
+      updateLocalApi({ model: modelId });
+    };
+    if (!current) {
+      const preferred = items.find((item) => item.loaded) ?? items[0];
+      if (preferred) persist(preferred.id);
+      return;
+    }
+    if (items.some((item) => item.id === current)) return;
+    const sameIgnoreCase = items.find(
+      (item) => item.id.toLowerCase() === current.toLowerCase(),
+    );
+    if (sameIgnoreCase) {
+      persist(sameIgnoreCase.id);
+      return;
+    }
     const preferred = items.find((item) => item.loaded) ?? items[0];
     if (!preferred || preferred.id === current) return;
-    setModelDraft(preferred.id);
-    updateLocalApi({ model: preferred.id });
-    setNotice(`Модель переключена на ${preferred.id} (предыдущая недоступна у этого движка)`);
+    persist(preferred.id);
+    if (!autoSwitchToastShown) {
+      autoSwitchToastShown = true;
+      setNotice(`Модель переключена на ${preferred.id} (предыдущая недоступна у этого движка)`);
+    }
   };
 
   // Каталог перезагружается при смене Base URL / управляемого пресета и после
-  // операций Load/Unload и старта/остановки движка (см. хендлеры ниже).
+  // операций Load/Unload и старта/остановки движка (см. хендлеры ниже). До
+  // загрузки настроек (F5)baseUrl — дефолтный LM Studio, запрос преждевременен.
   useEffect(() => {
+    if (!settingsLoaded) return;
     void refreshCatalog();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.baseUrl, controlEnginePreset?.id]);
+  }, [settingsLoaded, settings.baseUrl, controlEnginePreset?.id]);
+
+  // После загрузки чата локальный localApi.model чата перекрывает глобальный
+  // (устаревший id из сохранённой сессии): пересинхронизируем выбор с уже
+  // полученным каталогом — иначе до первого ручного обновления панели виден
+  // «пропавший» выбор, а тост прыгает при каждом F5.
+  useEffect(() => {
+    if (!settingsLoaded || !catalog?.length) return;
+    syncModelSelectionWithCatalog(catalog);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc?.id, settingsLoaded, catalog]);
 
   // Опции селекта модели: каталог (память+диск), fallback — store.models
   // (только загруженные, loaded=true).
@@ -2389,6 +2442,31 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 ))}
               </div>
             </div>
+
+            {/* «Чистый русский»: системная директива против CJK-иероглифов и
+                случайных англицизмов в русских ответах (по умолчанию вкл.). */}
+            <label
+              className="flex cursor-pointer items-start gap-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-2.5 transition-colors hover:border-white/[0.14]"
+              title="Директива системного промпта: грамотный русский без китайских иероглифов и случайных английских слов; технические термины — с переводом и оригиналом в скобках."
+            >
+              <input
+                type="checkbox"
+                className="mt-0.5 h-3.5 w-3.5 flex-none accent-accent-400"
+                checked={settings.cleanRussian}
+                onChange={(event) => updateLocalApi({ cleanRussian: event.target.checked })}
+              />
+              <span className="min-w-0">
+                <span className="flex items-center gap-1.5 text-[11px] font-medium text-ink-100">
+                  <Languages size={12} className="text-emerald-300" />
+                  Чистый русский
+                </span>
+                <span className="mt-0.5 block text-[9.5px] leading-relaxed text-ink-500">
+                  Без китайских иероглифов и случайных английских слов внутри
+                  русских предложений; термины — с переводом и оригиналом в
+                  скобках. Имена файлов, команд и кода не трогаются.
+                </span>
+              </span>
+            </label>
 
             {temperatureLocked ? (
               <div className="flex items-center gap-2 rounded-lg border border-violet-300/15 bg-violet-400/[0.04] px-2.5 py-2 text-[9.5px] text-violet-200/80">
