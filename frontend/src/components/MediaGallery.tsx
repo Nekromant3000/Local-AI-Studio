@@ -138,10 +138,14 @@ function ImageCard({ card }: { card: SearchMediaCard }) {
  * Горизонтальная прокручиваемая полоса: сначала видео (превью, заголовок,
  * канал/дата, длительность), затем картинки (превью → оригинал в новой
  * вкладке). Пустой media рендерится в null.
+ *
+ * Карточки БЕЗ реального превью (нет thumbnail/images и не извлекается
+ * video_id YouTube) в галерею не берём: серый квадрат с иконкой глобуса
+ * выглядит сломанным, лучше вообще не показывать.
  */
 export default function MediaGallery({ media }: { media?: SearchMedia | null }) {
-  const videos = media?.videos ?? [];
-  const images = media?.images ?? [];
+  const videos = (media?.videos ?? []).filter((card) => Boolean(cardThumb(card)));
+  const images = (media?.images ?? []).filter((card) => Boolean(cardThumb(card)));
   if (!videos.length && !images.length) return null;
   return (
     <div className="mb-2 flex gap-2 overflow-x-auto pb-1">

@@ -328,7 +328,12 @@ def rehydrate_chat(
     if not isinstance(incoming, dict):
         raise AttachmentError("Чат должен быть JSON-объектом")
     chat = copy.deepcopy(incoming)
-    chunks = chat.get("chunkedPrompt", {}).get("chunks")
+    chunked_prompt = chat.get("chunkedPrompt")
+    if not isinstance(chunked_prompt, dict):
+        # Клиент может прислать явный null (инкогнито-чат до первого фрейма):
+        # это те же 400, что и отсутствие chunks.
+        raise AttachmentError("chunkedPrompt.chunks должен быть массивом")
+    chunks = chunked_prompt.get("chunks")
     if not isinstance(chunks, list):
         raise AttachmentError("chunkedPrompt.chunks должен быть массивом")
 

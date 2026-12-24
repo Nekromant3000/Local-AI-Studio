@@ -60,6 +60,7 @@ from ..llm import (
     build_grounding_metadata,
     build_local_memory_block,
     build_messages,
+    clean_generated_title,
     fallback_title,
     generate_chat_title,
     generate_thread_answer,
@@ -374,37 +375,78 @@ class PersistChatBody(BaseModel):
     snapshot: dict[str, Any] | None = None
 
 
+_PERSIST_TITLE_MAX = 45
+
+
+def _first_user_text(chat: dict[str, Any]) -> str:
+    """Первое непустое пользовательское сообщение чата (без thought/steer)."""
+    chunked = chat.get("chunkedPrompt")
+    if not isinstance(chunked, dict):
+        return ""
+    chunks = chunked.get("chunks")
+    if not isinstance(chunks, list):
+        return ""
+    for chunk in chunks:
+        if not isinstance(chunk, dict) or chunk.get("role") != "user":
+            continue
+        if chunk.get("isThought") or chunk.get("isSteer"):
+            continue
+        text = str(chunk.get("text") or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _short_persist_title(text: str) -> str:
+    """Запасное название: первые ~45 символов сообщения, обрез по границе слов."""
+    cleaned = re.sub(r"```.*?```", " ", str(text or ""), flags=re.DOTALL)
+    cleaned = re.sub(r"[#*_>`~\[\]()!|]+", " ", cleaned)
+    cleaned = re.sub(r"https?://\S+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > _PERSIST_TITLE_MAX:
+        cut = cleaned[:_PERSIST_TITLE_MAX]
+        space = cut.rfind(" ")
+        if space >= 15:
+            cut = cut[:space]
+        cleaned = cut.rstrip(" ,;:!?.—–-")
+    return clean_generated_title(cleaned)
+
+
 @router.post("/persist", status_code=201)
 async def persist_temporary_chat(payload: PersistChatBody) -> dict[str, Any]:
     """Шаг 4: «💾 Сохранить в чаты» — запись временного инкогнито-чата в основную БД.
 
-    Одним запросом: создаёт файл обычного чата (заголовок из payload.title, либо
-    из первого пользовательского сообщения, либо «Инкогнито-чат»), записывает всю
-    переписку (сообщения, thinking, источники/медиа, вложения), переносит мету
-    рабочей папки с эфемерного id и кладёт инлайн-снапшот инспектора на диск.
+    Одним запросом: создаёт файл обычного чата (заголовок: явный payload.title,
+    иначе авто-название как у обычных чатов — модель по первому сообщению, при
+    неудаче первые ~45 символов сообщения; «Инкогнито-чат» только если
+    пользовательского текста нет вообще), записывает всю переписку
+    (сообщения, thinking, источники/медиа, вложения), переносит мету рабочей
+    папки с эфемерного id и кладёт инлайн-снапшот инспектора на диск.
     Возвращает сохранённый документ — фронт плавно переводит временный чат
     в обычный."""
 
+    title = str(payload.title or "").strip()
+    first_user_text = _first_user_text(payload.chat)
+    if not title and first_user_text:
+        # Тот же механизм авто-названия, что в generate(): сначала модель
+        # (настройки чата → глобальные), при любом сбое — обрез первого сообщения.
+        settings = _merged_settings(payload.chat)
+        if settings.model.strip():
+            try:
+                title = await generate_chat_title(
+                    base_url=settings.baseUrl,
+                    api_key=str(load_settings().get("apiKey") or ""),
+                    model=settings.model,
+                    user_text=first_user_text,
+                )
+            except Exception:
+                # Название не должно ронять сохранение переписки.
+                title = ""
+        title = title or _short_persist_title(first_user_text)
+    if not title:
+        title = "Инкогнито-чат"
+
     def _persist() -> dict[str, Any]:
-        title = str(payload.title or "").strip()
-        if not title:
-            chunked = (
-                payload.chat.get("chunkedPrompt")
-                if isinstance(payload.chat.get("chunkedPrompt"), dict)
-                else {}
-            )
-            chunks = chunked.get("chunks") if isinstance(chunked.get("chunks"), list) else []
-            for chunk in chunks:
-                if not isinstance(chunk, dict) or chunk.get("role") != "user":
-                    continue
-                if chunk.get("isThought") or chunk.get("isSteer"):
-                    continue
-                text = str(chunk.get("text") or "").strip()
-                if text:
-                    title = text
-                    break
-        if not title:
-            title = "Инкогнито-чат"
         # create_chat ОБЯЗАТЕЛЬНО до save_document: resolve_path требует
         # существующего файла чата.
         doc = gas_store.create_chat(title, load_settings())

@@ -34,6 +34,7 @@ from .utils import (
     chat_id_encode,
     natural_key,
     safe_title,
+    sha1_hex,
     utc_now_iso,
 )
 
@@ -319,26 +320,40 @@ def create_chat(
     return get_document(chat_id)
 
 
+def _backup_folder_name(chat_id: str) -> str:
+    """Короткое и безопасное имя папки бэкапа.
+
+    chat_id — это base64 от названия чата, поэтому длинные названия (целое
+    первое сообщение) раздувают путь до `data\\backups\\<id>` и на Windows
+    упираемся в лимит 260 символов (WinError 123). Обрезаем и добавляем хеш,
+    чтобы имена оставались уникальными.
+    """
+    if len(chat_id) <= 100:
+        return chat_id
+    return f"{chat_id[:80]}_{sha1_hex(chat_id)[:12]}"
+
+
 def _backup(path: Path, chat_id: str) -> None:
     try:
         raw = path.read_bytes()
     except OSError:
         return
-    folder = BACKUP_DIR / chat_id
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = BACKUP_DIR / _backup_folder_name(chat_id)
     stamp = utc_now_iso().replace(":", "-").replace(".", "-")
     target = folder / f"{stamp}.json.gz"
     try:
+        folder.mkdir(parents=True, exist_ok=True)
         with gzip.open(target, "wb", compresslevel=6) as handle:
             handle.write(raw)
-    except OSError:
-        return
-    try:
-        backups = sorted(folder.glob("*.json.gz"), key=lambda item: item.name, reverse=True)
+        backups = sorted(
+            folder.glob("*.json.gz"), key=lambda item: item.name, reverse=True
+        )
         for old in backups[24:]:
             old.unlink(missing_ok=True)
     except OSError:
-        pass
+        # Бэкап — best-effort: нехватка места, длинные пути и т.п. не должны
+        # ронять сохранение чата в 500.
+        return
 
 
 def save_document(chat_id: str, incoming_chat: dict[str, Any]) -> dict[str, Any]:
