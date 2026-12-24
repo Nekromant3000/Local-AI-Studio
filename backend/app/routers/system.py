@@ -106,6 +106,7 @@ class SettingsUpdate(BaseModel):
     searchMode: str | None = None
     responseVerbosity: str | None = None
     cleanRussian: bool | None = None
+    diagnosticMode: bool | None = None
     searchProvider: str | None = None
     searxngUrl: str | None = None
     braveApiKey: str | None = None
@@ -195,11 +196,12 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
         if clear_flag:
             current[key] = ""
 
-    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext", "searchEnabled", "searchMode", "responseVerbosity", "cleanRussian", "searchProvider", "searxngUrl"):
+    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext", "searchEnabled", "searchMode", "responseVerbosity", "cleanRussian", "diagnosticMode", "searchProvider", "searxngUrl"):
         if key in changed and changed[key] is not None:
             current[key] = changed[key]
 
     current["cleanRussian"] = bool(current.get("cleanRussian", True))
+    current["diagnosticMode"] = bool(current.get("diagnosticMode", False))
     current["thinkingLevel"] = normalize_thinking_level(current.get("thinkingLevel"))
     current["responseVerbosity"] = normalize_verbosity(current.get("responseVerbosity"))
     current["reasoningMode"] = current["thinkingLevel"] != "NONE"

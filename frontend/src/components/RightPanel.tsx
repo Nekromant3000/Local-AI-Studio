@@ -29,6 +29,7 @@ import {
   Send,
   Sparkles,
   Square,
+  Stethoscope,
   Terminal,
   Trash2,
   Upload,
@@ -2464,6 +2465,34 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                   Без китайских иероглифов и случайных английских слов внутри
                   русских предложений; термины — с переводом и оригиналом в
                   скобках. Имена файлов, команд и кода не трогаются.
+                </span>
+              </span>
+            </label>
+
+            {/* «Режим Диагноста»: директива — при описании проблемы/ошибки без
+                ключевых вводных (логи, конфиг, версии, железо) модель сначала
+                задаёт точные диагностические вопросы, а не выдаёт простыню
+                советов. По умолчанию выключен: при включённом Веб-поиске
+                диагностика и так входит в выдержки поиска. */}
+            <label
+              className="flex cursor-pointer items-start gap-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-2.5 transition-colors hover:border-white/[0.14]"
+              title="Директива системного промпта: если описана проблема/баг/ошибка, но нет ключевых вводных (логи, конфиг, версии, железо, контекст) — вместо длинных советов наугад модель назовёт 2–3 гипотезы и задаст 3–4 точных диагностических вопроса. Работает и без веб-поиска."
+            >
+              <input
+                type="checkbox"
+                className="mt-0.5 h-3.5 w-3.5 flex-none accent-accent-400"
+                checked={settings.diagnosticMode}
+                onChange={(event) => updateLocalApi({ diagnosticMode: event.target.checked })}
+              />
+              <span className="min-w-0">
+                <span className="flex items-center gap-1.5 text-[11px] font-medium text-ink-100">
+                  <Stethoscope size={12} className="text-amber-300" />
+                  Режим Диагноста
+                </span>
+                <span className="mt-0.5 block text-[9.5px] leading-relaxed text-ink-500">
+                  При описании проблемы или ошибки без вводных (логи, конфиг,
+                  версии, железо) — не советы наугад, а 2–3 гипотезы и 3–4
+                  точных диагностических вопроса. Работает без веб-поиска.
                 </span>
               </span>
             </label>

@@ -288,6 +288,7 @@ const defaultSettings: AppSettings = {
   hasApiKey: false,
   responseVerbosity: "concise",
   cleanRussian: true,
+  diagnosticMode: false,
 };
 
 const THINKING_LEVEL_VALUES: ThinkingLevel[] = ["NONE", "LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"];
@@ -411,6 +412,7 @@ function localSettingsFor(doc: ChatDocument | null, settings: AppSettings): Loca
     searchMode: local?.searchMode ?? settings.searchMode ?? "auto",
     responseVerbosity: local?.responseVerbosity ?? settings.responseVerbosity ?? "concise",
     cleanRussian: local?.cleanRussian ?? settings.cleanRussian ?? true,
+    diagnosticMode: local?.diagnosticMode ?? settings.diagnosticMode ?? false,
   };
 }
 

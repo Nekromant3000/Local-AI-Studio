@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from urllib.parse import urlsplit
 
@@ -131,6 +131,14 @@ class LocalApiSettings(BaseModel):
     # «Чистый русский» (по умолчанию включён): системная директива бэкенда —
     # без CJK-иероглифов и случайных англицизмов в русских ответах.
     cleanRussian: bool = True
+    # «Режим Диагноста» (по умолчанию выключен): системная директива — при
+    # описании проблемы/бага/ошибки без ключевых вводных (логи, конфиг,
+    # версии, железо, контекст) модель сначала задаёт 2–3 гипотезы и 3–4
+    # точных диагностических вопроса (llm.py). Работает и при выключенном
+    # Веб-поиске. Запрос принимает и `diagnosticMode`, и `diagnostic_mode`.
+    diagnosticMode: bool = Field(
+        False, validation_alias=AliasChoices("diagnosticMode", "diagnostic_mode")
+    )
 
 
 class SteerBody(BaseModel):
@@ -313,6 +321,7 @@ def _merged_settings(raw: dict[str, Any], body: GenerateBody | None = None) -> L
             global_settings.get("responseVerbosity") or DEFAULT_VERBOSITY
         ),
         "cleanRussian": bool(global_settings.get("cleanRussian", True)),
+        "diagnosticMode": bool(global_settings.get("diagnosticMode", False)),
     }
     run_settings = raw.get("runSettings") if isinstance(raw.get("runSettings"), dict) else {}
     local = run_settings.get("localApi") if isinstance(run_settings.get("localApi"), dict) else {}
@@ -796,6 +805,7 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                 debug=context_debug,
                 verbosity=settings.responseVerbosity,
                 clean_russian=settings.cleanRussian,
+                diagnostic_mode=settings.diagnosticMode,
             )
         )
     except LLMError as exc:
@@ -2469,6 +2479,7 @@ async def thinking_thread(chat_id: str, payload: ThinkingThreadBody) -> dict[str
                 debug={},
                 verbosity=settings.responseVerbosity,
                 clean_russian=settings.cleanRussian,
+                diagnostic_mode=settings.diagnosticMode,
             )
         )
         messages.append({"role": "user", "content": text})
