@@ -1353,6 +1353,17 @@ _LOGO_IMAGE_RE = re.compile(
 _PRICE_TEXT_RE = re.compile(r"(\d[\d\s\u00a0]{2,})\s*(?:₽|руб\.?)", re.IGNORECASE)
 _RATING_TEXT_RE = re.compile(r"([0-5][.,]\d)\s*(?:/5|из 5|★|звезд)")
 _DELIVERY_LINE_RE = re.compile(r"^[^\n]*доставк[^\n]*$", re.IGNORECASE | re.MULTILINE)
+# Этап 3: таблица характеристик со страницы (best-effort «если извлечена»).
+_SPEC_ROW_RE = re.compile(r"^\|(.+)\|\s*$")
+# Строка, где «имя» — сервисный элемент/цена/отзывы, а не характеристика товара.
+_SPEC_NAME_STOP_RE = re.compile(
+    r"^(?:цен\w*|стоимост\w*|price|купить|заказать|корзин\w*|оформить|"
+    r"доставк\w*|отзыв\w*|комментари\w*|похожие|аналог\w*|сравнени\w*|"
+    r"карточк\w*|описани\w*|характеристик\w*|параметр\w*|overview|summary|"
+    r"about|item|product|sku)\b",
+    re.IGNORECASE,
+)
+_SPEC_PRICE_RE = re.compile(r"\d[\d\s\u00a0]{2,}\s*(?:₽|руб)", re.IGNORECASE)
 
 
 def shop_scope_domains(scope: str) -> tuple[str, ...]:
@@ -1501,6 +1512,48 @@ def _pick_product_image(candidates: list[str]) -> str:
     return ""
 
 
+def _extract_spec_pairs(markdown: str, limit: int = 15) -> list[dict[str, str]]:
+    """Этап 3: характеристики товара из markdown-таблицы страницы — строки
+    «имя | значение» (блоки «Характеристики» DNS/Ситилинка, карточки ТТХ
+    маркетплейсов).
+
+    Best-effort: обходим первые 2000 строк, берём двухколоночные строки, где
+    слева короткое имя характеристики (не цена, не сервисная ссылка, не
+    разделитель таблицы). Не найдено → ``[]``: ТЗ допускает характеристики
+    «если извлечена»."""
+    pairs: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in str(markdown or "").splitlines()[:2000]:
+        match = _SPEC_ROW_RE.match(line.strip())
+        if not match:
+            continue
+        cells = [cell.strip() for cell in match.group(1).split("|")]
+        if len(cells) != 2:
+            continue
+        name, value = cells
+        if not name or not value or len(name) > 60 or len(value) > 160:
+            continue
+        # Разделитель «|---|---|» и строки с ценами/ссылками — не характеристики.
+        if set(name) <= set("-: ") or set(value) <= set("-: "):
+            continue
+        if (
+            _SPEC_NAME_STOP_RE.match(name)
+            or _SPEC_PRICE_RE.search(name)
+            or _SPEC_PRICE_RE.search(value)
+            or "](http" in name
+            or "](http" in value
+        ):
+            continue
+        key = re.sub(r"\s+", " ", name).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        pairs.append({"name": name, "value": value})
+        if len(pairs) >= limit:
+            break
+    return pairs
+
+
 def extract_product_card(
     url: str,
     markdown: str = "",
@@ -1516,7 +1569,9 @@ def extract_product_card(
          "marketplace" (чистый домен), "seller_name", "seller_badge"
          («Офиц. магазин / Ритейл» | «Офиц. магазин» | «Сторонний продавец»),
          "rating", "reviews_count", "in_stock", "delivery_info",
-         "reviews_sample" (до 5 отзывов: author/rating/text/date)}
+         "reviews_sample" (до 5 отзывов: author/rating/text/date),
+         "specs" (характеристики из таблицы страницы: [{name, value}],
+         best-effort — «если извлечена»)}
 
     Возвращает ``None``, если страница не похожа на товар (нет ни заголовка,
     ни цены). Не бросает исключений."""
@@ -1609,6 +1664,8 @@ def extract_product_card(
     match = _DELIVERY_LINE_RE.search(head_text)
     if match:
         delivery_info = re.sub(r"\s+", " ", match.group(0)).strip()[:160]
+    # Этап 3: таблица характеристик со страницы (best-effort, «если извлечена»).
+    specs = _extract_spec_pairs(markdown)
 
     # Картинки страницы (media.images обхода) — последний приоритет фото.
     image_candidates.extend(str(src) for src in (media or []) if str(src or "").strip())
@@ -1651,5 +1708,7 @@ def extract_product_card(
         card["delivery_info"] = delivery_info
     if reviews_sample:
         card["reviews_sample"] = reviews_sample[:5]
+    if specs:
+        card["specs"] = specs
     return card
 

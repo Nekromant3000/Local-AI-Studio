@@ -82,7 +82,12 @@ from ..llm import (
     resolve_model_thinking_level,
     _strip_python_blocks,
 )
-from ..search_service import SearchError, build_search_block, strip_trailing_sources
+from ..search_service import (
+    SearchError,
+    build_search_block,
+    build_shopping_block,
+    strip_trailing_sources,
+)
 from ..tokens import count_tokens
 from .auth import is_local_request, is_trusted_device
 from ..url_context import (
@@ -912,6 +917,7 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
             ]
             if with_search:
                 entries.insert(2, ("search", "Web Search / Deep Research"))
+                entries.insert(3, ("shopping", "Вайб-шопинг: анализ товаров"))
             blocks = []
             for key, label in entries:
                 info = context_debug.get(key) if isinstance(context_debug.get(key), dict) else {}
@@ -1307,6 +1313,23 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                             ),
                         }
                     )
+
+                # Вайб-шопинг (Этап 3): карточки товаров → контекст финального
+                # ответа + строгий протокол инженерного анализа. Добавляем
+                # НЕЗАВИСИМО от выдержек поиска: в режиме «Включён» товары
+                # возможны и без источников (вектор A/B не нашёл страниц).
+                shop_products = (search_info or {}).get("products") or []
+                if shop_products:
+                    shopping_block = build_shopping_block(
+                        shop_products, settings=search_settings
+                    )
+                    if shopping_block:
+                        append_to_last_user(messages, shopping_block)
+                        context_debug["shopping"] = {
+                            "tokens": count_tokens(shopping_block),
+                            "chars": len(shopping_block),
+                            "text": shopping_block,
+                        }
 
         if search_info and search_info["sources"]:
             yield _sse(

@@ -720,6 +720,10 @@ export interface ProductCard {
     text?: string;
     date?: string;
   }>;
+  /** Характеристики из таблицы страницы (если извлечены): «имя — значение». */
+  specs?: Array<{ name: string; value: string }>;
+  /** Предупреждение о продавце/отзывах (детектор бэкенда): строки через «\n». */
+  warning?: string;
 }
 
 export interface SearchDoneEvent {

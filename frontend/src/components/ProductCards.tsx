@@ -44,6 +44,42 @@ function SellerBadge({ card }: { card: ProductCard }) {
   );
 }
 
+/**
+ * Этап 3 «Вайб-шопинг»: цветные бейджи предупреждений на карточке.
+ * — строки ``card.warning`` (детектор бэкенда: сторонний продавец / отзывы
+ *   могут относиться к другой карточке) — розовые, с переносом строк;
+ * — ``inStock === false`` — серый «Нет в наличии».
+ */
+function CardWarnings({ card }: { card: ProductCard }) {
+  const warnings = String(card.warning ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const outOfStock = card.inStock === false;
+  if (!warnings.length && !outOfStock) return null;
+  return (
+    <div className="flex flex-col gap-1">
+      {warnings.map((text, index) => (
+        <span
+          key={`warning-${index}`}
+          className="rounded-md border border-rose-300/30 bg-rose-400/[0.10] px-1.5 py-0.5 text-[9.5px] leading-snug text-rose-200"
+          title="Бэкенд нашёл расхождение между карточкой и отзывами/продавцом"
+        >
+          {text}
+        </span>
+      ))}
+      {outOfStock ? (
+        <span
+          className="self-start rounded-md border border-slate-300/25 bg-slate-400/[0.12] px-1.5 py-0.5 text-[9.5px] font-medium leading-snug text-slate-300"
+          title="Магазин сообщает: товара нет в наличии"
+        >
+          Нет в наличии
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 function ProductCardItem({ card }: { card: ProductCard }) {
   const price = formatPrice(card.price);
   const reviews = formatReviews(card.reviewsCount);
@@ -73,6 +109,8 @@ function ProductCardItem({ card }: { card: ProductCard }) {
       </div>
 
       <div className="flex min-w-0 flex-1 flex-col gap-1 px-2.5 py-2">
+        <CardWarnings card={card} />
+
         <span className="line-clamp-2 text-[10.5px] leading-snug text-ink-200" title={title}>
           {title || card.marketplace || card.url}
         </span>

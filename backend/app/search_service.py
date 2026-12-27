@@ -1290,10 +1290,131 @@ async def extend_sources_with_reviews(
     return sources + [r for r in reviews if r["url"] not in known]
 
 
+# ---------------------------------------------------------------------------
+# Вайб-шопинг (Этап 3): предупреждения карточек (продавец/отзывы) + блок
+# инженерного анализа товаров для контекста финального ответа
+# ---------------------------------------------------------------------------
+
+# Точные строки по ТЗ: бейдж на карточке фронтенда и строка в ответе модели.
+SHOP_REVIEW_MISMATCH_WARNING = (
+    "⚠️ Внимание: отзывы могут относиться к другой карточке "
+    "(даты/описание не совпадают)"
+)
+SHOP_THIRD_PARTY_WARNING = "⚠️ Сторонний продавец: проверьте гарантию и условия возврата"
+
+# Канонические группы цветов для детектора «подменённой карточки»: префикс →
+# группа. Группировка грубая намеренно: синонимы («чёрный»/«black»/«midnight»)
+# не должны считаться расхождением цвета. Префиксы ищутся с границей слова.
+_SHOP_COLOR_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("черн", "черный"), ("black", "черный"), ("midnight", "черный"),
+    ("бел", "белый"), ("white", "белый"), ("starlight", "белый"),
+    ("сер", "серый"), ("silver", "серый"), ("серебр", "серый"),
+    ("графит", "серый"), ("титан", "серый"), ("gray", "серый"), ("grey", "серый"),
+    ("син", "синий"), ("blue", "синий"),
+    ("голуб", "голубой"),
+    ("красн", "красный"), ("red", "красный"),
+    ("зел", "зеленый"), ("green", "зеленый"),
+    ("жел", "желтый"), ("yellow", "желтый"),
+    ("оранж", "оранжевый"), ("orange", "оранжевый"),
+    ("фиолет", "фиолетовый"), ("purple", "фиолетовый"),
+    ("розов", "розовый"), ("pink", "розовый"),
+    ("коричнев", "коричневый"), ("brown", "коричневый"),
+    ("беж", "бежевый"), ("beige", "бежевый"),
+    ("золот", "золотой"), ("gold", "золотой"),
+)
+# Объём памяти/накопителя: «512ГБ», «1 ТБ» → гигабайты («1ТБ» — одна цифра;
+# «Гб/с» — скорость сети, а не объём — отсечено lookahead'ом).
+_SHOP_CAPACITY_RE = re.compile(
+    r"\b(\d{1,5})\s*(тб|tb|гб|gb)\b(?!\s*/\s*с)", re.IGNORECASE
+)
+# Индекс модели: токен, содержащий И буквы, И цифры («SM-A525», «7800X3D»,
+# «DDR5-6000», «IP68»); чистые числа («2024», «15») и чистые слова индексами
+# не считаем — так детектор не шумит на годах и объёмах.
+_SHOP_MODEL_CODE_RE = re.compile(
+    r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9-]{2,15}\b"
+)
+
+
+def _shop_color_group(text: str) -> set[str]:
+    """Канонические группы цветов текста: «чёрная»/«черный»/«black» → {«черный»}."""
+    low = re.sub(r"ё", "е", str(text or "").lower())
+    groups: set[str] = set()
+    for prefix, group in _SHOP_COLOR_PREFIXES:
+        if re.search(rf"(?:^|[^\w]){re.escape(prefix)}", low):
+            groups.add(group)
+    return groups
+
+
+def _shop_capacities(text: str) -> set[int]:
+    """Объёмы памяти/накопителей из текста в ГБ: «512ГБ» → {512}, «1ТБ» → {1000}."""
+    result: set[int] = set()
+    for match in _SHOP_CAPACITY_RE.finditer(str(text or "")):
+        value = int(match.group(1))
+        if match.group(2).lower() in ("тб", "tb"):
+            value *= 1000
+        if 1 <= value <= 8000:
+            result.add(value)
+    return result
+
+
+def _shop_model_codes(text: str) -> set[str]:
+    """Индексы модели из текста (токены «буквы+цифры»), в верхнем регистре."""
+    return {match.group(0).upper() for match in _SHOP_MODEL_CODE_RE.finditer(str(text or ""))}
+
+
+def _shop_card_warnings(card: dict[str, Any]) -> str:
+    """Предупреждения о карточке товара — для бейджа фронтенда и контекста LLM.
+
+    Строки склеиваются «\\n». Детекторы (best-effort):
+
+    1. Сторонний продавец — бейдж «Сторонний продавец»: проверять гарантию.
+    2. Подменённая карточка — текст отзыва противоречит заголовку: другая
+       группа цвета, непересекающиеся объёмы памяти/накопителя, индекс модели,
+       которого нет в заголовке. Даты отзывов против даты выхода модели не
+       проверяем: офлайн нет надёжного источника даты выхода.
+
+    Нет расхождений → пустая строка.
+    """
+    warnings: list[str] = []
+    badge = str(card.get("seller_badge") or "").strip()
+    if badge == "Сторонний продавец":
+        warnings.append(SHOP_THIRD_PARTY_WARNING)
+
+    title = str(card.get("title") or "")
+    reviews = card.get("reviews_sample")
+    if title.strip() and isinstance(reviews, list) and reviews:
+        title_colors = _shop_color_group(title)
+        title_caps = _shop_capacities(title)
+        title_codes = _shop_model_codes(title)
+        mismatch = False
+        for review in reviews[:5]:
+            if not isinstance(review, dict):
+                continue
+            text = str(review.get("text") or "")
+            if not text.strip():
+                continue
+            review_colors = _shop_color_group(text)
+            if title_colors and review_colors and not title_colors & review_colors:
+                mismatch = True
+            review_caps = _shop_capacities(text)
+            if title_caps and review_caps and not title_caps & review_caps:
+                mismatch = True
+            review_codes = _shop_model_codes(text)
+            if title_codes and review_codes and not title_codes & review_codes:
+                mismatch = True
+            if mismatch:
+                break
+        if mismatch:
+            warnings.append(SHOP_REVIEW_MISMATCH_WARNING)
+    return "\n".join(warnings)
+
+
 def _product_card_to_frontend(url: str, card: dict[str, Any]) -> dict[str, Any]:
     """Карточка экстрактора (snake_case) → camelCase для фронтенда.
 
     Пустые поля не добавляем: фронт рисует только заполненные строки.
+    Этап 3: плюс ``specs`` (таблица характеристик со страницы) и ``warning``
+    (детектор продавца/подменённых отзывов — бейдж на карточке).
     """
     result: dict[str, Any] = {
         "title": str(card.get("title") or "").strip()[:200],
@@ -1329,6 +1450,19 @@ def _product_card_to_frontend(url: str, card: dict[str, Any]) -> dict[str, Any]:
     reviews_sample = card.get("reviews_sample")
     if isinstance(reviews_sample, list) and reviews_sample:
         result["reviewsSample"] = reviews_sample[:5]
+    specs = card.get("specs")
+    if isinstance(specs, list) and specs:
+        result["specs"] = [
+            {
+                "name": str(item.get("name") or "").strip()[:60],
+                "value": str(item.get("value") or "").strip()[:160],
+            }
+            for item in specs[:15]
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+    warning = _shop_card_warnings(card)
+    if warning:
+        result["warning"] = warning
     return result
 
 
@@ -1819,8 +1953,173 @@ def build_search_block(sources: list[dict[str, Any]]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Вайб-шопинг (Этап 3): богатый контекст карточек товаров + строгий протокол
+# инженерного анализа для финального ответа
+# ---------------------------------------------------------------------------
+
+
+def build_shopping_block(
+    products: list[dict[str, Any]],
+    *,
+    settings: dict[str, Any] | None = None,
+) -> str:
+    """Карточки «Вайб-шопинга» → текстовый контекст финального ответа (Этап 3).
+
+    Из каждой карточки передаём модели: продавца и бейдж, наличие, доставку,
+    рейтинг, число отзывов, выборку отзывов (дата + текст), таблицу
+    характеристик (если извлечена) и предупреждение детектора (если есть).
+    Плюс строгий протокол инженерного анализа: статус продавца, фильтр
+    «Ритейл с гарантией», детектор подменённой карточки (точная строка),
+    сверка индекса модели с описанием, ёмкость АКБ в Вт·ч, автономность только
+    из независимых тестов, реальные параметры комплектующих и итоговая
+    markdown-таблица вердикта со сносками [N].
+
+    Пустой список товаров → ``""`` (блок не добавляем в контекст)."""
+    items = [
+        card
+        for card in (products or [])
+        if isinstance(card, dict)
+        and (str(card.get("title") or "").strip() or str(card.get("url") or "").strip())
+    ][:12]
+    if not items:
+        return ""
+    settings = settings or {}
+    scope = str(settings.get("shopScope") or DEFAULT_SHOP_SCOPE).strip().lower()
+    if scope not in SHOP_SCOPES:
+        scope = DEFAULT_SHOP_SCOPE
+    city = str(settings.get("shopCity") or DEFAULT_SHOP_CITY).strip()
+
+    parts: list[str] = [
+        "Витрина «Вайб-шопинг»: карточки товаров, собранные с площадок/магазинов "
+        "перед твоим ответом. Интерфейс рисует эти карточки над ответом — не "
+        "дублируй в тексте ссылки и URL товаров, анализируй и сравни данные ниже.",
+        "",
+    ]
+    for index, card in enumerate(items, start=1):
+        title = str(card.get("title") or "").strip() or "(без названия)"
+        marketplace = str(card.get("marketplace") or "").strip()
+        parts.append(f"[Товар {index}] {title}" + (f" ({marketplace})" if marketplace else ""))
+        facts: list[str] = []
+        price = card.get("price")
+        if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0:
+            facts.append(f"цена: {price:,.0f} ₽".replace(",", " "))
+        seller = str(card.get("sellerName") or "").strip()
+        badge = str(card.get("sellerBadge") or "").strip()
+        if seller or badge:
+            facts.append("продавец: " + " / ".join(part for part in (seller, badge) if part))
+        in_stock = card.get("inStock")
+        if in_stock is True:
+            facts.append("наличие: в наличии")
+        elif in_stock is False:
+            facts.append("наличие: НЕТ в наличии")
+        delivery = str(card.get("deliveryInfo") or "").strip()
+        if delivery:
+            facts.append(f"доставка: {delivery}" + (f" (город: {city})" if city else ""))
+        rating = card.get("rating")
+        if isinstance(rating, (int, float)) and not isinstance(rating, bool) and rating > 0:
+            count = card.get("reviewsCount")
+            facts.append(
+                f"рейтинг: {rating:.1f}"
+                + (f" ({count} отзывов)" if isinstance(count, int) and not isinstance(count, bool) else "")
+            )
+        if facts:
+            parts.append("; ".join(facts))
+        # Выборка отзывов: даты и текст — сырьё для детектора подменённой карточки.
+        reviews = card.get("reviewsSample")
+        if isinstance(reviews, list) and reviews:
+            parts.append("Отзывы (выборка):")
+            for review in reviews[:5]:
+                if not isinstance(review, dict):
+                    continue
+                bits: list[str] = []
+                date = str(review.get("date") or "").strip()[:10]
+                if date:
+                    bits.append(date)
+                stars = review.get("rating")
+                if isinstance(stars, (int, float)) and not isinstance(stars, bool) and stars > 0:
+                    bits.append(f"★{stars:.0f}")
+                text = re.sub(r"\s+", " ", str(review.get("text") or "")).strip()[:220]
+                if text:
+                    bits.append(f"«{text}»")
+                author = str(review.get("author") or "").strip()[:40]
+                if author:
+                    bits.append(f"— {author}")
+                if bits:
+                    parts.append("  - " + " ".join(bits))
+        # Таблица характеристик со страницы (если извлечена).
+        specs = card.get("specs")
+        if isinstance(specs, list) and specs:
+            spec_text = "; ".join(
+                f"{str(spec.get('name') or '').strip()}: {str(spec.get('value') or '').strip()}"
+                for spec in specs[:12]
+                if isinstance(spec, dict) and str(spec.get("name") or "").strip()
+            )
+            if spec_text:
+                parts.append(f"Характеристики с карточки: {spec_text}")
+        warning = str(card.get("warning") or "").strip()
+        if warning:
+            parts.append(f"Предупреждение детектора: {warning}")
+        parts.append("")
+
+    # Строгий протокол инженерного анализа (нумерация автоматическая: правило
+    # про ритейл добавляется только при scope=retail).
+    rules: list[str] = [
+        "Статус продавца у каждого товара укажи явно: бейдж «Офиц. магазин / "
+        "Ритейл» или «Офиц. магазин» — официальная гарантия и возврат; "
+        "«Сторонний продавец» (ИП/ООО на маркетплейсе) — предупреди, что нужно "
+        "проверить гарантию, кто принимает возврат и есть ли официальная "
+        "гарантия производителя.",
+        "Сверка отзывов с карточкой (детектор подмены): если отзывы написаны о "
+        "другой конфигурации (другой цвет, объём памяти, индекс модели) или их "
+        "даты не совпадают с карточкой — выведи точную строку: "
+        f"{SHOP_REVIEW_MISMATCH_WARNING} — и не опирайся на такие отзывы в вердикте.",
+        "Сверяй индекс модели с описанием продавца: версия Wi-Fi/Bluetooth, "
+        "стандарт и частота памяти (например, DDR5-6000 CL30), тип и частота "
+        "матрицы (например, IPS 144 Гц), порты, регион/прошивка. Если описание "
+        "противоречит индексу модели в названии — подсвети расхождение и "
+        "предупреди о риске получить другую конфигурацию.",
+        "Ёмкость АКБ указывай ВСЕГДА в ваттах на час: Вт·ч/Wh — основное "
+        "значение, мА·ч/А·ч — только справочно в скобках (например, «5000 мА·ч "
+        "(~19 Вт·ч)»). Сравнивай Вт·ч, а не мА·ч: при разных напряжениях мА·ч "
+        "несравнимы.",
+        "Автономность цитируй только из независимых тестов (Notebookcheck, "
+        "RTINGS, iXBT, 3DNews — ищи их среди результатов веб-поиска выше, "
+        "ссылайся сносками [N]); заявление продавца и паспортные данные "
+        "производителя доказательством реальной автономности не являются.",
+        "Для комплектующих (CPU, GPU, ОЗУ, SSD, БП) убирай маркетинг: сравни "
+        "реальные параметры — частоты, первичные тайминги CL, TGP/TDP, тип "
+        "матрицы, техпроцесс, объём кэша, ядра/потоки, а не ярлыки «игровой» / "
+        "«топовый» / «ультра».",
+    ]
+    if scope == "retail":
+        rules.append(
+            "Фильтр «Ритейл с гарантией»: СТРОГО ЗАПРЕЩЕНО предлагать "
+            "маркетплейсы (Wildberries, Ozon, Яндекс Маркет, Мегамаркет), даже "
+            "если товара нет в наличии в ритейле — предлагай только магазины "
+            "ритейла (DNS, Ситилинк, М.Видео, Эльдорадо, Рe:Store и т.п.) "
+            "или честно скажи, что товара в ритейле нет."
+        )
+    rules.extend(
+        [
+            "Итог сравнения оформи markdown-таблицей с колонками:\n"
+            "| Товар | Магазин и цена | Продавец и отзывы | Ключевые ТТХ "
+            "(Вт·ч / тесты) | Вердикт |",
+            "В колонках «Продавец и отзывы» и «Ключевые ТТХ» ставь кликабельные "
+            "сноски [N] — номера независимых обзоров/тестов из результатов "
+            "веб-поиска выше; не выдумывай [N] вне их диапазона. URL товаров в "
+            "таблицу не дублируй — карточки рисует интерфейс.",
+            "В колонке «Вердикт» — краткая оценка цена/качество по каждому "
+            "товару: что брать, что пропустить и почему (одно ёмкое предложение).",
+        ]
+    )
+    parts.append("Строгий протокол инженерного анализа товаров (вайб-шопинг активен):")
+    parts.extend(f"{number}. {rule}" for number, rule in enumerate(rules, start=1))
+    return "\n".join(parts).strip()
+
+
+# ---------------------------------------------------------------------------
 # Защита от двойных источников: пост-обработка вырезает дублирующий список
-# URL в конце ответа, если модель всё-таки сгенерировала раздел «Источники»
+# URL в конце ответа, если модель всё-таки сгенерировал раздел «Источники»
 # (build_search_block запрещает его жёстко, это — страховка)
 # ---------------------------------------------------------------------------
 
