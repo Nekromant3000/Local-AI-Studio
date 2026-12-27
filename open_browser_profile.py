@@ -246,6 +246,10 @@ def _session() -> int:
                     headless=False,
                     viewport={"width": 1280, "height": 860},
                     locale="ru-RU",
+                    # Анти-автоматизация: без флага --enable-automation у Chromium
+                    # (по нему Wildberries/Ozon/DNS блокируют виджет выбора города
+                    # и формы входа) и с отключённой blink-фичей AutomationControlled.
+                    ignore_default_args=["--enable-automation"],
                     args=["--disable-blink-features=AutomationControlled"],
                 )
                 break
@@ -260,6 +264,16 @@ def _session() -> int:
         if context is None:
             _log(f"окно браузера не открыто: {last_error}")
             return 1
+
+        # Анти-автоматизация: navigator.webdriver → undefined на всех страницах
+        # контекста — init-скрипт выполняется до скриптов страницы, поэтому
+        # Wildberries/Ozon/DNS не видят флага автоматизации.
+        try:
+            context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+            )
+        except Exception as exc:  # noqa: BLE001 — не критично: окно всё равно откроется
+            _log(f"webdriver init-скрипт не добавлен: {exc}")
 
         try:
             page = context.pages[0] if context.pages else context.new_page()

@@ -47,6 +47,50 @@ HOST = os.getenv("LAS_CRAWL4AI_HOST", "127.0.0.1")
 PORT = int(os.getenv("LAS_CRAWL4AI_PORT", "11235"))
 API_TOKEN = os.getenv("CRAWL4AI_API_TOKEN", "las-crawl4ai-local")
 
+# Анти-автоматизация: Wildberries/Ozon/DNS блокируют виджет выбора города и
+# формы входа по флагу автоматизации Chromium, поэтому каждый запуск
+# launch_persistent_context получает:
+#   * ignore_default_args=["--enable-automation"] — без флага --enable-automation;
+#   * args=["--disable-blink-features=AutomationControlled"] — отключённая blink-фича;
+#   * context.add_init_script(WEBDRIVER_INIT_SCRIPT) — navigator.webdriver → undefined.
+# Первые два crawl4ai 0.9.x пропускает через BrowserConfig.extra_args;
+# ignore_default_args у BrowserConfig нет — доставляется патчем ниже.
+WEBDRIVER_INIT_SCRIPT = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+ANTI_AUTOMATION_ARGS = ["--disable-blink-features=AutomationControlled"]
+_IGNORED_DEFAULT_ARGS = ["--enable-automation"]
+_playwright_patched = False
+
+
+def _patch_playwright_ignore_automation() -> None:
+    """Единоразовый патч ``playwright.async_api.BrowserType.launch_persistent_context``:
+    crawl4ai не передаёт ``ignore_default_args`` в свой вызов запуска, поэтому
+    навешиваем ``ignore_default_args=["--enable-automation"]`` на класс.
+    Идемпотентен; при отсутствии playwright молча выходим (crawl4ai сам
+    сообщ об ошибке установки)."""
+    global _playwright_patched
+    if _playwright_patched:
+        return
+    _playwright_patched = True
+    try:
+        from playwright.async_api import BrowserType
+    except ImportError:
+        return
+    original = BrowserType.launch_persistent_context
+    if getattr(original, "_las_anti_automation", False):
+        return
+
+    async def _launch_persistent_context(self, *args, **kwargs):
+        ignored = list(kwargs.get("ignore_default_args") or [])
+        for flag in _IGNORED_DEFAULT_ARGS:
+            if flag not in ignored:
+                ignored.append(flag)
+        kwargs["ignore_default_args"] = ignored
+        return await original(self, *args, **kwargs)
+
+    _launch_persistent_context._las_anti_automation = True
+    BrowserType.launch_persistent_context = _launch_persistent_context
+
+
 app = FastAPI(title="LAS Crawl4AI (local)", docs_url=None, redoc_url=None)
 
 # Профиль Chromium не терпит одновременного доступа из нескольких процессов,
@@ -201,6 +245,22 @@ async def crawl(request: Request) -> dict[str, Any]:
     # временный контекст, cookies не переживают) — принудительно включаем.
     browser_params.setdefault("use_persistent_context", True)
     crawler_params.setdefault("page_timeout", 45000)
+
+    # Анти-автоматизация (Wildberries/Ozon/DNS не блокируют виджеты и формы
+    # входа по флагу автоматизации): args запуска и init-скрипт navigator.webdriver
+    # добавляем в BrowserConfig (crawl4ai 0.9.x пропускает оба поля), а
+    # ignore_default_args=["--enable-automation"] доставляет патч Playwright
+    # (у BrowserConfig такого поля нет). Существующие значения запроса сохраняем.
+    _patch_playwright_ignore_automation()
+    extra_args = list(browser_params.get("extra_args") or [])
+    for flag in ANTI_AUTOMATION_ARGS:
+        if flag not in extra_args:
+            extra_args.append(flag)
+    browser_params["extra_args"] = extra_args
+    init_scripts = list(browser_params.get("init_scripts") or [])
+    if WEBDRIVER_INIT_SCRIPT not in init_scripts:
+        init_scripts.append(WEBDRIVER_INIT_SCRIPT)
+    browser_params["init_scripts"] = init_scripts
 
     browser = BrowserConfig(**_adapt(BrowserConfig, browser_params))
     run_config = CrawlerRunConfig(**_adapt(CrawlerRunConfig, crawler_params))

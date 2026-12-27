@@ -742,6 +742,17 @@ def _crawl_payload(url: str) -> dict[str, Any]:
                 # crawl4ai_server.py перекрывает его своим ./crawl4ai_profile.
                 "user_data_dir": CRAWL4AI_PROFILE_DIR,
                 "headless": True,
+                # Анти-автоматизация (Wildberries/Ozon/DNS не блокируют виджет
+                # выбора города и формы входа по флагу автоматизации): args
+                # запуска launch_persistent_context и init-скрипт
+                # navigator.webdriver → undefined. ignore_default_args=
+                # ["--enable-automation"] у BrowserConfig 0.9.x нет — его
+                # доставляет патч в crawl4ai_server.py (там же эти значения
+                # подставляются принудительно, если запрос их не принёс).
+                "extra_args": ["--disable-blink-features=AutomationControlled"],
+                "init_scripts": [
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+                ],
             },
         },
         "crawler_config": {
