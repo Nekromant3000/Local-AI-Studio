@@ -1193,6 +1193,12 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                                 # Медиа-карточки (videos / images) — если запрос
                                 # был про видео/стримы/обзоры/музыку/картинки.
                                 "media": search_event.get("media") or {},
+                                # Витрина «Вайб-шопинг» — карточки товаров и
+                                # флаг капчи (кнопка «открыть профиль браузера»).
+                                "products": search_event.get("products") or [],
+                                "captcha_required": bool(
+                                    search_event.get("captcha_required")
+                                ),
                             }
                 except SearchError as exc:
                     search_error = exc.message
@@ -1242,6 +1248,11 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                             "sources": done_sources,
                             # Медиа-карточки для фронтенда (videos / images).
                             "media": search_info.get("media") or {},
+                            # Витрина «Вайб-шопинг»: товары + капча.
+                            "products": search_info.get("products") or [],
+                            "captcha_required": bool(
+                                search_info.get("captcha_required")
+                            ),
                         }
                     )
                 else:
@@ -1252,6 +1263,11 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                             "queries": [],
                             "sources": [],
                             "media": {},
+                            # Товары возможны и без источников (режим «Включён»).
+                            "products": (search_info or {}).get("products") or [],
+                            "captcha_required": bool(
+                                (search_info or {}).get("captcha_required")
+                            ),
                         }
                     )
 
@@ -1680,6 +1696,9 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                     # Медиа-карточки (videos/images) — в groundingMetadata, чтобы
                     # галерея работала и в сохранённом чате, не только в SSE.
                     media=search_info.get("media") or None,
+                    # Витрина «Вайб-шопинг»: карточки товаров + флаг капчи.
+                    products=search_info.get("products") or None,
+                    captcha_required=bool(search_info.get("captcha_required")),
                 )
             new_chunks = make_generated_chunks(
                 reasoning,

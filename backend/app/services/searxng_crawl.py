@@ -89,6 +89,13 @@ _ANTI_BOT_MARKERS = (
     "bot detection",
     "verify you are human",
     "pardon our interruption",
+    # Яндекс SmartCaptcha / Antibot и прочие русскоязычные щиты маркетплейсов.
+    "smartcaptcha",
+    "smart-captcha",
+    "antibot",
+    "showcaptcha",
+    "введите символ с картинки",
+    "подтвердите, что запросы отправляли вы",
 )
 
 
@@ -794,6 +801,8 @@ async def _fallback_fetch(url: str) -> dict[str, Any]:
         "title": title,
         "markdown": text,
         "images": images,
+        # Исходный HTML (срезается до ~1.5 MB) — для JSON-LD schema.org/Product.
+        "html": html[:1_500_000],
         "description": _pick_meta(fields, _META_DESCRIPTION_KEYS),
         "author": _pick_meta(fields, ("author", "article:author")),
         "publishedDate": _pick_meta(fields, _META_PUBLISHED_KEYS),
@@ -816,6 +825,7 @@ async def crawl4ai_fetch(url: str) -> dict[str, Any]:
           "title": заголовок страницы,
           "markdown": чистый Markdown (или текст в режиме фоллбэка),
           "images": [src, ...],       # media.images результата /crawl
+          "html": str,                # исходный HTML (~до 1.5 MB) для JSON-LD
           "description": описание страницы (meta / metadata),
           "author": автор или канал (meta author / byline),
           "publishedDate": дата публикации (meta / metadata),
@@ -869,6 +879,8 @@ async def crawl4ai_fetch(url: str) -> dict[str, Any]:
                         "title": str(item_meta.get("title") or ""),
                         "markdown": markdown,
                         "images": _extract_images(item),
+                        # HTML результата /crawl — источник JSON-LD schema.org/Product.
+                        "html": str(item.get("html") or "")[:1_500_000],
                         "description": str(item_meta.get("description") or "")[:600]
                         or _pick_meta(page_fields, _META_DESCRIPTION_KEYS),
                         "author": str(item_meta.get("author") or item_meta.get("byline") or "")[:120]
@@ -897,6 +909,7 @@ async def crawl4ai_fetch(url: str) -> dict[str, Any]:
             "title": "",
             "markdown": "",
             "images": [],
+            "html": "",
             "description": "",
             "author": "",
             "publishedDate": "",
@@ -1298,3 +1311,345 @@ async def fetch_youtube_video_oembed(url: str) -> dict[str, str]:
     формат, таймаут 3 с, при сбое ``{}``) — для обогащения свежих элементов
     ленты канала в Deep Research (точный заголовок + имя канала)."""
     return await _fetch_youtube_oembed(url)
+
+
+# ---------------------------------------------------------------------------
+# Вайб-шопинг (Этап 1): карточки товаров, домены площадок, детект капчи
+# ---------------------------------------------------------------------------
+
+# Площадки для фильтра «Площадки» (настройки shopScope):
+# «Ритейл с гарантией» и «Маркетплейсы»; «Везде (Авто)» — объединение.
+SHOP_RETAIL_DOMAINS = (
+    "dns-shop.ru",
+    "citilink.ru",
+    "mvideo.ru",
+    "eldorado.ru",
+    "re-store.ru",
+)
+SHOP_MARKETPLACE_DOMAINS = (
+    "wildberries.ru",
+    "ozon.ru",
+    "market.yandex.ru",
+)
+
+# Бренды маркетплейсов: продавец с таким именем — «официал» площадки.
+_MARKETPLACE_BRANDS = ("wildberries", "wb", "ozon", "озон", "яндекс", "yandex market")
+
+_JSONLD_RE = re.compile(
+    r"<script[^>]+type\s*=\s*[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
+    re.IGNORECASE | re.DOTALL,
+)
+_META_OG_RE = re.compile(
+    r"<meta[^>]+(?:property|name)\s*=\s*[\"']"
+    r"(og:[a-z0-9:_-]+|product:[a-z0-9:_-]+|twitter:image)[\"'][^>]*?"
+    r"content\s*=\s*[\"']([^\"']*)[\"']",
+    re.IGNORECASE,
+)
+# Логотипы/иконки/плейсхолдеры — не главное фото товара.
+_LOGO_IMAGE_RE = re.compile(
+    r"logo|icon|sprite|favicon|badge|button|avatar|placeholder|pixel|1x1",
+    re.IGNORECASE,
+)
+_PRICE_TEXT_RE = re.compile(r"(\d[\d\s\u00a0]{2,})\s*(?:₽|руб\.?)", re.IGNORECASE)
+_RATING_TEXT_RE = re.compile(r"([0-5][.,]\d)\s*(?:/5|из 5|★|звезд)")
+_DELIVERY_LINE_RE = re.compile(r"^[^\n]*доставк[^\n]*$", re.IGNORECASE | re.MULTILINE)
+
+
+def shop_scope_domains(scope: str) -> tuple[str, ...]:
+    """Список доменов фильтра площадок: ``retail`` / ``marketplaces`` / ``all``."""
+    normalized = str(scope or "").strip().lower()
+    if normalized == "retail":
+        return SHOP_RETAIL_DOMAINS
+    if normalized == "marketplaces":
+        return SHOP_MARKETPLACE_DOMAINS
+    return SHOP_RETAIL_DOMAINS + SHOP_MARKETPLACE_DOMAINS
+
+
+def _shop_domain(url: str) -> str:
+    """Чистый домен без «www.» и порта: ``dns-shop.ru``, ``market.yandex.ru``."""
+    host = urlparse(str(url or "")).netloc.lower()
+    host = host.rsplit("@", 1)[-1].split(":", 1)[0]
+    return host[4:] if host.startswith("www.") else host
+
+
+def shop_matches_scope(url: str, scope: str) -> bool:
+    """URL принадлежит площадке из фильтра (совпадение домена или поддомена)?"""
+    domain = _shop_domain(url)
+    if not domain:
+        return False
+    return any(
+        domain == allowed or domain.endswith("." + allowed)
+        for allowed in shop_scope_domains(scope)
+    )
+
+
+def _to_price(value: Any) -> float | None:
+    """Цена из JSON-LD/meta/текста: «27189», «27 189,00 ₽» → float (или None)."""
+    text = re.sub(r"[\s\u00a0]+", "", str(value or ""))
+    text = re.sub(r"[^0-9.,]", "", text)
+    if not text:
+        return None
+    # Запятая — десятичный разделитель; точка — разделитель тысяч («27.189»)
+    # либо десятичный («27189.0»): решает последний разделитель в строке.
+    if "," in text and "." in text:
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    elif "," in text:
+        text = text.replace(",", ".")
+    try:
+        price = float(text)
+    except ValueError:
+        return None
+    return price if 0 < price < 100_000_000 else None
+
+
+def _to_rating(value: Any) -> float | None:
+    """Оценка «4.8» / «4,8» (шкала 1–5) → float или None."""
+    try:
+        rating = float(str(value or "").replace(",", "."))
+    except ValueError:
+        return None
+    return round(rating, 1) if 0 < rating <= 5 else None
+
+
+def _availability_in_stock(value: Any) -> bool | None:
+    """schema.org/availability → наличие товара (True / False / None)."""
+    text = str(value or "").lower()
+    if not text:
+        return None
+    if "instock" in text or "avail" in text:
+        return True
+    if "outofstock" in text or "soldout" in text or "preorder" in text:
+        return False
+    return None
+
+
+def _iter_jsonld_products(html: str) -> list[dict[str, Any]]:
+    """Все schema.org/Product из ``<script type="application/ld+json">``
+    (включая вложенные в ``@graph`` и массивы). Невалидный JSON пропускается."""
+    products: list[dict[str, Any]] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        node_type = node.get("@type")
+        types = node_type if isinstance(node_type, list) else [node_type]
+        if any(str(item).lower() == "product" for item in types if item):
+            products.append(node)
+        for key in ("@graph", "mainEntity", "itemListElement", "item"):
+            if key in node:
+                _walk(node[key])
+
+    for match in _JSONLD_RE.finditer(html or ""):
+        raw = match.group(1).strip()
+        if not raw:
+            continue
+        try:
+            _walk(json.loads(raw))
+        except (ValueError, TypeError):
+            continue
+    return products
+
+
+def _jsonld_images(node: dict[str, Any]) -> list[str]:
+    """image из JSON-LD Product: строка, объект {url|contentUrl} или список."""
+    images = node.get("image")
+    if isinstance(images, str):
+        return [images] if images.strip() else []
+    if isinstance(images, dict):
+        url = str(images.get("url") or images.get("contentUrl") or "").strip()
+        return [url] if url else []
+    if isinstance(images, list):
+        result: list[str] = []
+        for item in images:
+            if isinstance(item, str) and item.strip():
+                result.append(item.strip())
+            elif isinstance(item, dict):
+                url = str(item.get("url") or item.get("contentUrl") or "").strip()
+                if url:
+                    result.append(url)
+        return result
+    return []
+
+
+def _jsonld_offers(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """offers из JSON-LD Product: объект или список Offer-объектов."""
+    offers = node.get("offers")
+    if isinstance(offers, dict):
+        return [offers]
+    if isinstance(offers, list):
+        return [item for item in offers if isinstance(item, dict)]
+    return []
+
+
+def _pick_product_image(candidates: list[str]) -> str:
+    """Главное фото: первый http-кандидат без логотипов/иконок/svg."""
+    for src in candidates:
+        src = str(src or "").strip()
+        if not src.startswith("http"):
+            continue
+        low = src.lower()
+        if _LOGO_IMAGE_RE.search(low) or low.endswith(".svg") or ".svg?" in low:
+            continue
+        return src
+    return ""
+
+
+def extract_product_card(
+    url: str,
+    markdown: str = "",
+    html: str = "",
+    media: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Карточка товара со страницы: JSON-LD (schema.org/Product) → OpenGraph →
+    текст Markdown.
+
+    Поля карточки::
+
+        {"title", "url", "price" (₽), "image" (главное фото без логотипов/иконок),
+         "marketplace" (чистый домен), "seller_name", "seller_badge"
+         («Офиц. магазин / Ритейл» | «Офиц. магазин» | «Сторонний продавец»),
+         "rating", "reviews_count", "in_stock", "delivery_info",
+         "reviews_sample" (до 5 отзывов: author/rating/text/date)}
+
+    Возвращает ``None``, если страница не похожа на товар (нет ни заголовка,
+    ни цены). Не бросает исключений."""
+    url = str(url or "").strip()
+    html = str(html or "")
+    markdown = str(markdown or "")
+    domain = _shop_domain(url)
+
+    title = ""
+    price: float | None = None
+    rating: float | None = None
+    reviews_count: int | None = None
+    in_stock: bool | None = None
+    seller_name = ""
+    image_candidates: list[str] = []
+    reviews_sample: list[dict[str, Any]] = []
+
+    # 1) JSON-LD schema.org/Product — самый полный источник.
+    product = next(iter(_iter_jsonld_products(html)), None)
+    if product:
+        title = str(product.get("name") or "").strip()
+        for offer in _jsonld_offers(product):
+            if price is None:
+                price = _to_price(offer.get("price") or offer.get("lowPrice"))
+            if in_stock is None:
+                in_stock = _availability_in_stock(offer.get("availability"))
+            if not seller_name:
+                seller = offer.get("seller")
+                if isinstance(seller, dict):
+                    seller_name = str(seller.get("name") or "").strip()
+                elif isinstance(seller, str):
+                    seller_name = seller.strip()
+        image_candidates.extend(_jsonld_images(product))
+        aggregate = product.get("aggregateRating")
+        if isinstance(aggregate, dict):
+            rating = _to_rating(aggregate.get("ratingValue"))
+            # reviewCount часто приходит строкой («1234») — приводим к int.
+            count = aggregate.get("reviewCount") or aggregate.get("ratingCount")
+            if isinstance(count, str) and count.strip().isdigit():
+                reviews_count = int(count.strip())
+            elif isinstance(count, (int, float)) and not isinstance(count, bool):
+                reviews_count = int(count)
+        review = product.get("review")
+        reviews = review if isinstance(review, list) else ([review] if isinstance(review, dict) else [])
+        for item in reviews[:5]:
+            if not isinstance(item, dict):
+                continue
+            author = item.get("author")
+            author_name = author.get("name") if isinstance(author, dict) else str(author or "")
+            rating_value = item.get("reviewRating")
+            stars = rating_value.get("ratingValue") if isinstance(rating_value, dict) else item.get("ratingValue")
+            entry = {
+                "author": str(author_name or "").strip()[:80],
+                "rating": _to_rating(stars),
+                "text": str(item.get("reviewBody") or "").strip()[:300],
+                "date": str(item.get("datePublished") or "").strip()[:10],
+            }
+            if entry["text"] or entry["rating"]:
+                reviews_sample.append(entry)
+
+    # 2) OpenGraph / meta-теги — фоллбэк для заголовка/фото/цены.
+    og: dict[str, str] = {}
+    for match in _META_OG_RE.finditer(html):
+        key = match.group(1).lower()
+        if key not in og:
+            og[key] = _unescape_meta(match.group(2))
+    title = title or str(og.get("og:title") or "").strip()
+    if not image_candidates:
+        image_candidates.append(str(og.get("og:image") or ""))
+    if price is None:
+        price = _to_price(og.get("product:price:amount") or og.get("og:price:amount"))
+
+    # 3) Текст страницы (markdown) — имя товара, цена, рейтинг, доставка.
+    if not title:
+        for line in markdown.splitlines():
+            line = line.strip("#*-> \t").strip()
+            if len(line) >= 12:
+                title = line[:160]
+                break
+    head_text = markdown[:20000]
+    if price is None:
+        match = _PRICE_TEXT_RE.search(head_text)
+        if match:
+            price = _to_price(match.group(1))
+    if rating is None:
+        match = _RATING_TEXT_RE.search(head_text)
+        if match:
+            rating = _to_rating(match.group(1))
+    delivery_info = ""
+    match = _DELIVERY_LINE_RE.search(head_text)
+    if match:
+        delivery_info = re.sub(r"\s+", " ", match.group(0)).strip()[:160]
+
+    # Картинки страницы (media.images обхода) — последний приоритет фото.
+    image_candidates.extend(str(src) for src in (media or []) if str(src or "").strip())
+
+    if not title and price is None:
+        return None
+
+    # Бейдж продавца: ритейл-сайт — «Офиц. магазин / Ритейл»; на маркетплейсе
+    # продавец-площадка (или неизвестный) — «Офиц. магазин», чужой — «Сторонний
+    # продавец»; на прочих сайтах бейдж не ставим.
+    seller_badge = ""
+    if shop_matches_scope(url, "retail"):
+        seller_badge = "Офиц. магазин / Ритейл"
+    elif shop_matches_scope(url, "marketplaces"):
+        seller_l = seller_name.lower()
+        own = any(brand in seller_l for brand in _MARKETPLACE_BRANDS)
+        seller_badge = "Офиц. магазин" if (not seller_name or own) else "Сторонний продавец"
+
+    card: dict[str, Any] = {
+        "title": (title or domain or url)[:200],
+        "url": url,
+        "marketplace": domain,
+    }
+    if price is not None:
+        card["price"] = round(price, 2)
+    image = _pick_product_image(image_candidates)
+    if image:
+        card["image"] = image
+    if seller_name:
+        card["seller_name"] = seller_name[:120]
+    if seller_badge:
+        card["seller_badge"] = seller_badge
+    if rating is not None:
+        card["rating"] = rating
+    if reviews_count is not None:
+        card["reviews_count"] = reviews_count
+    if in_stock is not None:
+        card["in_stock"] = in_stock
+    if delivery_info:
+        card["delivery_info"] = delivery_info
+    if reviews_sample:
+        card["reviews_sample"] = reviews_sample[:5]
+    return card
+

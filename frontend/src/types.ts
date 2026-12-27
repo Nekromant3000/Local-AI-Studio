@@ -89,6 +89,10 @@ export interface GroundingMetadata {
   groundingSupports?: GroundingSupport[];
   /** Расширение LAS: медиа-карточки (videos/images) для галереи над ответом. */
   media?: SearchMedia;
+  /** Расширение LAS: витрина «Вайб-шопинг» — карточки товаров над ответом. */
+  products?: ProductCard[];
+  /** Расширение LAS: сайт запросил капчу — кнопка «открыть профиль браузера». */
+  captcha_required?: boolean;
   [key: string]: unknown;
 }
 
@@ -341,6 +345,13 @@ export type ThinkingLevel = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "EXTRA_HIGH";
 
 export type SearchMode = "auto" | "always" | "deep";
 
+/** «Вайб-шопинг»: режим витрины — «Авто» (по покупко-продажному запросу) /
+ *  «Включён» (всегда). */
+export type ShopMode = "auto" | "on";
+
+/** «Вайб-шопинг»: фильтр площадок — ритейл с гарантией / маркетплейсы / везде. */
+export type ShopScope = "retail" | "marketplaces" | "all";
+
 /** Шаг 7.2: режим Python-песочницы (эфемерный, как useGlobalMemory, в JSON чата не пишется). */
 export type PythonMode = "auto" | "always" | "off";
 
@@ -405,6 +416,12 @@ export interface AppSettings extends LocalApiSettings {
   tavilyApiKey?: string;
   hasBraveApiKey?: boolean;
   hasTavilyApiKey?: boolean;
+  /** «Вайб-шопинг»: режим витрины товаров («Авто» / «Включён»). */
+  vibeShoppingMode?: ShopMode;
+  /** «Вайб-шопинг»: фильтр площадок (ритейл / маркетплейсы / везде). */
+  shopScope?: ShopScope;
+  /** «Вайб-шопинг»: город / ПВЗ для витрины (по умолчанию «Тольятти»). */
+  shopCity?: string;
   /** Сетевой доступ: сервер слушает 0.0.0.0:8000 (применяется после перезапуска). */
   networkAccessEnabled?: boolean;
   /** PIN задан (сам PIN наружу не отдаётся). */
@@ -677,6 +694,33 @@ export interface SearchMedia {
   images?: SearchMediaCard[];
 }
 
+/** Карточка товара «Вайб-шопинг» (JSON-LD/OpenGraph страницы площадки). */
+export interface ProductCard {
+  title: string;
+  url: string;
+  /** Цена в рублях (число; форматирует фронт: «27 189 ₽»). */
+  price?: number;
+  /** Главное фото товара (без логотипов/иконок). */
+  image?: string;
+  /** Чистый домен площадки: dns-shop.ru, wildberries.ru… */
+  marketplace?: string;
+  /** Продавец из offers.seller (если площадка раскрывает). */
+  sellerName?: string;
+  /** «Офиц. магазин / Ритейл» | «Офиц. магазин» | «Сторонний продавец». */
+  sellerBadge?: string;
+  rating?: number;
+  reviewsCount?: number;
+  inStock?: boolean;
+  deliveryInfo?: string;
+  /** До 5 отзывов с датами (author/rating/text/date). */
+  reviewsSample?: Array<{
+    author?: string;
+    rating?: number;
+    text?: string;
+    date?: string;
+  }>;
+}
+
 export interface SearchDoneEvent {
   type: "search_done";
   round: number;
@@ -684,6 +728,10 @@ export interface SearchDoneEvent {
   sources: SearchSourceEvent[];
   /** Медиа-карточки, если запрос касался видео/стримов/обзоров/музыки/картинок. */
   media?: SearchMedia;
+  /** Витрина «Вайб-шопинг»: карточки товаров над ответом модели. */
+  products?: ProductCard[];
+  /** Сайт упёрся в капчу/антибот: фронт предлагает открыть профиль браузера. */
+  captcha_required?: boolean;
 }
 
 export interface SearchErrorEvent {
@@ -867,6 +915,10 @@ export interface SearchProgress {
   totalSources: number;
   /** Медиа-карточки (videos / images) из события search_done. */
   media?: SearchMedia;
+  /** Карточки товаров «Вайб-шопинг» из события search_done. */
+  products?: ProductCard[];
+  /** Капча/антибот на странице товара (кнопка «открыть профиль браузера»). */
+  captchaRequired?: boolean;
   message?: string;
   /** Шаги live-трассировки, накопленные за текущую генерацию. */
   traceSteps?: TraceStep[];

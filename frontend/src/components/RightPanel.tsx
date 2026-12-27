@@ -27,6 +27,7 @@ import {
   Save,
   Search,
   Send,
+  ShoppingBag,
   Sparkles,
   Square,
   Stethoscope,
@@ -40,7 +41,7 @@ import { api, extractErrorMessage } from "../lib/api";
 import type { CatalogModel } from "../lib/api";
 import { useAppStore, useLocalSettings } from "../store/useAppStore";
 import { formatNumber } from "../lib/format";
-import type { AuthStatus, DeviceRecord, HarnessPreset, HarnessSettings, PythonMode, ResponseVerbosity, SearchMode, SearchProvider, SystemPreset, ThinkingLevel } from "../types";
+import type { AuthStatus, DeviceRecord, HarnessPreset, HarnessSettings, PythonMode, ResponseVerbosity, SearchMode, SearchProvider, ShopMode, ShopScope, SystemPreset, ThinkingLevel } from "../types";
 import CompactionModal from "./CompactionModal";
 import FolderBrowserModal from "./FolderBrowserModal";
 import Modal from "./Modal";
@@ -372,6 +373,18 @@ const SEARCH_MODE_OPTIONS: Array<{ value: SearchMode; label: string; hint: strin
   },
 ];
 
+// «Вайб-шопинг»: режим витрины и фильтр площадок (глобальные настройки).
+const SHOP_MODE_OPTIONS: Array<{ value: ShopMode; label: string; hint: string }> = [
+  { value: "auto", label: "Авто", hint: "Карточки товаров появляются на покупко-продажные запросы: «купить», «цена», названия площадок" },
+  { value: "on", label: "Включён", hint: "Витрина товаров под каждым ответом с веб-поиском" },
+];
+
+const SHOP_SCOPE_OPTIONS: Array<{ value: ShopScope; label: string; hint: string }> = [
+  { value: "retail", label: "Ритейл с гарантией", hint: "dns-shop.ru, citilink.ru, mvideo.ru, eldorado.ru, re-store.ru" },
+  { value: "marketplaces", label: "Маркетплейсы", hint: "wildberries.ru, ozon.ru, market.yandex.ru" },
+  { value: "all", label: "Везде (Авто)", hint: "Ритейл с гарантией + маркетплейсы" },
+];
+
 // Стильverbosity ответа: жёсткая директива в системном промпте (backend/app/llm.py).
 const RESPONSE_VERBOSITY_OPTIONS: Array<{ value: ResponseVerbosity; label: string; hint: string }> = [
   { value: "concise", label: "По делу", hint: "Без вступлений, воды и пересказов: только результат и суть (по умолчанию)" },
@@ -492,6 +505,9 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const hasBraveApiKey = useAppStore((state) => state.settings.hasBraveApiKey);
   const hasTavilyApiKey = useAppStore((state) => state.settings.hasTavilyApiKey);
   const updateGlobalSettings = useAppStore((state) => state.updateGlobalSettings);
+  const vibeShoppingMode = useAppStore((state) => state.settings.vibeShoppingMode ?? "auto");
+  const shopScope = useAppStore((state) => state.settings.shopScope ?? "all");
+  const shopCity = useAppStore((state) => state.settings.shopCity ?? "");
   const pythonMode = useAppStore((state) => state.pythonMode);
   const setPythonMode = useAppStore((state) => state.setPythonMode);
   const activeId = useAppStore((state) => state.activeId);
@@ -520,6 +536,9 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
   const [searxngDraft, setSearxngDraft] = useState(searxngUrl);
   const [searchKeyDraft, setSearchKeyDraft] = useState("");
   const [searchKeySaving, setSearchKeySaving] = useState(false);
+  // «Вайб-шопинг»: город/ПВЗ (черновик поля) и состояние кнопки браузера.
+  const [shopCityDraft, setShopCityDraft] = useState(shopCity);
+  const [browserOpening, setBrowserOpening] = useState(false);
   const [instructionModalOpen, setInstructionModalOpen] = useState(false);
   const [compactionModalOpen, setCompactionModalOpen] = useState(false);
   const [presets, setPresets] = useState<SystemPreset[]>([]);
@@ -1662,6 +1681,34 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
     setNotice("Адрес SearXNG сохранён");
   };
 
+  // «Вайб-шопинг»: город/ПВЗ для витрины товаров (пустое значение — дефолт).
+  const commitShopCity = () => {
+    const value = shopCityDraft.trim() || "Тольятти";
+    setShopCityDraft(value);
+    if (value === shopCity) return;
+    void updateGlobalSettings({ shopCity: value });
+    setNotice("Город / ПВЗ сохранён");
+  };
+
+  // Видимое окно Chromium с постоянным профилем ./crawl4ai_profile: капча,
+  // город/ПВЗ и аккаунты вручную; cookies остаются для фонового Crawl4AI.
+  const openBrowserProfile = async () => {
+    if (browserOpening) return;
+    setBrowserOpening(true);
+    try {
+      const result = await api.openBrowserProfile();
+      setNotice(
+        result.alreadyOpen
+          ? "Окно браузера уже открыто"
+          : "Окно Chromium открыто: капча, город/ПВЗ и аккаунты — в нём",
+      );
+    } catch (error) {
+      setError(extractErrorMessage(error) || "Не удалось открыть профиль браузера");
+    } finally {
+      setBrowserOpening(false);
+    }
+  };
+
   const saveSearchKey = async () => {
     const key = searchKeyDraft.trim();
     if (!key || searchKeySaving) return;
@@ -2791,6 +2838,107 @@ export default function RightPanel({ onClose, overlay }: RightPanelProps) {
                 </div>
               </div>
             ) : null}
+          </div>
+        </Section>
+
+        <Section title="Вайб-шопинг" icon={<ShoppingBag size={12} />}>
+          <div className="space-y-2.5">
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Режим
+              </label>
+              <div className="flex flex-wrap gap-1">
+                {SHOP_MODE_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    title={option.hint}
+                    className={clsx("chip py-0.5 text-[9.5px]", {
+                      "border-accent-400/40 bg-accent-500/10 text-accent-200":
+                        vibeShoppingMode === option.value,
+                    })}
+                    onClick={() =>
+                      void updateGlobalSettings({ vibeShoppingMode: option.value })
+                    }
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Площадки
+              </label>
+              <div className="flex flex-wrap gap-1">
+                {SHOP_SCOPE_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    title={option.hint}
+                    className={clsx("chip py-0.5 text-[9.5px]", {
+                      "border-accent-400/40 bg-accent-500/10 text-accent-200":
+                        shopScope === option.value,
+                    })}
+                    onClick={() => void updateGlobalSettings({ shopScope: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[9.5px] uppercase tracking-wider text-ink-500">
+                Город / ПВЗ
+              </label>
+              <div className="flex gap-1.5">
+                <input
+                  className="field text-[11px]"
+                  value={shopCityDraft}
+                  onChange={(event) => setShopCityDraft(event.target.value)}
+                  onBlur={commitShopCity}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      commitShopCity();
+                    }
+                  }}
+                  placeholder="Тольятти"
+                />
+                <button
+                  type="button"
+                  className="btn h-[34px] px-2"
+                  onClick={commitShopCity}
+                  title="Сохранить город / ПВЗ"
+                >
+                  <Save size={12} />
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="btn w-full justify-center py-1.5 text-[10px]"
+              onClick={() => void openBrowserProfile()}
+              disabled={browserOpening}
+              title="Видимое окно Chromium с профилем ./crawl4ai_profile: капча, город/ПВЗ, аккаунты"
+            >
+              {browserOpening ? (
+                <Loader2 size={12} className="spin" />
+              ) : (
+                <span aria-hidden>🌐</span>
+              )}
+              Профиль браузера (Город / Аккаунты)
+            </button>
+
+            <div className="rounded-lg border border-white/[0.07] bg-white/[0.018] px-2.5 py-2 text-[9px] leading-relaxed text-ink-500">
+              Карточки товаров с ценой, бейджем продавца и рейтингом появляются над
+              ответом при веб-поиске. Если сайт запросил капчу — на карточках появится
+              кнопка открытия профиля браузера: тот же постоянный профиль, что и у
+              фонового Crawl4AI (./crawl4ai_profile).
+            </div>
           </div>
         </Section>
 

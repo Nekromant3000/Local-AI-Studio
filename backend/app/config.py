@@ -111,6 +111,16 @@ DEFAULT_SEARCH_PROVIDER = "searxng_crawl"
 SEARCH_MODES = ("auto", "always", "deep")
 DEFAULT_SEARCH_MODE = "auto"
 
+# «Вайб-шопинг» (Этап 1): режим подбора товаров и фильтр площадок.
+# Авто — карточки товаров только в shopping-запросах («купи», «сколько стоит»);
+# Включён — подбор к каждому веб-поиску. Город/ПВЗ — для доставки и видимого
+# браузера (POST /api/search/open-browser-profile).
+SHOP_MODES = ("auto", "on")
+DEFAULT_SHOP_MODE = "auto"
+SHOP_SCOPES = ("retail", "marketplaces", "all")
+DEFAULT_SHOP_SCOPE = "all"
+DEFAULT_SHOP_CITY = "Тольятти"
+
 # CLI-агент (Харнес): внешний командный агент (opencode / claude / gemini /
 # custom), запускаемый в рабочей папке чата. Настройки видны и редактируются
 # ТОЛЬКО локальным ПК или доверенным устройством (is_local or is_trusted).
@@ -157,6 +167,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tavilyApiKey": "",
     "searchEnabled": False,
     "searchMode": DEFAULT_SEARCH_MODE,
+    # «Вайб-шопинг»: режим (auto/on), фильтр площадок (retail/marketplaces/all)
+    # и город/ПВЗ по умолчанию (RightPanel → глобальные настройки).
+    "vibeShoppingMode": DEFAULT_SHOP_MODE,
+    "shopScope": DEFAULT_SHOP_SCOPE,
+    "shopCity": DEFAULT_SHOP_CITY,
     "responseVerbosity": "concise",
     # «Чистый русский» (по умолчанию включён): системная директива против
     # CJK-иероглифов и случайных англицизмов в русских ответах (llm.py).
@@ -244,6 +259,17 @@ def load_settings() -> dict[str, Any]:
     )
     mode = str(settings.get("searchMode") or "").strip().lower()
     settings["searchMode"] = mode if mode in SEARCH_MODES else DEFAULT_SEARCH_MODE
+    # «Вайб-шопинг»: режим/фильтр площадок — из whitelist, город — непустая строка.
+    shop_mode = str(settings.get("vibeShoppingMode") or "").strip().lower()
+    settings["vibeShoppingMode"] = (
+        shop_mode if shop_mode in SHOP_MODES else DEFAULT_SHOP_MODE
+    )
+    shop_scope = str(settings.get("shopScope") or "").strip().lower()
+    settings["shopScope"] = (
+        shop_scope if shop_scope in SHOP_SCOPES else DEFAULT_SHOP_SCOPE
+    )
+    shop_city = str(settings.get("shopCity") or "").strip()
+    settings["shopCity"] = shop_city or DEFAULT_SHOP_CITY
     # CLI-агент (Харнес): валидация пресета и дефолты кастомной команды.
     preset = str(settings.get("harnessPreset") or "").strip().lower()
     settings["harnessPreset"] = (

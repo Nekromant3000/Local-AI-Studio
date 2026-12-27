@@ -747,6 +747,12 @@ export const api = {
     });
   },
 
+  /** «Вайб-шопинг»: видимое окно Chromium с постоянным профилем (капча,
+   *  город/ПВЗ, аккаунты). Повторный вызов при открытом окне — alreadyOpen. */
+  openBrowserProfile(): Promise<{ ok: boolean; pid?: number; alreadyOpen?: boolean }> {
+    return request(`/search/open-browser-profile`, { method: "POST" });
+  },
+
   selectChatDir(): Promise<{
     ok: boolean;
     cancelled?: boolean;

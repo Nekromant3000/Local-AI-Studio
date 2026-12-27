@@ -32,6 +32,11 @@ from ..config import (
     HARNESS_PRESETS,
     SEARCH_MODES,
     SEARCH_PROVIDERS,
+    DEFAULT_SHOP_CITY,
+    DEFAULT_SHOP_MODE,
+    DEFAULT_SHOP_SCOPE,
+    SHOP_MODES,
+    SHOP_SCOPES,
     normalize_thinking_level,
     public_settings,
     load_settings,
@@ -111,6 +116,10 @@ class SettingsUpdate(BaseModel):
     searxngUrl: str | None = None
     braveApiKey: str | None = None
     tavilyApiKey: str | None = None
+    # «Вайб-шопинг» (Этап 1): режим, фильтр площадок, город/ПВЗ.
+    vibeShoppingMode: str | None = None
+    shopScope: str | None = None
+    shopCity: str | None = None
 
 
 class SystemPresetBody(BaseModel):
@@ -177,6 +186,14 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
     mode = str(changed.get("searchMode") or "").strip().lower()
     if changed.get("searchMode") is not None and mode and mode not in SEARCH_MODES:
         raise HTTPException(400, "Режим поиска: auto | always | deep")
+    # «Вайб-шопинг»: режим и фильтр площадок проверяем заранее (load_settings
+    # тихо вернёт дефолт при мусоре).
+    shop_mode = str(changed.get("vibeShoppingMode") or "").strip().lower()
+    if changed.get("vibeShoppingMode") is not None and shop_mode and shop_mode not in SHOP_MODES:
+        raise HTTPException(400, "Режим вайб-шопинга: auto | on")
+    shop_scope = str(changed.get("shopScope") or "").strip().lower()
+    if changed.get("shopScope") is not None and shop_scope and shop_scope not in SHOP_SCOPES:
+        raise HTTPException(400, "Фильтр площадок: retail | marketplaces | all")
     searxng = str(changed.get("searxngUrl") or "").strip()
     if changed.get("searxngUrl") is not None and searxng:
         if "://" not in searxng and not searxng.startswith("localhost"):
@@ -196,12 +213,24 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
         if clear_flag:
             current[key] = ""
 
-    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext", "searchEnabled", "searchMode", "responseVerbosity", "cleanRussian", "diagnosticMode", "searchProvider", "searxngUrl"):
+    for key in ("model", "reasoningMode", "thinkingLevel", "temperature", "maxOutputTokens", "topP", "sendAttachments", "contextWindow", "urlContext", "searchEnabled", "searchMode", "responseVerbosity", "cleanRussian", "diagnosticMode", "searchProvider", "searxngUrl", "vibeShoppingMode", "shopScope", "shopCity"):
         if key in changed and changed[key] is not None:
             current[key] = changed[key]
 
     current["cleanRussian"] = bool(current.get("cleanRussian", True))
     current["diagnosticMode"] = bool(current.get("diagnosticMode", False))
+    # «Вайб-шопинг»: нормализация после копирования (город — непустая строка).
+    current["vibeShoppingMode"] = (
+        str(current.get("vibeShoppingMode") or "").strip().lower()
+        if str(current.get("vibeShoppingMode") or "").strip().lower() in SHOP_MODES
+        else DEFAULT_SHOP_MODE
+    )
+    current["shopScope"] = (
+        str(current.get("shopScope") or "").strip().lower()
+        if str(current.get("shopScope") or "").strip().lower() in SHOP_SCOPES
+        else DEFAULT_SHOP_SCOPE
+    )
+    current["shopCity"] = str(current.get("shopCity") or "").strip() or DEFAULT_SHOP_CITY
     current["thinkingLevel"] = normalize_thinking_level(current.get("thinkingLevel"))
     current["responseVerbosity"] = normalize_verbosity(current.get("responseVerbosity"))
     current["reasoningMode"] = current["thinkingLevel"] != "NONE"
@@ -213,6 +242,60 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
 
     saved = save_settings(current)
     return {"settings": public_settings(saved), "chatDir": str(CHAT_DIR)}
+
+
+# ─── Вайб-шопинг: видимое окно браузера с постоянным профилем ───────────────
+# POST /api/search/open-browser-profile запускает open_browser_profile.py
+# (корень проекта) через .crawl4ai_venv\Scripts\pythonw.exe — видимое окно
+# Chromium с тем же постоянным профилем ./crawl4ai_profile, что и фоновый
+# Crawl4AI: пользователь вручную проходит капчу, выбирает город/ПВЗ и входит
+# в аккаунты, а cookies остаются для фоновых обходов. Одиночный инстанс:
+# глобальный Popen-хендл (повторный вызов, пока окно живо, — no-op).
+
+
+_browser_profile_proc: subprocess.Popen[bytes] | None = None
+
+
+@router.post("/search/open-browser-profile")
+async def open_browser_profile() -> dict[str, Any]:
+    """Открывает видимое окно Chromium с профилем ./crawl4ai_profile.
+
+    Окно живёт, пока пользователь его не закроет; ошибки запуска пишутся в
+    ``open_browser_profile.log`` в корне проекта (pythonw — без консоли)."""
+    global _browser_profile_proc
+    proc = _browser_profile_proc
+    if proc is not None and proc.poll() is None:
+        return {"ok": True, "alreadyOpen": True, "pid": proc.pid}
+
+    venv_dir = PROJECT_ROOT / ".crawl4ai_venv" / "Scripts"
+    launcher = venv_dir / "pythonw.exe"
+    if not launcher.is_file():
+        launcher = venv_dir / "python.exe"
+    script = PROJECT_ROOT / "open_browser_profile.py"
+    if not launcher.is_file() or not script.is_file():
+        raise HTTPException(
+            500,
+            "Браузерный профиль недоступен: нет .crawl4ai_venv\\Scripts\\pythonw.exe "
+            "или open_browser_profile.py в корне проекта",
+        )
+
+    def _spawn() -> subprocess.Popen[bytes]:
+        # Лог отдельным файлом: pythonw не имеет консоли, stderr не перехватить.
+        log_file = open(PROJECT_ROOT / "open_browser_profile.log", "ab")
+        try:
+            return subprocess.Popen(
+                [str(launcher), str(script)],
+                cwd=str(PROJECT_ROOT),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        finally:
+            log_file.close()
+
+    proc = await run_in_threadpool(_spawn)
+    _browser_profile_proc = proc
+    return {"ok": True, "pid": proc.pid}
 
 
 # ─── Браузерное расширение: захват страницы активной вкладки ────────────────

@@ -15,6 +15,7 @@ import { useAppStore } from "../store/useAppStore";
 import type { SearchProgress } from "../types";
 import MarkdownView from "./MarkdownView";
 import MediaGallery from "./MediaGallery";
+import ProductCards from "./ProductCards";
 import PythonRunFrames from "./PythonRunFrames";
 import HarnessRunFrames from "./HarnessRunFrames";
 
@@ -159,6 +160,11 @@ export default function StreamingMessage() {
         {/* CLI-агент (Харнес): живые запуски внешнего агента — до текста ответа */}
         {streaming.harnessRuns.length ? (
           <HarnessRunFrames runs={streaming.harnessRuns} chatId={activeId ?? undefined} />
+        ) : null}
+
+        {/* Витрина «Вайб-шопинг» из search_done — над ответом модели */}
+        {search?.products?.length || search?.captchaRequired ? (
+          <ProductCards products={search.products} captchaRequired={search.captchaRequired} />
         ) : null}
 
         {/* Шаг 3: медиа-галерея из search_done — над ответом модели */}

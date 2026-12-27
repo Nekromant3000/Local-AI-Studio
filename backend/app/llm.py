@@ -1380,14 +1380,18 @@ def build_grounding_metadata(
     sources: list[dict[str, Any]],
     content: str,
     media: dict[str, Any] | None = None,
+    products: list[dict[str, Any]] | None = None,
+    captcha_required: bool = False,
 ) -> dict[str, Any]:
     """Метаданиз поиска в нативном GAS-формате: webSearchQueries / groundingChunks /
     groundingSupports — ответ модели остаётся совместимым с Google AI Studio.
 
-    Дополнительные поля web-чанка (snippet/author/publishedDate/domain) и ключ
-    ``media`` (видео/картинки для галереи) Gemini API игнорирует, а фронтенд LAS
-    читает их для ховер-тултипов источников и медиа-галереи — так метаданные
-    переживают сохранение чата и работают в истории без SSE.
+    Дополнительные поля web-чанка (snippet/author/publishedDate/domain) и ключи
+    ``media`` (видео/картинки для галереи), ``products`` (витрина «Вайб-шопинг»)
+    и ``captcha_required`` (сайт запросил капчу — фронт покажет кнопку открытия
+    профиля браузера) Gemini API игнорирует, а фронтенд LAS читает их для
+    ховер-тултипов источников, медиа-галереи и карточек товаров — так
+    метаданные переживают сохранение чата и работают в истории без SSE.
     """
     grounding_chunks: list[dict[str, Any]] = []
     for source in sources:
@@ -1415,6 +1419,10 @@ def build_grounding_metadata(
     }
     if media:
         metadata["media"] = media
+    if products:
+        metadata["products"] = products
+    if captcha_required:
+        metadata["captcha_required"] = True
     return metadata
 
 
@@ -1465,6 +1473,8 @@ async def iter_search_events(
                         "sources": [],
                         "stoppedAfterRound1": True,
                         "media": {},
+                        "products": [],
+                        "captcha_required": False,
                         "diagnostics": diagnostics,
                     }
                     return
@@ -1504,11 +1514,18 @@ async def iter_search_events(
         media = await search_service.collect_media_cards(
             question, queries, settings=settings
         )
+    # Витрина «Вайб-шопинг»: карточки товаров + флаг капчи (в режиме «Включён»
+    # собираются всегда, в «Авто» — на покупко-продажный запрос).
+    shopping = await search_service.collect_product_cards(
+        question, queries, settings=settings
+    )
     yield {
         "type": "done",
         "queries": queries,
         "sources": sources,
         "media": media,
+        "products": shopping.get("products") or [],
+        "captcha_required": bool(shopping.get("captcha_required")),
         "diagnostics": diagnostics,
     }
 

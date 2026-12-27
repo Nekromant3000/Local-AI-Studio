@@ -16,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import clsx from "clsx";
-import type { DisplayTurn, GroundingMetadata, SearchMedia } from "../types";
+import type { DisplayTurn, GroundingMetadata, ProductCard, SearchMedia } from "../types";
 import { formatDateTime } from "../lib/format";
 import { isThought } from "../lib/frames";
 import { api, extractErrorMessage } from "../lib/api";
@@ -28,6 +28,7 @@ import ConfirmDialog from "./ConfirmDialog";
 import CopyButton from "./CopyButton";
 import MarkdownView, { type CitationSource } from "./MarkdownView";
 import MediaGallery from "./MediaGallery";
+import ProductCards from "./ProductCards";
 import PythonRunFrames from "./PythonRunFrames";
 import HarnessRunFrames from "./HarnessRunFrames";
 import RequestInspectorModal from "./RequestInspectorModal";
@@ -60,11 +61,15 @@ function cleanLabel(value?: string | null): string {
   return text;
 }
 
-/** Источники/запросы/медиа из GAS-совместимого groundingMetadata (работает и для архивных GAS-чатов). */
+/** Источники/запросы/медиа/товары из GAS-совместимого groundingMetadata (работает и для архивных GAS-чатов). */
 function readGrounding(metadata: GroundingMetadata | null | undefined): {
   sources: CitationSource[];
   queries: string[];
   media?: SearchMedia;
+  /** Витрина «Вайб-шопинг»: карточки товаров над ответом. */
+  products?: ProductCard[];
+  /** Сайт запросил капчу: кнопка «открыть профиль браузера». */
+  captchaRequired?: boolean;
 } | null {
   if (!metadata || typeof metadata !== "object") return null;
   const sources = (metadata.groundingChunks ?? [])
@@ -89,8 +94,18 @@ function readGrounding(metadata: GroundingMetadata | null | undefined): {
   const hasMedia = Boolean(
     media && ((media.videos?.length ?? 0) + (media.images?.length ?? 0)) > 0,
   );
-  if (!sources.length && !queries.length && !hasMedia) return null;
-  return { sources, queries, media: hasMedia ? media : undefined };
+  // «Вайб-шопинг»: карточки товаров и флаг капчи (пишет бэкенд, GAS игнорирует).
+  const products = (metadata.products ?? []).filter((card) => Boolean(card?.url));
+  const captchaRequired = Boolean(metadata.captcha_required);
+  if (!sources.length && !queries.length && !hasMedia && !products.length && !captchaRequired)
+    return null;
+  return {
+    sources,
+    queries,
+    media: hasMedia ? media : undefined,
+    products: products.length ? products : undefined,
+    captchaRequired: captchaRequired || undefined,
+  };
 }
 
 export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps) {
@@ -401,6 +416,11 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
   // фреймами над текстом; у model остаются внутри, но вертикальным столбиком).
   const textBody = (
     <>
+      {/* Витрина «Вайб-шопинг»: карточки товаров (+ плашка капчи) — над ответом */}
+      {grounding?.products?.length || grounding?.captchaRequired ? (
+        <ProductCards products={grounding.products} captchaRequired={grounding.captchaRequired} />
+      ) : null}
+
       {/* Шаг 3: медиа-галерея (видео/картинки поиска) — над ответом модели */}
       {grounding?.media ? <MediaGallery media={grounding.media} /> : null}
 
@@ -428,11 +448,13 @@ export default function MessageFrame({ turn, turns, chatId }: MessageFrameProps)
         !mainChunk?.executableCode?.code &&
         !mainChunk?.codeExecutionResult?.output &&
         // Этап 2: «Пустой фрейм» только если реально пусто — без мыслей,
-        // Python-шагов, медиа-галереи и признака перебивания (steer).
+        // Python-шагов, медиа-галереи, витрины товаров и признака перебивания.
         !turn.thoughtIndices.length &&
         !mainChunk?.pythonRuns?.length &&
         !mainChunk?.harnessRuns?.length &&
         !grounding?.media &&
+        !grounding?.products?.length &&
+        !grounding?.captchaRequired &&
         !steered ? (
         <div className="py-1 text-[12.5px] italic text-ink-500">Пустой фрейм</div>
       ) : null}

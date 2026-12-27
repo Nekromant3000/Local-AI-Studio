@@ -285,6 +285,10 @@ const defaultSettings: AppSettings = {
   searchMode: "auto",
   searchProvider: "searxng_crawl",
   searxngUrl: "",
+  // «Вайб-шопинг»: дефолты совпадают с бэкендом (config.py :: DEFAULT_SETTINGS).
+  vibeShoppingMode: "auto",
+  shopScope: "all",
+  shopCity: "Тольятти",
   hasApiKey: false,
   responseVerbosity: "concise",
   cleanRussian: true,
@@ -1744,6 +1748,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
                     totalSources: event.sources.length,
                     // Медиа-карточки (videos / images) для фронтенда.
                     media: event.media ?? {},
+                    // Витрина «Вайб-шопинг»: карточки товаров + флаг капчи.
+                    products: event.products ?? [],
+                    captchaRequired: Boolean(event.captcha_required),
                   };
                 } else {
                   search = { ...prev, phase: "error", message: event.message };

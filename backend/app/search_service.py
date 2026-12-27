@@ -64,11 +64,15 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import (
     DEFAULT_SEARCH_PROVIDER,
+    DEFAULT_SHOP_MODE,
+    DEFAULT_SHOP_SCOPE,
     SEARCH_DEEP_BUDGET_TOKENS,
     SEARCH_DEEP_ROUND1_QUERIES,
     SEARCH_DEEP_ROUNDS,
     SEARCH_DEEP_SHORT_SNIPPET_TOKENS,
     SEARCH_PROVIDERS,
+    SHOP_MODES,
+    SHOP_SCOPES,
     load_settings,
 )
 from .tokens import count_tokens
@@ -780,6 +784,183 @@ async def collect_media_cards(
         except Exception:
             continue
     return media
+
+
+# ---------------------------------------------------------------------------
+# Вайб-шопинг (Этап 1): карточки товаров для витрины над ответом модели
+# ---------------------------------------------------------------------------
+
+# Сколько карточек отдаём фронтенду и сколько URL-кандидатов обходим через
+# Crawl4AI (каждый обход — до SHOP_FETCH_TIMEOUT секунд, best-effort, параллельно).
+SHOP_PRODUCTS_LIMIT = 6
+SHOP_CANDIDATE_LIMIT = 10
+SHOP_FETCH_TIMEOUT = 15.0
+
+# Запрос про покупки/товары/площадки? Режим «Авто» запускает витрину только
+# при срабатывании; режим «Включён» — всегда.
+_SHOPPING_INTENT_RE = re.compile(
+    r"\b(?:купить|покупк\w*|приобрест\w*|заказать|заказ\w*|корзин\w*|"
+    r"цен\w*|стоимост\w*|сколько\s+стоит|магазин\w*|маркетплейс\w*|"
+    r"распродаж\w*|скидк\w*|"
+    r"wildberries|озон|ozon|яндекс\s+маркет|yandex\s+market|"
+    r"dns-shop|ситилинк|citilink|мвидео|mvideo|эльдорадо|eldorado|re-store)\b",
+    re.IGNORECASE,
+)
+
+
+def wants_shopping(question: str) -> bool:
+    """Запрос касается покупки/товара/цены или торговая площадка упомянута?"""
+    return bool(_SHOPPING_INTENT_RE.search(question or ""))
+
+
+def _product_card_to_frontend(url: str, card: dict[str, Any]) -> dict[str, Any]:
+    """Карточка экстрактора (snake_case) → camelCase для фронтенда.
+
+    Пустые поля не добавляем: фронт рисует только заполненные строки.
+    """
+    result: dict[str, Any] = {
+        "title": str(card.get("title") or "").strip()[:200],
+        "url": str(card.get("url") or url).strip(),
+    }
+    marketplace = str(card.get("marketplace") or "").strip()
+    if marketplace:
+        result["marketplace"] = marketplace
+    price = card.get("price")
+    if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0:
+        result["price"] = round(float(price), 2)
+    image = str(card.get("image") or "").strip()
+    if image:
+        result["image"] = image
+    seller_name = str(card.get("seller_name") or "").strip()
+    if seller_name:
+        result["sellerName"] = seller_name[:120]
+    seller_badge = str(card.get("seller_badge") or "").strip()
+    if seller_badge:
+        result["sellerBadge"] = seller_badge
+    rating = card.get("rating")
+    if isinstance(rating, (int, float)) and not isinstance(rating, bool) and rating > 0:
+        result["rating"] = round(float(rating), 1)
+    reviews_count = card.get("reviews_count")
+    if isinstance(reviews_count, int) and not isinstance(reviews_count, bool) and reviews_count > 0:
+        result["reviewsCount"] = reviews_count
+    in_stock = card.get("in_stock")
+    if isinstance(in_stock, bool):
+        result["inStock"] = in_stock
+    delivery_info = str(card.get("delivery_info") or "").strip()
+    if delivery_info:
+        result["deliveryInfo"] = delivery_info[:200]
+    reviews_sample = card.get("reviews_sample")
+    if isinstance(reviews_sample, list) and reviews_sample:
+        result["reviewsSample"] = reviews_sample[:5]
+    return result
+
+
+async def collect_product_cards(
+    question: str,
+    queries: list[str],
+    *,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Витрина товаров: карточки продуктов над ответом модели.
+
+    Запускается, когда блок «Вайб-шопинг» включён (режим ``on``) или в режиме
+    ``auto`` на покупко-продажный запрос, и провайдер — локальный стек
+    ``searxng_crawl``: ищет через SearXNG, оставляет URL из фильтра площадок
+    (``shopScope``), открывает страницы через Crawl4AI и извлекает карточки
+    ``extract_product_card``. Карточка для фронтенда::
+
+        {"title", "url", "price" (₽), "image", "marketplace", "sellerName",
+         "sellerBadge", "rating", "reviewsCount", "inStock", "deliveryInfo",
+         "reviewsSample"}
+
+    Если хоть одна страница упёрлась в капчу/антибот — ``captcha_required``
+    (фронт покажет кнопку «открыть профиль браузера»). Возвращает
+    ``{"products": [...], "captcha_required": bool}``; при отказе, чужом
+    провайдере или не-покупковом запросе — пустой результат (витрина не ломает
+    основной поиск)."""
+    empty: dict[str, Any] = {"products": [], "captcha_required": False}
+    settings = settings or load_settings()
+    provider = str(settings.get("searchProvider") or DEFAULT_SEARCH_PROVIDER).strip().lower()
+    if provider != "searxng_crawl":
+        return empty
+    mode = str(settings.get("vibeShoppingMode") or DEFAULT_SHOP_MODE).strip().lower()
+    if mode not in SHOP_MODES:
+        mode = DEFAULT_SHOP_MODE
+    if mode == "auto" and not any(
+        wants_shopping(q) for q in [question, *(queries or [])] if q
+    ):
+        return empty
+    scope = str(settings.get("shopScope") or DEFAULT_SHOP_SCOPE).strip().lower()
+    if scope not in SHOP_SCOPES:
+        scope = DEFAULT_SHOP_SCOPE
+    from .services import searxng_crawl
+
+    try:
+        stack = await searxng_crawl.ensure_search_stack(wait_ready_seconds=10.0)
+        if not stack.get("searxng"):
+            return empty
+    except Exception as exc:
+        logger.debug("Вайб-шопинг: стек SearXNG недоступен: %s", exc)
+        return empty
+
+    base_query = next((q.strip() for q in queries if q and q.strip()), "") or str(question).strip()
+    base_query = base_query[:200]
+    try:
+        raw = await searxng_crawl.searxng_search(base_query, limit=SHOP_CANDIDATE_LIMIT * 2)
+    except Exception as exc:
+        logger.debug("Вайб-шопинг: поиск не ответил: %s", exc)
+        return empty
+
+    # Кандидаты: только площадки из фильтра (retail / marketplaces / all).
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        url = str(item.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        if not searxng_crawl.shop_matches_scope(url, scope):
+            continue
+        seen.add(url)
+        candidates.append(url)
+        if len(candidates) >= SHOP_CANDIDATE_LIMIT:
+            break
+    if not candidates:
+        return empty
+
+    # Обход страниц параллельно с таймаутом (best-effort: сбой = пропуск URL).
+    async def _fetch(url: str) -> dict[str, Any] | None:
+        try:
+            return await asyncio.wait_for(
+                searxng_crawl.crawl4ai_fetch(url), timeout=SHOP_FETCH_TIMEOUT
+            )
+        except Exception:
+            return None
+
+    pages = await asyncio.gather(*(_fetch(url) for url in candidates))
+
+    products: list[dict[str, Any]] = []
+    captcha_required = False
+    for url, page in zip(candidates, pages):
+        if page is None:
+            continue
+        if page.get("captcha"):
+            captcha_required = True
+            continue
+        card = searxng_crawl.extract_product_card(
+            url,
+            markdown=str(page.get("markdown") or ""),
+            html=str(page.get("html") or ""),
+            media=list(page.get("images") or []),
+        )
+        if not card:
+            continue
+        products.append(_product_card_to_frontend(url, card))
+        if len(products) >= SHOP_PRODUCTS_LIMIT:
+            break
+    logger.info(
+        "Вайб-шопинг: %d карточек (captcha_required=%s)", len(products), captcha_required
+    )
+    return {"products": products, "captcha_required": captcha_required}
 
 
 # ---------------------------------------------------------------------------
@@ -1741,6 +1922,8 @@ async def deep_research_events(
             "sources": [],
             "stoppedAfterRound1": True,
             "media": {},
+            "products": [],
+            "captcha_required": False,
             "diagnostics": diagnostics,
         }
         return
@@ -1853,11 +2036,15 @@ async def deep_research_events(
     # Медиа-карточки (videos / images) для запросов про видео, стримы, обзоры,
     # музыку и картинки — в метаданные финального события для фронтенда.
     media = await collect_media_cards(question, queries, settings=settings)
+    # Витрина товаров («Вайб-шопинг»): карточки продуктов + флаг капчи.
+    shopping = await collect_product_cards(question, queries, settings=settings)
     yield {
         "type": "done",
         "queries": queries,
         "sources": sources,
         "media": media,
+        "products": shopping.get("products") or [],
+        "captcha_required": bool(shopping.get("captcha_required")),
         "diagnostics": diagnostics,
     }
 
