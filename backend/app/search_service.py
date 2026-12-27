@@ -503,12 +503,14 @@ async def _wikipedia_search(
 async def _searxng_crawl_search(query: str, max_results: int) -> list[dict[str, Any]]:
     """Локальный стек «SearXNG + Crawl4AI»: при необходимости поднимает SearXNG
     (docker compose up -d searxng) и локальный сервер crawl4ai_server.py,
-    затем ищет через локальный SearXNG JSON API."""
+    затем ищет через локальный SearXNG JSON API. Запросы с ``site:``-операторами
+    при пустой выдаче повторяются без них (движки на цепочках операторов
+    дают ноль) — поиск не отдаёт 0 при живом интернете."""
     from .services import searxng_crawl
 
     try:
         await searxng_crawl.ensure_search_stack()
-        return await searxng_crawl.searxng_search(query, limit=max_results)
+        return await searxng_crawl.searxng_search_with_fallback(query, limit=max_results)
     except Exception as exc:
         raise SearchError(f"SearXNG + Crawl4AI (локально): {exc}") from exc
 
@@ -828,6 +830,9 @@ def wants_shopping(question: str) -> bool:
 # батарея/охлаждение для ноутбуков и смартфонов, замеры для наушников,
 # охлаждение/TGP/чипы памяти для комплектующих.
 SHOP_REVIEW_DOMAINS = ("notebookcheck.net", "rtings.com", "ixbt.com", "3dnews.ru")
+# Естественные названия сайтов-обзоров для Вектора В: цепочка операторов
+# ``site:`` даёт движкам ноль результатов, а слова — наоборот, выдают обзоры.
+SHOP_REVIEW_NAMES = ("Notebookcheck", "RTINGS", "iXBT", "3DNews")
 
 # Определение категории по тексту запроса (включая подсказки-бренды): нужно для
 # Вектора Б (категорийное слово вместо дорогого бренда) и Вектора В (тема замеров).
@@ -957,26 +962,40 @@ def _shop_planner_source(question: str, extra_queries: list[str] | None) -> str:
 
 
 def _shop_strip_city(text: str, city: str) -> str:
-    """Убрать «в <город>» из фразы модели: город добавляется к запросу отдельно
-    (иначе получается «MacBook … в Тольятти купить Тольятти site:…» с двойным
-    городом). Регистр не важен; если после вычистки пусто — оставляем как было."""
+    """Убрать город из фразы модели: «в <город>», а также голый город на краю
+    фразы. Город добавляется к запросу отдельно — иначе получается «MacBook …
+    в Тольятти купить Тольятти site:…» с двойным городом (модель приписывает
+    город к фразе и без предлога «в»). Регистр не важен; если после вычистки
+    пусто — оставляем как было."""
+    text = str(text or "")
     city_word = " ".join(str(city or "").split())[:40]
     if not city_word:
-        return str(text or "")
-    return re.sub(
-        r"\s+в\s+" + re.escape(city_word) + r"(?=\s|$)",
-        " ",
-        str(text or ""),
-        count=1,
-        flags=re.IGNORECASE,
-    ).strip()
+        return text
+    escaped = re.escape(city_word)
+    cleaned = re.sub(
+        r"\s+в\s+" + escaped + r"(?=\s|$)", " ", text, count=1, flags=re.IGNORECASE
+    )
+    cleaned = re.sub(
+        r"^\s*" + escaped + r"\s+", " ", cleaned, count=1, flags=re.IGNORECASE
+    )
+    cleaned = re.sub(
+        r"\s+" + escaped + r"\s*$", " ", cleaned, count=1, flags=re.IGNORECASE
+    )
+    cleaned = cleaned.strip()
+    return cleaned or text.strip()
 
 
 def _shop_site_clause(scope: str) -> str:
-    """Цепочка операторов ``site:`` по доменам фильтра площадок (scope)."""
+    """Один оператор ``site:`` по топ-домену фильтра площадок (scope).
+
+    Цепочка из всех доменов scope (8 операторов при «Везде») заставляет
+    движки SearXNG отдавать ноль результатов или мусор; один оператор —
+    наоборот, стабильно даёт товарные страницы (проверено эмпирически).
+    Для широкого охвата есть Вектор B с естественными названиями площадок."""
     from .services import searxng_crawl
 
-    return " ".join(f"site:{d}" for d in searxng_crawl.shop_scope_domains(scope))
+    domains = searxng_crawl.shop_scope_domains(scope)
+    return f"site:{domains[0]}" if domains else ""
 
 
 def _shop_url_domain(url: str) -> str:
@@ -995,14 +1014,19 @@ def plan_shopping_queries(
 ) -> dict[str, list[str]]:
     """Планировщик «Вайб-шопинга» (Этап 2): пакет запросов из трёх векторов.
 
-    * ``exact`` (A) — 2 запроса точной модели СТРОГО по доменам ``scope``
-      (первый — с городом/ПВЗ ``city``);
+    Компактные запросы: цепочки операторов ``site:`` заставляют движки SearXNG
+    отдавать ноль результатов, поэтому вместо них — естественные названия
+    площадок («DNS Ситилинк») и не более одного ``site:`` на запрос.
+
+    * ``exact`` (A) — 2 запроса точной модели: A1 — с городом/ПВЗ ``city`` и
+      естественными названиями площадок (без ``site:``); A2 — с единственным
+      ``site:``-оператором топ-домена ``scope``;
     * ``vibe`` (B) — 1–2 запроса по конструктивным/визуальным признакам БЕЗ
-      дорогого бренда (категорийное слово + характеристики + цвет), тот же
-      ``scope``;
-    * ``reviews`` (C) — 1 запрос независимых обзоров/замеров (Notebookcheck /
-      RTINGS / iXBT / 3DNews: батарея, охлаждение, TGP, чипы памяти — по
-      категории); пустой список, если категория неизвестна.
+      дорогого бренда (категорийное слово + характеристики + цвет) +
+      естественные названия площадок;
+    * ``reviews`` (C) — 1 запрос независимых обзоров/замеров (естественные
+      имена Notebookcheck / RTINGS / iXBT / 3DNews: батарея, охлаждение, TGP,
+      чипы памяти — по категории); пустой список, если категория неизвестна.
 
     ``extra_queries`` (запросы основного планировщика) — запасной источник
     названия модели и признаков, если в вопросе только «купи». Возвращает
@@ -1012,39 +1036,44 @@ def plan_shopping_queries(
     package: dict[str, list[str]] = {"exact": [], "vibe": [], "reviews": []}
     if not model:
         return package
+    from .services import searxng_crawl
+
     sites = _shop_site_clause(scope)
+    natural = " ".join(searxng_crawl.shop_scope_natural_names(scope))
     city_word = " ".join(str(city or "").split())[:40]
     # Город из фразы модели убираем: в запросах он добавляется отдельно.
     a_model = (_shop_strip_city(model, city) or model)[:100]
 
-    # Вектор A: точная модель строго по доменам scope; первый запрос — с городом.
+    # Вектор A1: точная модель + город + естественные названия площадок.
     package["exact"].append(
-        " ".join(p for p in (a_model, "купить", city_word) if p) + " " + sites
+        " ".join(p for p in (a_model, "купить", city_word, natural) if p)
     )
-    package["exact"].append(" ".join(p for p in (a_model, "цена") if p) + " " + sites)
+    # Вектор A2: та же модель с единственным site:-оператором топ-домена.
+    package["exact"].append(" ".join(p for p in (a_model, "цена", sites) if p))
 
-    # Вектор B: категория + характеристики/цвет без бренда, тот же scope
-    # (город — только в A1 и Плане Б, здесь не нужен).
+    # Вектор B: категория + характеристики/цвет без бренда + естественные
+    # названия площадок (город — только в A1 и Плане Б, здесь не нужен).
     category = _shop_category(source)
     category_word = _SHOP_CATEGORY_WORDS.get(category, "")
     if category_word:
         specs = _shop_specs(source)[:4]
         colors = _shop_colors(source)[:2]
         package["vibe"].append(
-            " ".join(p for p in (category_word, *specs, "купить") if p)
-            + " " + sites
+            " ".join(p for p in (category_word, *specs, "купить", natural) if p)
         )
         if colors:
             package["vibe"].append(
-                " ".join(p for p in (category_word, *specs, *colors, "купить") if p)
-                + " " + sites
+                " ".join(
+                    p for p in (category_word, *specs, *colors, "купить", natural) if p
+                )
             )
 
-    # Вектор В: независимые обзоры/замеры по сайтам-лабораториям.
+    # Вектор В: независимые обзоры/замеры — естественные имена лабораторий.
     theme = _SHOP_REVIEW_THEMES.get(category, "")
     if theme:
-        review_sites = " ".join(f"site:{d}" for d in SHOP_REVIEW_DOMAINS)
-        package["reviews"].append(f"{a_model} {theme}" + " " + review_sites)
+        package["reviews"].append(
+            f"{a_model} {theme} " + " ".join(SHOP_REVIEW_NAMES)
+        )
     return package
 
 
@@ -1247,7 +1276,9 @@ async def collect_review_sources(
     from .services import searxng_crawl
 
     try:
-        raw = await searxng_crawl.searxng_search(review_query, limit=max(2, int(limit)) + 2)
+        raw = await searxng_crawl.searxng_search_with_fallback(
+            review_query, limit=max(2, int(limit)) + 2, domains=SHOP_REVIEW_DOMAINS
+        )
     except Exception as exc:
         logger.debug("Вайб-шопинг: поиск обзоров не ответил: %s", exc)
         return []
@@ -1521,7 +1552,11 @@ async def collect_product_cards(
 
     async def _search(query: str) -> list[dict[str, Any]]:
         try:
-            return await searxng_crawl.searxng_search(query, limit=SHOP_CANDIDATE_LIMIT)
+            # Повтор без site:-операторов, если выдача пуста или вне scope —
+            # «витрина никогда не отдаёт 0 при живом интернете».
+            return await searxng_crawl.searxng_search_with_fallback(
+                query, limit=SHOP_CANDIDATE_LIMIT, domains=searxng_crawl.shop_scope_domains(scope)
+            )
         except Exception as exc:
             logger.debug("Вайб-шопинг: поиск «%.60s» не ответил: %s", query, exc)
             return []

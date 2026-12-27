@@ -1332,6 +1332,21 @@ SHOP_MARKETPLACE_DOMAINS = (
     "market.yandex.ru",
 )
 
+# Естественные (брендовые) названия площадок для компактных запросов: цепочка
+# из нескольких операторов ``site:`` заставляет движки SearXNG отдавать ноль
+# результатов (или мусор вида главных страниц), а слова «DNS Ситилинк» —
+# наоборот, стабильно выдают товарные страницы (проверено на локальном стеке).
+# re-store.ru намеренно без имени — узнаваемого короткого названия нет.
+SHOP_NATURAL_NAMES = {
+    "dns-shop.ru": "DNS",
+    "citilink.ru": "Ситилинк",
+    "mvideo.ru": "М.Видео",
+    "eldorado.ru": "Эльдорадо",
+    "wildberries.ru": "Wildberries",
+    "ozon.ru": "Ozon",
+    "market.yandex.ru": "Яндекс Маркет",
+}
+
 # Бренды маркетплейсов: продавец с таким именем — «официал» площадки.
 _MARKETPLACE_BRANDS = ("wildberries", "wb", "ozon", "озон", "яндекс", "yandex market")
 
@@ -1392,6 +1407,70 @@ def shop_matches_scope(url: str, scope: str) -> bool:
         domain == allowed or domain.endswith("." + allowed)
         for allowed in shop_scope_domains(scope)
     )
+
+
+def shop_scope_natural_names(scope: str, limit: int = 3) -> list[str]:
+    """Естественные названия площадок фильтра (до ``limit`` штук).
+
+    Для ``all``/``retail`` — «DNS», «Ситилинк», «М.Видео»; для ``marketplaces``
+    — «Wildberries», «Ozon», «Яндекс Маркет». Домены без имени (re-store.ru)
+    пропускаются."""
+    names = [
+        SHOP_NATURAL_NAMES[domain]
+        for domain in shop_scope_domains(scope)
+        if domain in SHOP_NATURAL_NAMES
+    ]
+    return names[: max(1, int(limit))]
+
+
+# Оператор ``site:<домен>`` где бы то ни было в запросе (регистр не важен).
+_SITE_OPERATOR_RE = re.compile(r"\bsite:[^\s]+", re.IGNORECASE)
+
+
+def strip_site_operators(query: str) -> str:
+    """Убрать из запроса все операторы ``site:`` и нормализовать пробелы."""
+    return " ".join(_SITE_OPERATOR_RE.sub(" ", str(query or "")).split())
+
+
+def _results_match_domains(results: list[dict[str, Any]], domains: tuple[str, ...]) -> bool:
+    """Среди результатов есть хоть один с доменом из ``domains``?"""
+    for item in results:
+        domain = _shop_domain(str(item.get("url") or ""))
+        if any(domain == allowed or domain.endswith("." + allowed) for allowed in domains):
+            return True
+    return False
+
+
+async def searxng_search_with_fallback(
+    query: str,
+    categories: str = "general",
+    limit: int = 8,
+    domains: tuple[str, ...] | list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Поиск SearXNG с автоматическим повтором БЕЗ ``site:`` — «никогда не 0».
+
+    Цепочка из нескольких операторов ``site:`` даёт движкам ноль результатов
+    (или мусор): если в запросе есть ``site:`` и выдача пуста — либо при
+    переданных ``domains`` в ней нет ни одной ссылки на эти домены, — тот же
+    запрос повторяется без операторов. Если повтор тоже безрезультатен,
+    возвращается первоначальная выдача. Ошибки движка не маскируются:
+    ``SearchStackError`` первого вызова уходит вызывающей стороне как обычно."""
+    query = str(query or "").strip()
+    results = await searxng_search(query, categories=categories, limit=limit)
+    if not _SITE_OPERATOR_RE.search(query):
+        return results
+    allowed = tuple(domains or ())
+    if results and (not allowed or _results_match_domains(results, allowed)):
+        return results
+    plain = strip_site_operators(query)
+    if not plain or plain.casefold() == query.casefold():
+        return results
+    logger.debug("SearXNG: «%.80s» не дал выдачи по домену — повтор без site:", query)
+    try:
+        fallback = await searxng_search(plain, categories=categories, limit=limit)
+    except SearchStackError:
+        return results
+    return fallback or results
 
 
 def _to_price(value: Any) -> float | None:

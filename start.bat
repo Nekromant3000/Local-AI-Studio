@@ -39,6 +39,22 @@ rem the first web search. The launcher does not wait for this command.
 where docker >nul 2>nul
 if not errorlevel 1 start "" /b cmd /c "docker info >nul 2>&1 && docker compose up -d searxng >nul 2>&1"
 
+rem ---- pre-flight: warm up the Crawl4AI server (quiet, background) --------
+rem Probe the crawler's /health (port 11235, same default as searxng_crawl.py);
+rem when it is down, start crawl4ai_server.py without a window (/b) with its
+rem output in crawl4ai_server.log. Python: .crawl4ai_venv first, the backend
+rem venv as a fallback. The launcher does not wait — by the first search the
+rem server is already warm (Chromium cold start takes tens of seconds).
+set "CRAWL_PY=%~dp0.crawl4ai_venv\Scripts\python.exe"
+if not exist "%CRAWL_PY%" set "CRAWL_PY=%~dp0backend\.venv\Scripts\python.exe"
+set "CRAWL_UP=0"
+where curl.exe >nul 2>nul
+if not errorlevel 1 (
+    curl.exe -sf -o nul --max-time 2 "http://127.0.0.1:11235/health"
+    if not errorlevel 1 set "CRAWL_UP=1"
+)
+if exist "%~dp0crawl4ai_server.py" if "%CRAWL_UP%"=="0" start "" /b "%CRAWL_PY%" "%~dp0crawl4ai_server.py" >> "%~dp0crawl4ai_server.log" 2>&1
+
 rem ---- 0. duplicate guard: backend already running? -----------------
 rem curl.exe ships with Windows 10 1803+. If it is missing or the
 rem request fails, we simply assume "not running" and continue.
