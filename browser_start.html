@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local AI Studio — магазины и маркетплейсы</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      background: #f4f5f8;
+      color: #1c1e21;
+      font-family: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+    main { width: 100%; max-width: 920px; padding: 40px 24px 32px; }
+    .brand {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #4f6bed;
+      background: #e9edff;
+      border-radius: 999px;
+      padding: 5px 12px;
+    }
+    h1 { margin: 14px 0 6px; font-size: 30px; line-height: 1.2; }
+    .subtitle { margin: 0; color: #5c6370; font-size: 15px; }
+    .shops {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      margin: 28px 0 24px;
+    }
+    .shop {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 20px 22px;
+      background: #fff;
+      border: 1px solid #e4e7ec;
+      border-radius: 16px;
+      text-decoration: none;
+      color: inherit;
+      transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+    }
+    .shop:hover {
+      transform: translateY(-2px);
+      border-color: var(--accent);
+      box-shadow: 0 8px 20px rgba(28, 30, 33, 0.08);
+    }
+    .shop:active { transform: translateY(0); }
+    .dot { flex: none; width: 14px; height: 14px; border-radius: 50%; background: var(--accent); }
+    .shop-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .name { font-size: 19px; font-weight: 650; }
+    .domain { font-size: 13.5px; color: #6a7280; }
+    .arrow { margin-left: auto; color: #b6bcc6; font-size: 18px; }
+    .shop:hover .arrow { color: var(--accent); }
+    .hint {
+      margin: 0 0 14px;
+      padding: 16px 18px;
+      background: #fff8e6;
+      border: 1px solid #f0e0b0;
+      border-radius: 14px;
+      font-size: 15px;
+      line-height: 1.55;
+      color: #4a4a3f;
+    }
+    .hint b { color: #1c1e21; }
+    .footnote { margin: 0; text-align: center; font-size: 12.5px; color: #9aa1ab; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="brand">Local AI Studio</span>
+      <h1>Магазины и маркетплейсы</h1>
+      <p class="subtitle">Видимое окно Chromium с постоянным профилем — сессии сохраняются для фоновых обходов.</p>
+    </header>
+
+    <section class="shops" aria-label="Быстрый переход в магазины">
+      <a class="shop" style="--accent:#005bff" href="https://www.dns-shop.ru/">
+        <span class="dot"></span>
+        <span class="shop-text">
+          <span class="name">DNS</span>
+          <span class="domain">dns-shop.ru</span>
+        </span>
+        <span class="arrow">↗</span>
+      </a>
+      <a class="shop" style="--accent:#00b8a9" href="https://www.citilink.ru/">
+        <span class="dot"></span>
+        <span class="shop-text">
+          <span class="name">Ситилинк</span>
+          <span class="domain">citilink.ru</span>
+        </span>
+        <span class="arrow">↗</span>
+      </a>
+      <a class="shop" style="--accent:#e81828" href="https://www.mvideo.ru/">
+        <span class="dot"></span>
+        <span class="shop-text">
+          <span class="name">М.Видео</span>
+          <span class="domain">mvideo.ru</span>
+        </span>
+        <span class="arrow">↗</span>
+      </a>
+      <a class="shop" style="--accent:#f1117e" href="https://www.ozon.ru/">
+        <span class="dot"></span>
+        <span class="shop-text">
+          <span class="name">Ozon</span>
+          <span class="domain">ozon.ru</span>
+        </span>
+        <span class="arrow">↗</span>
+      </a>
+      <a class="shop" style="--accent:#cb11ab" href="https://www.wildberries.ru/">
+        <span class="dot"></span>
+        <span class="shop-text">
+          <span class="name">Wildberries</span>
+          <span class="domain">wildberries.ru</span>
+        </span>
+        <span class="arrow">↗</span>
+      </a>
+      <a class="shop" style="--accent:#f5b800" href="https://market.yandex.ru/">
+        <span class="dot"></span>
+        <span class="shop-text">
+          <span class="name">Яндекс Маркет</span>
+          <span class="domain">market.yandex.ru</span>
+        </span>
+        <span class="arrow">↗</span>
+      </a>
+    </section>
+
+    <p class="hint">
+      Выставьте город <b>Тольятти</b> / войдите в нужные аккаунты / пройдите капчу
+      и просто закройте окно крестиком — сессия автоматически сохранится для Local AI Studio.
+    </p>
+    <p class="footnote">Если не закрыть окно крестиком, оно закроется само через 15 минут.</p>
+  </main>
+</body>
+</html>

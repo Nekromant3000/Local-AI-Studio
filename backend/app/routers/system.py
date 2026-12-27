@@ -248,9 +248,13 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
 # POST /api/search/open-browser-profile запускает open_browser_profile.py
 # (корень проекта) через .crawl4ai_venv\Scripts\pythonw.exe — видимое окно
 # Chromium с тем же постоянным профилем ./crawl4ai_profile, что и фоновый
-# Crawl4AI: пользователь вручную проходит капчу, выбирает город/ПВЗ и входит
-# в аккаунты, а cookies остаются для фоновых обходов. Одиночный инстанс:
-# глобальный Popen-хендл (повторный вызов, пока окно живо, — no-op).
+# Crawl4AI. На стартовой локальной странице (browser_start.html) — крупные
+# кнопки быстрого перехода в DNS / Ситилинк / М.Видео / Ozon / Wildberries /
+# Яндекс Маркет: пользователь вручную проходит капчу, выбирает город/ПВЗ и
+# входит в аккаунты, а cookies остаются для фоновых обходов. Окно живёт до
+# закрытия пользователем крестиком (безопасный верхний предел — 15 минут).
+# Одиночный инстанс: глобальный Popen-хендл (повторный вызов, пока окно
+# живо, — no-op).
 
 
 _browser_profile_proc: subprocess.Popen[bytes] | None = None
@@ -260,8 +264,12 @@ _browser_profile_proc: subprocess.Popen[bytes] | None = None
 async def open_browser_profile() -> dict[str, Any]:
     """Открывает видимое окно Chromium с профилем ./crawl4ai_profile.
 
-    Окно живёт, пока пользователь его не закроет; ошибки запуска пишутся в
-    ``open_browser_profile.log`` в корне проекта (pythonw — без консоли)."""
+    На стартовой странице (browser_start.html в корне проекта) — крупные
+    кнопки быстрого перехода в DNS / Ситилинк / М.Видео / Ozon / Wildberries /
+    Яндекс Маркет. Окно живёт до тех пор, пока пользователь не закроет его
+    крестиком (безопасный верхний предел — 15 минут); ошибки запуска
+    пишутся в ``open_browser_profile.log`` в корне проекта (pythonw — без
+    консоли)."""
     global _browser_profile_proc
     proc = _browser_profile_proc
     if proc is not None and proc.poll() is None:
