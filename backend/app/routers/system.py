@@ -253,11 +253,68 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
 # Яндекс Маркет: пользователь вручную проходит капчу, выбирает город/ПВЗ и
 # входит в аккаунты, а cookies остаются для фоновых обходов. Окно живёт до
 # закрытия пользователем крестиком (безопасный верхний предел — 15 минут).
-# Одиночный инстанс: глобальный Popen-хендл (повторный вызов, пока окно
-# живо, — no-op).
+# Отказа «окно уже открыто» нет: если предыдущий экземпляр ещё числится
+# запущенным (или висит без окна после закрытия крестиком), аккуратно
+# завершаем его дерево (taskkill /F /T /PID: pythonw → node-драйвер →
+# Chromium), ждём освобождения профиля и сразу запускаем новое окно.
 
 
 _browser_profile_proc: subprocess.Popen[bytes] | None = None
+# Сериализация запусков: два одновременных POST не должны поднять два
+# Chromium с одним профилем ./crawl4ai_profile.
+_browser_profile_lock = asyncio.Lock()
+
+
+def _pid_running(pid: int) -> bool:
+    """Жив ли процесс с таким PID: tasklist /FI "PID eq N" /FO CSV /NH.
+    Аналог _tasklist_running, но по PID (русскоязычный Windows при пустом
+    результате печатает «INFO: Нет задач…» — разбираем только CSV-строки,
+    начинающиеся с кавычки)."""
+    if pid <= 0:
+        return False
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    for line in (result.stdout or "").splitlines():
+        match = re.match(r'^"[^"]*","(\d+)"', line.strip())
+        if match and int(match.group(1)) == pid:
+            return True
+    return False
+
+
+def _terminate_browser_profile_tree(pid: int, timeout_s: float = 10.0) -> bool:
+    """Аккуратно завершает ПРЕДЫДУЩИЙ экземпляр open_browser_profile.py
+    (блокирующая): taskkill /F /T /PID убивает всё дерево (pythonw →
+    node-драйвер → Chromium), затем ждём исчезновения процесса из системы —
+    иначе новое окно не возьмёт профиль ./crawl4ai_profile. True — процесс
+    исчез."""
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    deadline = time.monotonic() + timeout_s
+    while _pid_running(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+    return True
 
 
 @router.post("/search/open-browser-profile")
@@ -269,41 +326,53 @@ async def open_browser_profile() -> dict[str, Any]:
     Яндекс Маркет. Окно живёт до тех пор, пока пользователь не закроет его
     крестиком (безопасный верхний предел — 15 минут); ошибки запуска
     пишутся в ``open_browser_profile.log`` в корне проекта (pythonw — без
-    консоли)."""
+    консоли).
+
+    Предыдущий экземпляр, если он ещё числится запущенным (или висит без
+    окна после закрытия крестиком), не становится причиной отказа «окно уже
+    открыто»: его дерево аккуратно завершается и сразу запускается новое
+    окно. ``replaced: true`` в ответе — предыдущий процесс был завершён."""
     global _browser_profile_proc
-    proc = _browser_profile_proc
-    if proc is not None and proc.poll() is None:
-        return {"ok": True, "alreadyOpen": True, "pid": proc.pid}
-
-    venv_dir = PROJECT_ROOT / ".crawl4ai_venv" / "Scripts"
-    launcher = venv_dir / "pythonw.exe"
-    if not launcher.is_file():
-        launcher = venv_dir / "python.exe"
-    script = PROJECT_ROOT / "open_browser_profile.py"
-    if not launcher.is_file() or not script.is_file():
-        raise HTTPException(
-            500,
-            "Браузерный профиль недоступен: нет .crawl4ai_venv\\Scripts\\pythonw.exe "
-            "или open_browser_profile.py в корне проекта",
-        )
-
-    def _spawn() -> subprocess.Popen[bytes]:
-        # Лог отдельным файлом: pythonw не имеет консоли, stderr не перехватить.
-        log_file = open(PROJECT_ROOT / "open_browser_profile.log", "ab")
-        try:
-            return subprocess.Popen(
-                [str(launcher), str(script)],
-                cwd=str(PROJECT_ROOT),
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    async with _browser_profile_lock:
+        venv_dir = PROJECT_ROOT / ".crawl4ai_venv" / "Scripts"
+        launcher = venv_dir / "pythonw.exe"
+        if not launcher.is_file():
+            launcher = venv_dir / "python.exe"
+        script = PROJECT_ROOT / "open_browser_profile.py"
+        if not launcher.is_file() or not script.is_file():
+            raise HTTPException(
+                500,
+                "Браузерный профиль недоступен: нет .crawl4ai_venv\\Scripts\\pythonw.exe "
+                "или open_browser_profile.py в корне проекта",
             )
-        finally:
-            log_file.close()
 
-    proc = await run_in_threadpool(_spawn)
-    _browser_profile_proc = proc
-    return {"ok": True, "pid": proc.pid}
+        replaced = False
+        proc = _browser_profile_proc
+        if proc is not None and proc.poll() is None:
+            # Старый экземпляр ещё числится запущенным (или висит без окна):
+            # аккуратно завершаем его дерево и ждём освобождения профиля —
+            # вместо отказа «окно уже открыто» сразу открываем новое окно.
+            await run_in_threadpool(_terminate_browser_profile_tree, proc.pid)
+            replaced = True
+            _browser_profile_proc = None
+
+        def _spawn() -> subprocess.Popen[bytes]:
+            # Лог отдельным файлом: pythonw не имеет консоли, stderr не перехватить.
+            log_file = open(PROJECT_ROOT / "open_browser_profile.log", "ab")
+            try:
+                return subprocess.Popen(
+                    [str(launcher), str(script)],
+                    cwd=str(PROJECT_ROOT),
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            finally:
+                log_file.close()
+
+        proc = await run_in_threadpool(_spawn)
+        _browser_profile_proc = proc
+    return {"ok": True, "pid": proc.pid, "replaced": replaced}
 
 
 # ─── Браузерное расширение: захват страницы активной вкладки ────────────────

@@ -12,12 +12,18 @@
 раннего авто-таймаута); безопасный верхний предел — 15 минут (защита от
 процесса-сироты). Профиль может быть занят фоновым обходом (crawl4ai держит
 user_data_dir всё время /crawl) — запуск повторяется до 3 раз с паузой 5 с.
-Ошибки — в ``open_browser_profile.log``.
+Новый запуск аккуратно завершает ПРЕДЫДУЩИЙ экземпляр: PID лежит в
+lock-файле ``open_browser_profile.pid``; если старый процесс ещё числится
+запущенным или висит без окна после закрытия крестиком — его дерево
+убивается (taskkill /F /T /PID), никакого «окно уже открыто». Ошибки — в
+``open_browser_profile.log``.
 """
 
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -25,6 +31,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PROFILE_DIR = ROOT / "crawl4ai_profile"
 LOG_FILE = ROOT / "open_browser_profile.log"
+# PID-lock-файл: скрипт пишет свой PID при старте и удаляет при выходе;
+# новый экземпляр читает его и аккуратно завершает предыдущий (если тот
+# ещё числится запущенным или висит без окна после закрытия крестиком).
+PID_FILE = ROOT / "open_browser_profile.pid"
 # Стартовая страница: локальный HTML с крупными кнопками быстрого перехода
 # во все магазины/маркетплейсы (рядом со скриптом). Нет файла — фоллбэк на
 # Wildberries (старое поведение).
@@ -53,7 +63,171 @@ def _log(text: str) -> None:
         pass
 
 
+def _pid_running(pid: int) -> bool:
+    """Жив ли процесс с таким PID (tasklist /FI "PID eq N" /FO CSV /NH).
+    Русскоязычный Windows при пустом результате печатает «INFO: Нет задач…» —
+    поэтому разбираем только CSV-строки, начинающиеся с кавычки."""
+    if pid <= 0:
+        return False
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    for line in (result.stdout or "").splitlines():
+        match = re.match(r'^"([^"]*)","(\d+)"', line.strip())
+        if match and int(match.group(2)) == pid:
+            return True
+    return False
+
+
+def _pid_image_is_python(pid: int) -> bool:
+    """Фоллбэк-проверка: образ процесса с таким PID — python/pythonw
+    (tasklist). Используется, когда командную строку получить не удалось."""
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    for line in (result.stdout or "").splitlines():
+        match = re.match(r'^"([^"]*)","(\d+)"', line.strip())
+        if match and int(match.group(2)) == pid:
+            return match.group(1).strip().lower() in ("python.exe", "pythonw.exe")
+    return False
+
+
+def _pid_is_this_script(pid: int) -> bool:
+    """Тот ли это процесс: командная строка содержит open_browser_profile.py
+    (PowerShell CIM). Защита от убийства постороннего процесса с
+    переиспользованным PID (lock-файл может хранить старый номер, например
+    после перезагрузки). Если CIM недоступен — фоллбэк на образ (python/
+    pythonw)."""
+    script = (
+        "Get-CimInstance Win32_Process "
+        f'-Filter "ProcessId = {pid}" | ForEach-Object {{ $_.CommandLine }}'
+    )
+    try:
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return _pid_image_is_python(pid)
+    if result.returncode != 0:
+        return _pid_image_is_python(pid)
+    stdout = result.stdout or ""
+    if "open_browser_profile.py" in stdout:
+        return True
+    if stdout.strip():
+        # Командная строка получена, но это не наш скрипт — чужой процесс.
+        return False
+    return _pid_image_is_python(pid)
+
+
+def _read_pid_file() -> int | None:
+    """PID из lock-файла (None — файла нет или в нём мусор)."""
+    try:
+        text = PID_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    try:
+        pid = int(text)
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def _terminate_previous_instance() -> None:
+    """Аккуратно завершает ПРЕДЫДУЩИЙ экземпляр скрипта, если он ещё жив
+    (числится запущенным или висит без окна после закрытия крестиком):
+    читаем PID из lock-файла, проверяем по командной строке, что это именно
+    наш скрипт, убиваем всё дерево (taskkill /F /T /PID: pythonw →
+    node-драйвер → Chromium) и ждём исчезновения процесса — иначе новое
+    окно не возьмёт профиль ./crawl4ai_profile."""
+    pid = _read_pid_file()
+    if pid is None or pid == os.getpid():
+        return
+    if not _pid_running(pid):
+        return
+    if not _pid_is_this_script(pid):
+        _log(f"PID {pid} из lock-файла — не open_browser_profile.py, игнорируем")
+        return
+    _log(f"предыдущий экземпляр (PID {pid}) ещё жив — завершаем его дерево")
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    deadline = time.monotonic() + 10.0
+    while _pid_running(pid):
+        if time.monotonic() >= deadline:
+            _log(f"предыдущий экземпляр (PID {pid}) не исчез за 10 секунд")
+            break
+        time.sleep(0.5)
+
+
+def _write_pid_file() -> None:
+    try:
+        PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _remove_pid_file() -> None:
+    """Удаляет lock-файл при выходе — но только если в нём НАШ PID (файл
+    более нового экземпляра не трогаем)."""
+    try:
+        if _read_pid_file() == os.getpid():
+            PID_FILE.unlink()
+    except OSError:
+        pass
+
+
 def main() -> int:
+    # Аккуратно завершаем предыдущий экземпляр (числится запущенным или
+    # висит без окна после закрытия крестиком) ДО захвата профиля; lock-
+    # файл с нашим PID удаляем при выходе.
+    _terminate_previous_instance()
+    _write_pid_file()
+    try:
+        return _session()
+    finally:
+        _remove_pid_file()
+
+
+def _session() -> int:
     from playwright.sync_api import sync_playwright
 
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
