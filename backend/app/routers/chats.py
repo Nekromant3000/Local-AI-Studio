@@ -28,10 +28,15 @@ from ..compaction_service import CompactionError
 from ..config import (
     DEFAULT_HARNESS_PRESET,
     DEFAULT_SEARCH_MODE,
+    DEFAULT_SHOP_CITY,
+    DEFAULT_SHOP_MODE,
+    DEFAULT_SHOP_SCOPE,
     DEFAULT_THINKING_LEVEL,
     GAS_THINKING_BY_LEVEL,
     SEARCH_DEEP_ROUNDS,
     SEARCH_MODES,
+    SHOP_MODES,
+    SHOP_SCOPES,
     load_settings,
     normalize_thinking_level,
     THINKING_MAX_OUTPUT_TOKENS,
@@ -139,6 +144,13 @@ class LocalApiSettings(BaseModel):
     diagnosticMode: bool = Field(
         False, validation_alias=AliasChoices("diagnosticMode", "diagnostic_mode")
     )
+    # «Вайб-шопинг» (Этап 2): режим витрины (off | auto | on), фильтр площадок
+    # (retail | marketplaces | all) и город/ПВЗ — переопределяются на уровне
+    # чата (runSettings.localApi или тело generate); невалидное значение
+    # нормализуется к дефолту в _merged_settings.
+    vibeShoppingMode: str = DEFAULT_SHOP_MODE
+    shopScope: str = DEFAULT_SHOP_SCOPE
+    shopCity: str = DEFAULT_SHOP_CITY
 
 
 class SteerBody(BaseModel):
@@ -322,6 +334,11 @@ def _merged_settings(raw: dict[str, Any], body: GenerateBody | None = None) -> L
         ),
         "cleanRussian": bool(global_settings.get("cleanRussian", True)),
         "diagnosticMode": bool(global_settings.get("diagnosticMode", False)),
+        "vibeShoppingMode": str(
+            global_settings.get("vibeShoppingMode") or DEFAULT_SHOP_MODE
+        ),
+        "shopScope": str(global_settings.get("shopScope") or DEFAULT_SHOP_SCOPE),
+        "shopCity": str(global_settings.get("shopCity") or DEFAULT_SHOP_CITY),
     }
     run_settings = raw.get("runSettings") if isinstance(raw.get("runSettings"), dict) else {}
     local = run_settings.get("localApi") if isinstance(run_settings.get("localApi"), dict) else {}
@@ -347,6 +364,17 @@ def _merged_settings(raw: dict[str, Any], body: GenerateBody | None = None) -> L
     values["reasoningMode"] = values["thinkingLevel"] != "NONE"
     mode = str(values.get("searchMode") or "").strip().lower()
     values["searchMode"] = mode if mode in SEARCH_MODES else DEFAULT_SEARCH_MODE
+    # «Вайб-шопинг» (Этап 2): режим/фильтр площадок — из whitelist (off|auto|on /
+    # retail|marketplaces|all), город — непустая строка; мусор → дефолт.
+    shop_mode = str(values.get("vibeShoppingMode") or "").strip().lower()
+    values["vibeShoppingMode"] = (
+        shop_mode if shop_mode in SHOP_MODES else DEFAULT_SHOP_MODE
+    )
+    shop_scope = str(values.get("shopScope") or "").strip().lower()
+    values["shopScope"] = (
+        shop_scope if shop_scope in SHOP_SCOPES else DEFAULT_SHOP_SCOPE
+    )
+    values["shopCity"] = str(values.get("shopCity") or "").strip() or DEFAULT_SHOP_CITY
     values["responseVerbosity"] = normalize_verbosity(values["responseVerbosity"])
     values["temperature"] = min(2.0, max(0.0, float(values["temperature"])))
     values["topP"] = min(1.0, max(0.0, float(values["topP"])))
@@ -1068,6 +1096,14 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
         search_info: dict[str, Any] | None = None
         search_rounds: list[dict[str, Any]] = []
         search_error = ""
+        # «Вайб-шопинг» (Этап 2): настройки витрины уровня чата накладываются
+        # на глобальные — ключи провайдера поиска не меняются.
+        search_settings = {
+            **global_settings,
+            "vibeShoppingMode": settings.vibeShoppingMode,
+            "shopScope": settings.shopScope,
+            "shopCity": settings.shopCity,
+        }
         if settings.searchEnabled:
             question = last_question
             if question:
@@ -1089,6 +1125,7 @@ async def generate(chat_id: str, payload: GenerateBody, request: Request) -> Str
                         base_url=settings.baseUrl,
                         api_key=api_key,
                         model=settings.model,
+                        settings=search_settings,
                     ):
                         if search_event["type"] == "round":
                             last_round = int(search_event["round"])

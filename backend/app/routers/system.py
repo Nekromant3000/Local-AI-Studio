@@ -190,7 +190,7 @@ def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
     # тихо вернёт дефолт при мусоре).
     shop_mode = str(changed.get("vibeShoppingMode") or "").strip().lower()
     if changed.get("vibeShoppingMode") is not None and shop_mode and shop_mode not in SHOP_MODES:
-        raise HTTPException(400, "Режим вайб-шопинга: auto | on")
+        raise HTTPException(400, "Режим вайб-шопинга: off | auto | on")
     shop_scope = str(changed.get("shopScope") or "").strip().lower()
     if changed.get("shopScope") is not None and shop_scope and shop_scope not in SHOP_SCOPES:
         raise HTTPException(400, "Фильтр площадок: retail | marketplaces | all")

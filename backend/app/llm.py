@@ -1500,6 +1500,12 @@ async def iter_search_events(
         # источниками (в однопроходном режиме Авто/Always точное совпадение
         # лишь обогащает источники — раундов для досрочного выхода здесь нет).
         sources, _ = await search_service.channel_feed_hook(sources, question)
+        # Вайб-шопинг (Этап 2), Вектор В: независимые обзоры/замеры товара
+        # (Notebookcheck / RTINGS / iXBT / 3DNews) — дополнительные источники,
+        # чтобы модель цитировала батарею/охлаждение/TGP в ответе.
+        sources = await search_service.extend_sources_with_reviews(
+            sources, question, settings=settings
+        )
         yield {
             "type": "round",
             "round": 1,
@@ -1515,7 +1521,8 @@ async def iter_search_events(
             question, queries, settings=settings
         )
     # Витрина «Вайб-шопинг»: карточки товаров + флаг капчи (в режиме «Включён»
-    # собираются всегда, в «Авто» — на покупко-продажный запрос).
+    # собираются всегда, в «Авто» — на покупко-продажный запрос, в «Выкл» — не
+    # запускаются даже при включённом веб-поиске).
     shopping = await search_service.collect_product_cards(
         question, queries, settings=settings
     )

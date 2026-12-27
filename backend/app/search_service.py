@@ -64,6 +64,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import (
     DEFAULT_SEARCH_PROVIDER,
+    DEFAULT_SHOP_CITY,
     DEFAULT_SHOP_MODE,
     DEFAULT_SHOP_SCOPE,
     SEARCH_DEEP_BUDGET_TOKENS,
@@ -787,7 +788,7 @@ async def collect_media_cards(
 
 
 # ---------------------------------------------------------------------------
-# Вайб-шопинг (Этап 1): карточки товаров для витрины над ответом модели
+# Вайб-шопинг (Этапы 1–2): карточки товаров, двухвекторный планировщик, План Б
 # ---------------------------------------------------------------------------
 
 # Сколько карточек отдаём фронтенду и сколько URL-кандидатов обходим через
@@ -795,6 +796,12 @@ async def collect_media_cards(
 SHOP_PRODUCTS_LIMIT = 6
 SHOP_CANDIDATE_LIMIT = 10
 SHOP_FETCH_TIMEOUT = 15.0
+# Этап 2: планировщик — максимум запросов Векторов A+B на один витринный поиск.
+SHOP_PLANNER_QUERIES_LIMIT = 4
+# Этап 2: План Б — сколько URL-кандидатов обходить и сколько слотов витрины
+# зарезервировать под карточки аналогов/соседних конфигураций.
+SHOP_BACKUP_CANDIDATE_LIMIT = 6
+SHOP_BACKUP_KEEP = 2
 
 # Запрос про покупки/товары/площадки? Режим «Авто» запускает витрину только
 # при срабатывании; режим «Включён» — всегда.
@@ -811,6 +818,476 @@ _SHOPPING_INTENT_RE = re.compile(
 def wants_shopping(question: str) -> bool:
     """Запрос касается покупки/товара/цены или торговая площадка упомянута?"""
     return bool(_SHOPPING_INTENT_RE.search(question or ""))
+
+
+# ---------------------------------------------------------------------------
+# Вайб-шопинг (Этап 2): планировщик запросов A/B/C, План Б, независимые обзоры
+# ---------------------------------------------------------------------------
+
+# Вектор В (независимые обзоры/замеры): сайты обзоров и лабораторных замеров —
+# батарея/охлаждение для ноутбуков и смартфонов, замеры для наушников,
+# охлаждение/TGP/чипы памяти для комплектующих.
+SHOP_REVIEW_DOMAINS = ("notebookcheck.net", "rtings.com", "ixbt.com", "3dnews.ru")
+
+# Определение категории по тексту запроса (включая подсказки-бренды): нужно для
+# Вектора Б (категорийное слово вместо дорогого бренда) и Вектора В (тема замеров).
+_SHOP_CATEGORY_RULES: tuple[tuple[str, str], ...] = (
+    (
+        r"ноутбук\w*|ультрабук\w*|notebook|laptop|macbook|zenbook|vivobook|"
+        r"ideapad|legion|predator|nitro|swift|matebook|magicbook|thrufinder",
+        "laptop",
+    ),
+    (
+        r"смартфон\w*|мобильн\w*\s+телефон\w*|iphone|galaxy|pixel\s*\d|redmi|"
+        r"poco|realme|oneplus|xiaomi|tecno|infinix|nokia|honor",
+        "phone",
+    ),
+    (
+        r"наушник\w*|гарнитур\w*|earbud\w*|headphone\w*|headset|airpods|\btws\b",
+        "audio",
+    ),
+    (r"телевизор\w*|smart\s*tv|\boled\b|\bqled\b", "tv"),
+    (r"планшет\w*|\bipad\b", "tablet"),
+    (
+        r"видеокарт\w*|geforce|\brtx\s*\d|\bgtx\s*\d|radeon|процессор\w*|\bcpu\b|"
+        r"ryzen|core\s*i[3579]|материнск\w*|motherboard|оперативн\w*\s+память|"
+        r"\bram\b|\bddr[45]\b|\bssd\b|накопител\w*|жёсткий\s+диск|\bhdd\b|"
+        r"монитор\w*|блок\s+питания",
+        "component",
+    ),
+    (r"playstation|\bps[45]\b|\bxbox\b|nintendo\s+switch", "console"),
+)
+
+# Категорийное слово для Вектора Б / План Б (поиск аналогов БЕЗ бренда).
+_SHOP_CATEGORY_WORDS = {
+    "laptop": "ноутбук",
+    "phone": "смартфон",
+    "audio": "наушники",
+    "tv": "телевизор",
+    "tablet": "планшет",
+    "component": "комплектующие",
+    "console": "игровая консоль",
+}
+
+# Тема Вектора В по категории: что именно ищут в обзорах/замерах.
+_SHOP_REVIEW_THEMES = {
+    "laptop": "обзор тест батарея охлаждение",
+    "phone": "обзор тест батарея",
+    "audio": "обзор замеры тест",
+    "tv": "обзор тест",
+    "tablet": "обзор тест батарея",
+    "component": "тест охлаждение TGP память чипы",
+    "console": "обзор тест",
+}
+
+# Конструктивные характеристики: объёмы памяти, дюймы, частоты, ёмкость батареи.
+_SHOP_SPEC_RE = re.compile(
+    r"\b\d{2,5}\s*(?:гб|gb|тб|tb|мб|mb)\b"
+    r"|\b\d{2,3}\s*(?:дюйм\w*|inch|см)\b"
+    r"|\b\d{3,4}\s*(?:ггц|hz|mah|мач|вт|fps|кадр\w*)\b",
+    re.IGNORECASE,
+)
+# Визуальные признаки: цвета и их англоязычные имена.
+_SHOP_COLOR_RE = re.compile(
+    r"\b(?:ч[ёе]рн\w*|бел\w*|сер\w*|син\w*|голуб\w*|красн\w*|зел[ёе]н\w*|"
+    r"ж[ёе]лт\w*|оранж\w*|серебр\w*|золот\w*|фиолет\w*|розов\w*|коричнев\w*|"
+    r"бежев\w*|графит\w*|титан\w*|space\s*black|midnight|starlight)\b",
+    re.IGNORECASE,
+)
+# Покупательские глаголы и сервисные фразы — вычищаем из «точной модели».
+# Границы слова (\b) + хвост \w* у глагольных основ: «купи» не должен цепляться
+# внутрь «Купить»/«Купил» и оставлять обрубки («ть», «л») в названии модели.
+_SHOP_CLEAN_RE = re.compile(
+    r"(?:\b(?:где|куда)\s+(?:можно\s+)?(?:купить|приобрести|заказать|взять|найти)|"
+    r"\b(?:хочу|хочется|ищем|ищу|надо|нужно|нужна|подбери|подобрать|посоветуй|"
+    r"найди\w*|поищи\w*|закажи\w*|купи\w*|приобрести|заказать))|"
+    r"\b(?:сколько\s+(?:будет\s+)?стоит|сколько\s+денег|по\s+какой\s+цене|"
+    r"какая\s+цена|стоимост[ьи]|поч[ёе]м)",
+    re.IGNORECASE,
+)
+
+
+def _shop_model_phrase(text: str) -> str:
+    """Точное название товара: цитируемый фрагмент либо текст вопроса без
+    покупательских глаголов и сервисных фраз («где купить», «сколько стоит»)."""
+    raw = str(text or "")
+    quoted = re.search(r"[«\"'“]([^»\"'”]{3,120})[»\"'”]", raw)
+    body = quoted.group(1) if quoted else raw
+    body = _SHOP_CLEAN_RE.sub(" ", body)
+    body = re.sub(r"[?!,;:]+", " ", body)
+    return " ".join(body.split())[:120]
+
+
+def _shop_category(text: str) -> str:
+    """Категория товара по тексту запроса (ноутбук/смартфон/… или "" )."""
+    for pattern, category in _SHOP_CATEGORY_RULES:
+        if re.search(pattern, str(text or ""), re.IGNORECASE):
+            return category
+    return ""
+
+
+def _shop_specs(text: str) -> list[str]:
+    """Конструктивные характеристики из текста: «512ГБ», «16 ГБ», «14 дюймов»…"""
+    seen: list[str] = []
+    for match in _SHOP_SPEC_RE.finditer(str(text or "")):
+        token = " ".join(match.group(0).split()).lower()
+        if token not in seen:
+            seen.append(token)
+    return seen
+
+
+def _shop_colors(text: str) -> list[str]:
+    """Визуальные признаки из текста: цвета («чёрный», «space black»…)."""
+    seen: list[str] = []
+    for match in _SHOP_COLOR_RE.finditer(str(text or "")):
+        token = " ".join(match.group(0).split()).lower()
+        if token not in seen:
+            seen.append(token)
+    return seen
+
+
+def _shop_planner_source(question: str, extra_queries: list[str] | None) -> str:
+    """Текст для извлечения модели/признаков: вопрос + первый запрос планировщика."""
+    source = str(question or "")
+    for extra in (extra_queries or []):
+        if extra and str(extra).strip():
+            source = f"{source} {extra}"
+            break
+    return source
+
+
+def _shop_strip_city(text: str, city: str) -> str:
+    """Убрать «в <город>» из фразы модели: город добавляется к запросу отдельно
+    (иначе получается «MacBook … в Тольятти купить Тольятти site:…» с двойным
+    городом). Регистр не важен; если после вычистки пусто — оставляем как было."""
+    city_word = " ".join(str(city or "").split())[:40]
+    if not city_word:
+        return str(text or "")
+    return re.sub(
+        r"\s+в\s+" + re.escape(city_word) + r"(?=\s|$)",
+        " ",
+        str(text or ""),
+        count=1,
+        flags=re.IGNORECASE,
+    ).strip()
+
+
+def _shop_site_clause(scope: str) -> str:
+    """Цепочка операторов ``site:`` по доменам фильтра площадок (scope)."""
+    from .services import searxng_crawl
+
+    return " ".join(f"site:{d}" for d in searxng_crawl.shop_scope_domains(scope))
+
+
+def _shop_url_domain(url: str) -> str:
+    """Чистый домен без «www.» и порта: ``dns-shop.ru``, ``market.yandex.ru``."""
+    host = urlparse(str(url or "")).netloc.lower()
+    host = host.rsplit("@", 1)[-1].split(":", 1)[0]
+    return host[4:] if host.startswith("www.") else host
+
+
+def plan_shopping_queries(
+    question: str,
+    *,
+    scope: str,
+    city: str = "",
+    extra_queries: list[str] | None = None,
+) -> dict[str, list[str]]:
+    """Планировщик «Вайб-шопинга» (Этап 2): пакет запросов из трёх векторов.
+
+    * ``exact`` (A) — 2 запроса точной модели СТРОГО по доменам ``scope``
+      (первый — с городом/ПВЗ ``city``);
+    * ``vibe`` (B) — 1–2 запроса по конструктивным/визуальным признакам БЕЗ
+      дорогого бренда (категорийное слово + характеристики + цвет), тот же
+      ``scope``;
+    * ``reviews`` (C) — 1 запрос независимых обзоров/замеров (Notebookcheck /
+      RTINGS / iXBT / 3DNews: батарея, охлаждение, TGP, чипы памяти — по
+      категории); пустой список, если категория неизвестна.
+
+    ``extra_queries`` (запросы основного планировщика) — запасной источник
+    названия модели и признаков, если в вопросе только «купи». Возвращает
+    ``{"exact": [...], "vibe": [...], "reviews": [...]}``."""
+    source = _shop_planner_source(question, extra_queries)
+    model = _shop_model_phrase(question) or _shop_model_phrase(source)
+    package: dict[str, list[str]] = {"exact": [], "vibe": [], "reviews": []}
+    if not model:
+        return package
+    sites = _shop_site_clause(scope)
+    city_word = " ".join(str(city or "").split())[:40]
+    # Город из фразы модели убираем: в запросах он добавляется отдельно.
+    a_model = (_shop_strip_city(model, city) or model)[:100]
+
+    # Вектор A: точная модель строго по доменам scope; первый запрос — с городом.
+    package["exact"].append(
+        " ".join(p for p in (a_model, "купить", city_word) if p) + " " + sites
+    )
+    package["exact"].append(" ".join(p for p in (a_model, "цена") if p) + " " + sites)
+
+    # Вектор B: категория + характеристики/цвет без бренда, тот же scope
+    # (город — только в A1 и Плане Б, здесь не нужен).
+    category = _shop_category(source)
+    category_word = _SHOP_CATEGORY_WORDS.get(category, "")
+    if category_word:
+        specs = _shop_specs(source)[:4]
+        colors = _shop_colors(source)[:2]
+        package["vibe"].append(
+            " ".join(p for p in (category_word, *specs, "купить") if p)
+            + " " + sites
+        )
+        if colors:
+            package["vibe"].append(
+                " ".join(p for p in (category_word, *specs, *colors, "купить") if p)
+                + " " + sites
+            )
+
+    # Вектор В: независимые обзоры/замеры по сайтам-лабораториям.
+    theme = _SHOP_REVIEW_THEMES.get(category, "")
+    if theme:
+        review_sites = " ".join(f"site:{d}" for d in SHOP_REVIEW_DOMAINS)
+        package["reviews"].append(f"{a_model} {theme}" + " " + review_sites)
+    return package
+
+
+def plan_backup_queries(
+    question: str,
+    *,
+    scope: str,
+    city: str = "",
+    extra_queries: list[str] | None = None,
+) -> list[str]:
+    """План Б «Нет в наличии» (Этап 2): дополнительные запросы СТРОГО в ``scope``
+    (для ``retail`` маркетплейсы исключены — домены берутся из того же
+    ``shop_scope_domains(scope)``).
+
+    Соседние конфигурации той же линейки: SSD/ОЗУ на шаг выше (исходный объём в
+    фразе модели заменяется соседним, чтобы не смешивать два объёма в одном
+    запросе), иначе цвет (пропускается, если цвет уже во фразе модели); плюс
+    2 запроса-аналога (категория + характеристики без бренда). Пустой список,
+    если извлекать нечего (нет ни модели, ни категории)."""
+    source = _shop_planner_source(question, extra_queries)
+    raw_model = _shop_model_phrase(question) or _shop_model_phrase(source)
+    # Город из фразы модели убираем: к запросам Плана Б он добавляется отдельно.
+    model = (_shop_strip_city(raw_model, city) or raw_model)[:100]
+    sites = _shop_site_clause(scope)
+    city_word = " ".join(str(city or "").split())[:40]
+    queries: list[str] = []
+
+    # Соседние конфигурации той же линейки: SSD/ОЗУ на шаг выше, иначе цвет.
+    # Оригинальный объём в фразе модели ЗАМЕНЯЕТСЯ соседним (а не дописывается),
+    # чтобы запрос не содержал сразу два объёма («…256ГБ… 512ГБ…»).
+    if model:
+        storage_alt, storage_token = _shop_storage_alt(source)
+        ram_alt, ram_token = _shop_ram_alt(source)
+        if storage_alt:
+            queries.append(
+                " ".join(
+                    p
+                    for p in (_shop_swap_spec(model, storage_token, storage_alt), "купить", city_word)
+                    if p
+                )
+                + " " + sites
+            )
+        if ram_alt:
+            queries.append(
+                " ".join(
+                    p
+                    for p in (_shop_swap_spec(model, ram_token, ram_alt), "купить", city_word)
+                    if p
+                )
+                + " " + sites
+            )
+        if not storage_alt and not ram_alt:
+            colors = _shop_colors(source)
+            # Цвет уже во фразе модели — запрос ничего не добавит, пропускаем.
+            if colors and colors[0].lower() not in model.lower():
+                queries.append(
+                    " ".join(p for p in (model, colors[0], "купить", city_word) if p)
+                    + " " + sites
+                )
+
+    # 2 прямых аналога: категория + характеристики/цвет, строго тот же scope.
+    category_word = _SHOP_CATEGORY_WORDS.get(_shop_category(source), "")
+    if category_word:
+        specs = _shop_specs(source)[:4]
+        colors = _shop_colors(source)[:1]
+        queries.append(
+            " ".join(p for p in (category_word, *specs, "аналог") if p) + " " + sites
+        )
+        queries.append(
+            " ".join(
+                p for p in (category_word, *specs, *colors, "альтернатива") if p
+            )
+            + " " + sites
+        )
+    return queries
+
+
+def _shop_storage_alt(text: str) -> tuple[str, str]:
+    """Следующий шаг SSD/HDD: 256ГБ→512ГБ, 512ГБ→1ТБ, 1ТБ→2ТБ.
+
+    Возвращает пару ``(alt, token)``, где ``token`` — исходный объём в тексте
+    («256 ГБ») для замены на соседний шаг в запросе Плана Б; при отсутствии
+    шага — ``("", "")``."""
+    tb = re.search(r"\b(\d{1,2})\s*(?:тб|tb)\b", str(text or ""), re.IGNORECASE)
+    if tb:
+        alt = {1: "2ТБ", 2: "4ТБ"}.get(int(tb.group(1)), "")
+        return (alt, tb.group(0)) if alt else ("", "")
+    gb = re.search(r"\b(\d{3,4})\s*(?:гб|gb)\b", str(text or ""), re.IGNORECASE)
+    if gb:
+        alt = {128: "256ГБ", 256: "512ГБ", 512: "1ТБ", 1024: "2ТБ"}.get(int(gb.group(1)), "")
+        return (alt, gb.group(0)) if alt else ("", "")
+    return "", ""
+
+
+def _shop_ram_alt(text: str) -> tuple[str, str]:
+    """ОЗУ на шаг выше: 8→16ГБ, 16→32ГБ, 24/32→64ГБ.
+
+    Пара ``(alt, token)``: ``token`` — исходный объём ОЗУ в тексте для замены;
+    при отсутствии шага — ``("", "")``."""
+    best: tuple[int, str] | None = None
+    for match in re.finditer(r"\b(\d{1,3})\s*(?:гб|gb)\b", str(text or ""), re.IGNORECASE):
+        value = int(match.group(1))
+        if value < 100:  # ОЗУ, а не накопитель
+            if best is None or value > best[0]:
+                best = (value, match.group(0))
+    if best is None:
+        return "", ""
+    alt = {8: "16ГБ", 12: "16ГБ", 16: "32ГБ", 24: "32ГБ", 32: "64ГБ", 48: "64ГБ", 64: "128ГБ"}.get(
+        best[0], ""
+    )
+    return (alt, best[1]) if alt else ("", "")
+
+
+def _shop_swap_spec(model: str, token: str, alt: str) -> str:
+    """Заменить исходный объём в фразе модели на соседний шаг: «…256ГБ…» →
+    «…512ГБ…». Если токена во фразе нет (объём был только в доп. запросе) —
+    дописать ``alt`` в конец; регистр и лишние пробелы не важны."""
+    text = " ".join(str(model or "").split())
+    if token:
+        idx = text.lower().find(token.lower())
+        if idx >= 0:
+            text = f"{text[:idx]} {alt} {text[idx + len(token):]}"
+        elif text:
+            text = f"{text} {alt}"
+    return " ".join(text.split())
+
+
+def _shop_card_score(card: dict[str, Any]) -> int:
+    """Приоритет карточки витрины: фото + цена + наличие.
+
+    «Нет в наличии» (``inStock == False``) уходит вниз списка — покупателю
+    сначала видны доступные товары. Сортировка устойчивая: при равном приоритете
+    сохраняется порядок поиска (вектор A раньше B)."""
+    score = 0
+    if str(card.get("image") or "").strip():
+        score += 2
+    price = card.get("price")
+    if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0:
+        score += 1
+    in_stock = card.get("inStock")
+    if in_stock is True:
+        score += 1
+    elif in_stock is False:
+        score -= 1
+    return score
+
+
+def shopping_showcase_active(
+    settings: dict[str, Any] | None,
+    question: str,
+    queries: list[str] | None = None,
+) -> bool:
+    """Витрина «Вайб-шопинг» активна для этого запроса?
+
+    True при провайдере локального стека ``searxng_crawl`` и режиме ``on``,
+    либо ``auto`` с покупко-продажным запросом (``wants_shopping``). Режим
+    ``off`` всегда False: товарный поиск и витрина не запускаются даже при
+    включённом Веб-поиске."""
+    settings = settings or load_settings()
+    provider = str(settings.get("searchProvider") or DEFAULT_SEARCH_PROVIDER).strip().lower()
+    if provider != "searxng_crawl":
+        return False
+    mode = str(settings.get("vibeShoppingMode") or DEFAULT_SHOP_MODE).strip().lower()
+    if mode not in SHOP_MODES:
+        mode = DEFAULT_SHOP_MODE
+    if mode == "off":
+        return False
+    if mode == "auto" and not any(
+        wants_shopping(q) for q in [question, *(queries or [])] if q
+    ):
+        return False
+    return True
+
+
+async def collect_review_sources(
+    question: str,
+    *,
+    settings: dict[str, Any] | None = None,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """Вектор В (Этап 2): независимые обзоры/замеры товара.
+
+    Один запрос SearXNG по сайтам обзоров (Notebookcheck / RTINGS / iXBT /
+    3DNews — батарея, охлаждение, TGP, чипы памяти — в зависимости от
+    категории). Результаты нормализуются в формат источника
+    ``{url, title, snippet, domain}`` и добавляются к источникам поиска:
+    модель цитирует независимые замеры в ответе. Best-effort: витрина выкл
+    (``off``/чужой провайдер/не shopping-запрос), категория неизвестна, стек
+    недоступен или сбой запроса — пустой список."""
+    settings = settings or load_settings()
+    if not shopping_showcase_active(settings, question):
+        return []
+    scope = str(settings.get("shopScope") or DEFAULT_SHOP_SCOPE).strip().lower()
+    if scope not in SHOP_SCOPES:
+        scope = DEFAULT_SHOP_SCOPE
+    package = plan_shopping_queries(question, scope=scope)
+    review_query = next((q for q in package.get("reviews") or [] if q.strip()), "")
+    if not review_query:
+        return []
+    from .services import searxng_crawl
+
+    try:
+        raw = await searxng_crawl.searxng_search(review_query, limit=max(2, int(limit)) + 2)
+    except Exception as exc:
+        logger.debug("Вайб-шопинг: поиск обзоров не ответил: %s", exc)
+        return []
+    sources: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        url = str(item.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        domain = _shop_url_domain(url)
+        if not any(domain == allowed or domain.endswith("." + allowed) for allowed in SHOP_REVIEW_DOMAINS):
+            continue
+        seen.add(url)
+        sources.append(
+            {
+                "url": url,
+                "title": str(item.get("title") or domain)[:200],
+                "snippet": str(item.get("snippet") or "")[:600],
+                "domain": domain,
+            }
+        )
+        if len(sources) >= limit:
+            break
+    return sources
+
+
+async def extend_sources_with_reviews(
+    sources: list[dict[str, Any]],
+    question: str,
+    *,
+    settings: dict[str, Any] | None = None,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """Добавить результаты Вектора В (независимые обзоры/замеры) к источникам
+    поиска с дедупликацией по URL (без дублей уже найденных страниц)."""
+    reviews = await collect_review_sources(question, settings=settings, limit=limit)
+    if not reviews:
+        return sources
+    known = {str(s.get("url") or "") for s in sources}
+    return sources + [r for r in reviews if r["url"] not in known]
 
 
 def _product_card_to_frontend(url: str, card: dict[str, Any]) -> dict[str, Any]:
@@ -860,39 +1337,36 @@ async def collect_product_cards(
     queries: list[str],
     *,
     settings: dict[str, Any] | None = None,
+    deep: bool = False,
 ) -> dict[str, Any]:
-    """Витрина товаров: карточки продуктов над ответом модели.
+    """Витрина товаров: карточки продуктов над ответом модели («Вайб-шопинг»).
 
-    Запускается, когда блок «Вайб-шопинг» включён (режим ``on``) или в режиме
-    ``auto`` на покупко-продажный запрос, и провайдер — локальный стек
-    ``searxng_crawl``: ищет через SearXNG, оставляет URL из фильтра площадок
-    (``shopScope``), открывает страницы через Crawl4AI и извлекает карточки
-    ``extract_product_card``. Карточка для фронтенда::
+    Этап 2 — двухвекторный планировщик (``plan_shopping_queries``): Вектор A —
+    2 запроса точной модели СТРОГО по доменам ``shopScope`` (первый — с городом
+    ``shopCity``), Вектор Б — 1–2 запроса по конструктивным/визуальным признакам
+    без дорогого бренда. Кандидаты всех векторов обходятся через Crawl4AI
+    параллельно, карточки извлекаются ``extract_product_card`` и сортируются
+    по приоритету (фото + цена + наличие).
 
-        {"title", "url", "price" (₽), "image", "marketplace", "sellerName",
-         "sellerBadge", "rating", "reviewsCount", "inStock", "deliveryInfo",
-         "reviewsSample"}
+    План Б «Нет в наличии»: в режиме ``deep`` (Deep Research) либо когда у ВСЕХ
+    карточек точной модели ``in_stock == False`` — дополнительные запросы по
+    соседним конфигурациям той же линейки (SSD/ОЗУ/цвет) и прямым аналогам
+    СТРОГО в том же ``scope`` (``plan_backup_queries``); их карточки добавляются
+    в конец витрины, под них резервируются слоты (``SHOP_BACKUP_KEEP``).
 
     Если хоть одна страница упёрлась в капчу/антибот — ``captcha_required``
     (фронт покажет кнопку «открыть профиль браузера»). Возвращает
     ``{"products": [...], "captcha_required": bool}``; при отказе, чужом
-    провайдере или не-покупковом запросе — пустой результат (витрина не ломает
-    основной поиск)."""
+    провайдере, режиме ``off`` или не-покупковом запросе — пустой результат
+    (витрина не ломает основной поиск)."""
     empty: dict[str, Any] = {"products": [], "captcha_required": False}
     settings = settings or load_settings()
-    provider = str(settings.get("searchProvider") or DEFAULT_SEARCH_PROVIDER).strip().lower()
-    if provider != "searxng_crawl":
-        return empty
-    mode = str(settings.get("vibeShoppingMode") or DEFAULT_SHOP_MODE).strip().lower()
-    if mode not in SHOP_MODES:
-        mode = DEFAULT_SHOP_MODE
-    if mode == "auto" and not any(
-        wants_shopping(q) for q in [question, *(queries or [])] if q
-    ):
+    if not shopping_showcase_active(settings, question, queries):
         return empty
     scope = str(settings.get("shopScope") or DEFAULT_SHOP_SCOPE).strip().lower()
     if scope not in SHOP_SCOPES:
         scope = DEFAULT_SHOP_SCOPE
+    city = str(settings.get("shopCity") or DEFAULT_SHOP_CITY).strip()
     from .services import searxng_crawl
 
     try:
@@ -903,32 +1377,23 @@ async def collect_product_cards(
         logger.debug("Вайб-шопинг: стек SearXNG недоступен: %s", exc)
         return empty
 
-    base_query = next((q.strip() for q in queries if q and q.strip()), "") or str(question).strip()
-    base_query = base_query[:200]
-    try:
-        raw = await searxng_crawl.searxng_search(base_query, limit=SHOP_CANDIDATE_LIMIT * 2)
-    except Exception as exc:
-        logger.debug("Вайб-шопинг: поиск не ответил: %s", exc)
+    # Планировщик (Этап 2): Вектор A (точная модель) + Вектор Б (признаки).
+    package = plan_shopping_queries(
+        question, scope=scope, city=city, extra_queries=queries
+    )
+    shop_queries = (package["exact"] + package["vibe"])[:SHOP_PLANNER_QUERIES_LIMIT]
+    if not shop_queries:
         return empty
 
-    # Кандидаты: только площадки из фильтра (retail / marketplaces / all).
-    candidates: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        url = str(item.get("url") or "").strip()
-        if not url or url in seen:
-            continue
-        if not searxng_crawl.shop_matches_scope(url, scope):
-            continue
-        seen.add(url)
-        candidates.append(url)
-        if len(candidates) >= SHOP_CANDIDATE_LIMIT:
-            break
-    if not candidates:
-        return empty
+    async def _search(query: str) -> list[dict[str, Any]]:
+        try:
+            return await searxng_crawl.searxng_search(query, limit=SHOP_CANDIDATE_LIMIT)
+        except Exception as exc:
+            logger.debug("Вайб-шопинг: поиск «%.60s» не ответил: %s", query, exc)
+            return []
 
-    # Обход страниц параллельно с таймаутом (best-effort: сбой = пропуск URL).
     async def _fetch(url: str) -> dict[str, Any] | None:
+        # Обход страницы параллельно с таймаутом (best-effort: сбой = пропуск).
         try:
             return await asyncio.wait_for(
                 searxng_crawl.crawl4ai_fetch(url), timeout=SHOP_FETCH_TIMEOUT
@@ -936,29 +1401,91 @@ async def collect_product_cards(
         except Exception:
             return None
 
-    pages = await asyncio.gather(*(_fetch(url) for url in candidates))
+    async def _crawl_cards(urls: list[str]) -> tuple[list[dict[str, Any]], bool]:
+        """URL → карточки фронтенда, отсортированные по приоритету
+        (фото + цена + наличие; «нет в наличии» уходит вниз)."""
+        pages = await asyncio.gather(*(_fetch(url) for url in urls))
+        cards: list[dict[str, Any]] = []
+        captcha_required = False
+        for url, page in zip(urls, pages):
+            if page is None:
+                continue
+            if page.get("captcha"):
+                captcha_required = True
+                continue
+            card = searxng_crawl.extract_product_card(
+                url,
+                markdown=str(page.get("markdown") or ""),
+                html=str(page.get("html") or ""),
+                media=list(page.get("images") or []),
+            )
+            if not card:
+                continue
+            cards.append(_product_card_to_frontend(url, card))
+        cards.sort(key=_shop_card_score, reverse=True)
+        return cards, captcha_required
 
-    products: list[dict[str, Any]] = []
-    captcha_required = False
-    for url, page in zip(candidates, pages):
-        if page is None:
-            continue
-        if page.get("captcha"):
-            captcha_required = True
-            continue
-        card = searxng_crawl.extract_product_card(
-            url,
-            markdown=str(page.get("markdown") or ""),
-            html=str(page.get("html") or ""),
-            media=list(page.get("images") or []),
+    def _scope_candidates(
+        items_per_query: list[list[dict[str, Any]]], cap: int, seen: set[str]
+    ) -> list[str]:
+        """URL-кандидаты в порядке векторов (A → Б): дедуп, фильтр площадок."""
+        candidates: list[str] = []
+        for items in items_per_query:
+            for item in items:
+                url = str(item.get("url") or "").strip()
+                if not url or url in seen:
+                    continue
+                if not searxng_crawl.shop_matches_scope(url, scope):
+                    continue
+                seen.add(url)
+                candidates.append(url)
+                if len(candidates) >= cap:
+                    return candidates
+        return candidates
+
+    seen_urls: set[str] = set()
+    results = await asyncio.gather(*(_search(q) for q in shop_queries))
+    candidates = _scope_candidates(results, SHOP_CANDIDATE_LIMIT, seen_urls)
+    if not candidates:
+        return empty
+
+    exact_cards, captcha_required = await _crawl_cards(candidates)
+
+    # Триггер Плана Б: Deep Research или все карточки точной модели «нет в наличии».
+    known_stock = [
+        card for card in exact_cards if isinstance(card.get("inStock"), bool)
+    ]
+    out_of_stock = bool(known_stock) and all(
+        card["inStock"] is False for card in known_stock
+    )
+    if not (deep or out_of_stock):
+        return {
+            "products": exact_cards[:SHOP_PRODUCTS_LIMIT],
+            "captcha_required": captcha_required,
+        }
+
+    # План Б: соседние конфигурации линейки + прямые аналоги, СТРОГО в scope.
+    backup_queries = plan_backup_queries(
+        question, scope=scope, city=city, extra_queries=queries
+    )
+    products = exact_cards[: max(1, SHOP_PRODUCTS_LIMIT - SHOP_BACKUP_KEEP)]
+    if backup_queries:
+        backup_results = await asyncio.gather(
+            *(_search(q) for q in backup_queries)
         )
-        if not card:
-            continue
-        products.append(_product_card_to_frontend(url, card))
-        if len(products) >= SHOP_PRODUCTS_LIMIT:
-            break
+        backup_candidates = _scope_candidates(
+            backup_results, SHOP_BACKUP_CANDIDATE_LIMIT, seen_urls
+        )
+        if backup_candidates:
+            backup_cards, backup_captcha = await _crawl_cards(backup_candidates)
+            captcha_required = captcha_required or backup_captcha
+            room = max(0, SHOP_PRODUCTS_LIMIT - len(products))
+            products = products + backup_cards[:room]
     logger.info(
-        "Вайб-шопинг: %d карточек (captcha_required=%s)", len(products), captcha_required
+        "Вайб-шопинг: %d карточек (план_б=%s, captcha_required=%s)",
+        len(products),
+        bool(backup_queries),
+        captcha_required,
     )
     return {"products": products, "captcha_required": captcha_required}
 
@@ -2036,8 +2563,14 @@ async def deep_research_events(
     # Медиа-карточки (videos / images) для запросов про видео, стримы, обзоры,
     # музыку и картинки — в метаданные финального события для фронтенда.
     media = await collect_media_cards(question, queries, settings=settings)
-    # Витрина товаров («Вайб-шопинг»): карточки продуктов + флаг капчи.
-    shopping = await collect_product_cards(question, queries, settings=settings)
+    # Вайб-шопинг (Этап 2), Вектор В: независимые обзоры/замеры товара —
+    # дополнительные источники для ответа модели (батарея, охлаждение, TGP…).
+    sources = await extend_sources_with_reviews(sources, question, settings=settings)
+    # Витрина товаров («Вайб-шопинг»): карточки продуктов + флаг капчи. Deep
+    # Research — всегда с План Б (соседние конфигурации + аналоги).
+    shopping = await collect_product_cards(
+        question, queries, settings=settings, deep=True
+    )
     yield {
         "type": "done",
         "queries": queries,

@@ -345,9 +345,10 @@ export type ThinkingLevel = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "EXTRA_HIGH";
 
 export type SearchMode = "auto" | "always" | "deep";
 
-/** «Вайб-шопинг»: режим витрины — «Авто» (по покупко-продажному запросу) /
+/** «Вайб-шопинг»: режим витрины — «Выкл» (товарный поиск не запускается даже
+ *  при включённом веб-поиске) / «Авто» (по покупко-продажному запросу) /
  *  «Включён» (всегда). */
-export type ShopMode = "auto" | "on";
+export type ShopMode = "off" | "auto" | "on";
 
 /** «Вайб-шопинг»: фильтр площадок — ритейл с гарантией / маркетплейсы / везде. */
 export type ShopScope = "retail" | "marketplaces" | "all";

@@ -111,11 +111,12 @@ DEFAULT_SEARCH_PROVIDER = "searxng_crawl"
 SEARCH_MODES = ("auto", "always", "deep")
 DEFAULT_SEARCH_MODE = "auto"
 
-# «Вайб-шопинг» (Этап 1): режим подбора товаров и фильтр площадок.
-# Авто — карточки товаров только в shopping-запросах («купи», «сколько стоит»);
-# Включён — подбор к каждому веб-поиску. Город/ПВЗ — для доставки и видимого
-# браузера (POST /api/search/open-browser-profile).
-SHOP_MODES = ("auto", "on")
+# «Вайб-шопинг» (Этапы 1–2): режим подбора товаров и фильтр площадок.
+# Выкл — витрина полностью отключена (товарный поиск не запускается даже при
+# включённом Веб-поиске); Авто — карточки товаров только в shopping-запросах
+# («купи», «сколько стоит»); Включён — подбор к каждому веб-поиску.
+# Город/ПВЗ — для доставки и видимого браузера (POST /api/search/open-browser-profile).
+SHOP_MODES = ("off", "auto", "on")
 DEFAULT_SHOP_MODE = "auto"
 SHOP_SCOPES = ("retail", "marketplaces", "all")
 DEFAULT_SHOP_SCOPE = "all"
