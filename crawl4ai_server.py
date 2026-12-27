@@ -19,6 +19,16 @@ API совместим с сервером crawl4ai 0.9.x, с которым о�
 user_data_dir из запроса всегда перекрывается этим путём — сессии переживают
 перезапуски сервера.
 
+Режим обхода — headed системный Edge (``channel="msedge"``, фоллбэк — bundled
+Chromium): headless-режим Wildberries (WBAAS) и другие анти-боты не пропускают
+(498-челлендж + IP-лимит), во время обхода окно браузера появляется на рабочем
+столе. Переключается env-переменными ``LAS_CRAWL4AI_CHANNEL`` /
+``LAS_CRAWL4AI_HEADLESS`` (см. ниже). Родной User-Agent браузера (crawl4ai
+по умолчанию подставляет Linux Chrome/158 — бот-сигнал) и ожидание рендера
+SPA (``wait_until="load"`` + пауза ``delay_before_return_html``, иначе
+виджеты остаются скелетом «Загружаем») настраиваются env-переменными
+``LAS_CRAWL4AI_RENDER_WAIT`` / ``LAS_CRAWL4AI_RENDER_DELAY``.
+
 Запуск (вручную или автоматически через ensure_search_stack()):
     .crawl4ai_venv\\Scripts\\python.exe crawl4ai_server.py
 """
@@ -47,26 +57,81 @@ HOST = os.getenv("LAS_CRAWL4AI_HOST", "127.0.0.1")
 PORT = int(os.getenv("LAS_CRAWL4AI_PORT", "11235"))
 API_TOKEN = os.getenv("CRAWL4AI_API_TOKEN", "las-crawl4ai-local")
 
-# Анти-автоматизация: Wildberries/Ozon/DNS блокируют виджет выбора города и
-# формы входа по флагу автоматизации Chromium, поэтому каждый запуск
+# Анти-автоматизация и выбор браузера: Wildberries (WBAAS), Ozon и DNS
+# блокируют виджет выбора города и формы входа по флагу автоматизации Chromium
+# и по headless-режиму (диагностика: scripts/diag_wb_render.py — headless
+# получает HTTP 498-челлендж и IP-лимит «Подозрительная активность», headed
+# браузер челлендж решает штатно). Поэтому каждый запуск
 # launch_persistent_context получает:
 #   * ignore_default_args=["--enable-automation"] — без флага --enable-automation;
 #   * args=["--disable-blink-features=AutomationControlled"] — отключённая blink-фича;
-#   * context.add_init_script(WEBDRIVER_INIT_SCRIPT) — navigator.webdriver → undefined.
-# Первые два crawl4ai 0.9.x пропускает через BrowserConfig.extra_args;
-# ignore_default_args у BrowserConfig нет — доставляется патчем ниже.
+#   * context.add_init_script(WEBDRIVER_INIT_SCRIPT) — navigator.webdriver → undefined;
+#   * channel=системный Edge — настоящий системный TLS/JA3-отпечаток и кодеки
+#     (при недоступности Edge патч повторяет запуск на bundled Chromium);
+#   * locale="ru-RU" — русский navigator.languages/Accept-Language;
+#   * headless=False по умолчанию — headed-режим: на рабочем столе во время
+#     обхода на мгновение появляется окно браузера (LAS_CRAWL4AI_HEADLESS=1
+#     возвращает headless ценом анти-бот блоков).
+# Первые два пункта crawl4ai 0.9.x пропускает через BrowserConfig
+# (extra_args/init_scripts); channel/locale/ignore_default_args его
+# persistent-context ветка ЗАБРАСЫВАЕТ при запуске — доставляются патчем ниже.
+# Третий пункт (navigator_overrider от magic=True) патчится отдельно:
+# оригинал подсовывает бот-сигналы (plugins=[1,2,3,4,5], languages=["en-US","en"]).
 WEBDRIVER_INIT_SCRIPT = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
 ANTI_AUTOMATION_ARGS = ["--disable-blink-features=AutomationControlled"]
 _IGNORED_DEFAULT_ARGS = ["--enable-automation"]
+# Канал системного браузера (пустая строка — bundled Chromium Playwright).
+BROWSER_CHANNEL = os.getenv("LAS_CRAWL4AI_CHANNEL", "msedge").strip() or None
+# Headless по умолчанию выключен: WBAAS и другие анти-боты не пускают headless.
+HEADLESS_DEFAULT = (
+    os.getenv("LAS_CRAWL4AI_HEADLESS", "0").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+# Ожидание рендера SPA: при wait_until="domcontentloaded" Wildberries/Ozon/ДНС
+# отдают ещё не отрендеренный скелет (виджет города «Загружаем», пустая форма
+# входа) — Angular-приложение дорисовывает контент позже. Ждём полной загрузки
+# страницы + паузу перед снятием HTML. Явные значения запроса приоритетнее
+# (кроме domcontentloaded — он принудительно повышается до RENDER_WAIT_UNTIL).
+RENDER_WAIT_UNTIL = os.getenv("LAS_CRAWL4AI_RENDER_WAIT", "load").strip() or "load"
+RENDER_DELAY_SECONDS = float(os.getenv("LAS_CRAWL4AI_RENDER_DELAY", "4"))
 _playwright_patched = False
+_overrider_patched = False
+
+# Исправленная замена navigator_overrider.js из crawl4ai (инжектится при
+# magic=True). Оригинал — бот-сигнал для анти-ботов: navigator.plugins →
+# [1,2,3,4,5] (числа вместо PluginArray), navigator.languages → ["en-US","en"]
+# (стирает ru-RU), window.chrome подменяется пустой оболочкой (у настоящего
+# браузера chrome.runtime-full). WBAAS читает ровно эти свойства. Оставляем
+# только безобидные части: permissions.query (настоящий браузер отвечает на
+# notifications) и document.hidden/visibilityState (страница выглядит видимой,
+# даже если окно свёрнуто/перекрыто). navigator.webdriver → undefined уже
+# доставляется init_scripts из BrowserConfig.
+_NAVIGATOR_OVERRIDER_FIXED = """// LAS-фикс navigator_overrider (см. комментарий в crawl4ai_server.py)
+const originalQuery = window.navigator.permissions.query;
+window.navigator.permissions.query = (parameters) =>
+    parameters.name === "notifications"
+        ? Promise.resolve({ state: Notification.permission })
+        : originalQuery(parameters);
+Object.defineProperty(document, "hidden", {
+    get: () => false,
+});
+Object.defineProperty(document, "visibilityState", {
+    get: () => "visible",
+});
+"""
 
 
-def _patch_playwright_ignore_automation() -> None:
+def _patch_playwright_launch() -> None:
     """Единоразовый патч ``playwright.async_api.BrowserType.launch_persistent_context``:
-    crawl4ai не передаёт ``ignore_default_args`` в свой вызов запуска, поэтому
-    навешиваем ``ignore_default_args=["--enable-automation"]`` на класс.
+    persistent-context ветка crawl4ai 0.9.x (browser_manager.py) не передаёт
+    в запуск ``channel``, ``locale`` и ``ignore_default_args`` (поля BrowserConfig
+    она забрасывает), поэтому на класс навешиваем:
+      * ignore_default_args=["--enable-automation"] — анти-автоматизация;
+      * channel=BROWSER_CHANNEL — системный Edge; если недоступен, патч
+        повторяет запуск без channel (bundled Chromium);
+      * locale="ru-RU" — русский navigator.languages/Accept-Language.
     Идемпотентен; при отсутствии playwright молча выходим (crawl4ai сам
-    сообщ об ошибке установки)."""
+    сообщит об ошибке установки)."""
     global _playwright_patched
     if _playwright_patched:
         return
@@ -76,7 +141,7 @@ def _patch_playwright_ignore_automation() -> None:
     except ImportError:
         return
     original = BrowserType.launch_persistent_context
-    if getattr(original, "_las_anti_automation", False):
+    if getattr(original, "_las_patch", False):
         return
 
     async def _launch_persistent_context(self, *args, **kwargs):
@@ -85,10 +150,49 @@ def _patch_playwright_ignore_automation() -> None:
             if flag not in ignored:
                 ignored.append(flag)
         kwargs["ignore_default_args"] = ignored
-        return await original(self, *args, **kwargs)
+        kwargs.setdefault("locale", "ru-RU")
+        if BROWSER_CHANNEL and not kwargs.get("channel"):
+            kwargs["channel"] = BROWSER_CHANNEL
+        try:
+            return await original(self, *args, **kwargs)
+        except Exception:
+            # Системный браузер недоступен (Edge не установлен/повреждён) —
+            # повторяем запуск на bundled Chromium. Если ошибка была не из-за
+            # канала, она проявится на повторном вызове.
+            if kwargs.get("channel"):
+                kwargs.pop("channel")
+                return await original(self, *args, **kwargs)
+            raise
 
-    _launch_persistent_context._las_anti_automation = True
+    _launch_persistent_context._las_patch = True
     BrowserType.launch_persistent_context = _launch_persistent_context
+
+
+def _patch_crawl4ai_overrider() -> None:
+    """Патч ``load_js_script`` у crawl4ai: для "navigator_overrider" отдать
+    исправленную версию _NAVIGATOR_OVERRIDER_FIXED (без бот-сигналов).
+    browser_manager и async_crawler_strategy импортируют имя в свои модули —
+    патчим оба. Вызывать после импорта crawl4ai. Идемпотентен."""
+    global _overrider_patched
+    if _overrider_patched:
+        return
+    try:
+        import crawl4ai.async_crawler_strategy as _acs
+        import crawl4ai.browser_manager as _bm
+        from crawl4ai.js_snippet import load_js_script as _original_load
+    except ImportError:
+        return
+    _overrider_patched = True
+
+    def _load_js_script(name: str):
+        if name == "navigator_overrider":
+            return _NAVIGATOR_OVERRIDER_FIXED
+        return _original_load(name)
+
+    _load_js_script._las_fixed = True
+    for module in (_bm, _acs):
+        if not getattr(module.load_js_script, "_las_fixed", False):
+            module.load_js_script = _load_js_script
 
 
 app = FastAPI(title="LAS Crawl4AI (local)", docs_url=None, redoc_url=None)
@@ -240,18 +344,39 @@ async def crawl(request: Request) -> dict[str, Any]:
     # /root/.crawl4ai_profile) перекрываем directory ./crawl4ai_profile.
     browser_params.pop("user_data_dir", None)
     browser_params["user_data_dir"] = PROFILE_DIR
-    browser_params.setdefault("headless", True)
+    # Headed по умолчанию: WBAAS (Wildberries) и другие анти-боты не пускают
+    # headless (498-челлендж + IP-лимит «Подозрительная активность») — окно
+    # браузера на мгновение появляется на рабочем столе во время обхода.
+    # LAS_CRAWL4AI_HEADLESS=1 возвращает headless (см. HEADLESS_DEFAULT).
+    browser_params.setdefault("headless", HEADLESS_DEFAULT)
     # Без persistent context user_data_dir игнорируется (каждый запрос — чистый
     # временный контекст, cookies не переживают) — принудительно включаем.
     browser_params.setdefault("use_persistent_context", True)
+    # crawl4ai 0.9.6 поставляет BrowserConfig.user_agent=DEFAULT_USER_AGENT —
+    # Linux Chrome/158. Без этого сетевые запросы уходили с UA, не совпадающим
+    # ни с ОС (Windows), ни с браузером (Edge 159 / Chromium 161): UA↔TLS/JA3
+    # ↔client-hints рассогласование — бот-сигнал для WBAAS. Пустая строка —
+    # «оставить родной UA браузера» (crawl4ai в этом случае не подставляет ни
+    # user_agent, ни sec-ch-ua — см. browser_manager.setup_context).
+    browser_params.setdefault("user_agent", "")
     crawler_params.setdefault("page_timeout", 45000)
+    # Рендер SPA: domcontentloaded (дефолт и значение из запроса) снимает
+    # скелет до инициализации Angular-приложения — принудительно ждём полной
+    # загрузки + паузу, чтобы виджеты (город, формы входа) успели отрисоваться.
+    if crawler_params.get("wait_until") in (None, "domcontentloaded"):
+        crawler_params["wait_until"] = RENDER_WAIT_UNTIL
+    crawler_params.setdefault("delay_before_return_html", RENDER_DELAY_SECONDS)
 
     # Анти-автоматизация (Wildberries/Ozon/DNS не блокируют виджеты и формы
     # входа по флагу автоматизации): args запуска и init-скрипт navigator.webdriver
     # добавляем в BrowserConfig (crawl4ai 0.9.x пропускает оба поля), а
-    # ignore_default_args=["--enable-automation"] доставляет патч Playwright
-    # (у BrowserConfig такого поля нет). Существующие значения запроса сохраняем.
-    _patch_playwright_ignore_automation()
+    # ignore_default_args=["--enable-automation"], channel (системный Edge) и
+    # locale="ru-RU" доставляет патч Playwright (persistent-context ветка
+    # crawl4ai эти поля забрасывает). Существующие значения запроса сохраняем.
+    _patch_playwright_launch()
+    # navigator_overrider от magic=True подсовывает бот-сигналы (plugins
+    # числами, languages en-US) — подменяем исправленной версией.
+    _patch_crawl4ai_overrider()
     extra_args = list(browser_params.get("extra_args") or [])
     for flag in ANTI_AUTOMATION_ARGS:
         if flag not in extra_args:

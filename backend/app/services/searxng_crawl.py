@@ -55,9 +55,15 @@ CRAWL4AI_API_TOKEN = os.getenv("CRAWL4AI_API_TOKEN", "las-crawl4ai-local")
 # перекрывает своим.
 CRAWL4AI_PROFILE_DIR = "/root/.crawl4ai_profile"
 
+# UA для НЕбраузерных запросов (httpx-фоллбэк, заголовки к SearXNG). Версия
+# обновлена под реальный bundled Chromium .crawl4ai_venv (161): устаревший
+# Chrome/131 при фактическом браузере 161 — рассогласование UA и TLS/JA3-
+# отпечатка, бот-сигнал для WBAAS. Браузерный обход (Crawl4AI) user_agent
+# НЕ переопределяет намеренно: настоящий браузер (системный Edge/Chromium)
+# отдаёт свой родной UA, согласованный с отпечатком.
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36"
 )
 
 # Зонды готовности: короткие таймауты (стек либо отвечает мгновенно, либо не поднят).
@@ -96,6 +102,10 @@ _ANTI_BOT_MARKERS = (
     "showcaptcha",
     "введите символ с картинки",
     "подтвердите, что запросы отправляли вы",
+    # Wildberries WBAAS: заморозка челленджа («Проверяем браузер») и IP-лимит
+    # («Подозрительная активность») — реальные тексты страниц WBAAS.
+    "проверяем браузер",
+    "подозрительная активность",
 )
 
 
@@ -730,25 +740,29 @@ def _extract_images(item: dict[str, Any]) -> list[str]:
 
 def _crawl_payload(url: str) -> dict[str, Any]:
     """Тело POST /crawl: обёртка {"type": ClassName, "params": {...}} обязательна
-    для не-примитивных полей (browser_config / crawler_config)."""
+    для не-примитивных полей (browser_config / crawler_config).
+
+    Параметры браузера задаёт сам crawl4ai_server.py: headed системный Edge
+    с фоллбэком на Chromium (WBAAS не пускает headless), locale="ru-RU",
+    анти-автоматизация и исправленный navigator_overrider. user_agent в тело
+    НЕ передаём: crawl4ai_server.py принудительно ставит пустую строку
+    (родной UA браузера, согласованный с TLS/JA3-отпечатком) — дефолт
+    crawl4ai 0.9.6 (Linux Chrome/158 поверх Windows/Edge) был бы бот-сигналом."""
     return {
         "urls": [url],
         "browser_config": {
             "type": "BrowserConfig",
             "params": {
-                "user_agent": BROWSER_USER_AGENT,
                 # Постоянный профиль Chromium: cookies переживают запросы.
                 # Путь — наследие docker-варианта; локальный сервер
                 # crawl4ai_server.py перекрывает его своим ./crawl4ai_profile.
                 "user_data_dir": CRAWL4AI_PROFILE_DIR,
-                "headless": True,
-                # Анти-автоматизация (Wildberries/Ozon/DNS не блокируют виджет
-                # выбора города и формы входа по флагу автоматизации): args
-                # запуска launch_persistent_context и init-скрипт
-                # navigator.webdriver → undefined. ignore_default_args=
-                # ["--enable-automation"] у BrowserConfig 0.9.x нет — его
-                # доставляет патч в crawl4ai_server.py (там же эти значения
-                # подставляются принудительно, если запрос их не принёс).
+                # Анти-автоматизация: args запуска launch_persistent_context
+                # и init-скрипт navigator.webdriver → undefined.
+                # ignore_default_args=["--enable-automation"], channel (Edge),
+                # locale и headless=False подставляет/перекрывает
+                # crawl4ai_server.py (у BrowserConfig 0.9.x нет
+                # ignore_default_args — его доставляет патч там же).
                 "extra_args": ["--disable-blink-features=AutomationControlled"],
                 "init_scripts": [
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
@@ -759,7 +773,11 @@ def _crawl_payload(url: str) -> dict[str, Any]:
             "type": "CrawlerRunConfig",
             "params": {
                 "page_timeout": 45000,
-                "wait_until": "domcontentloaded",
+                # SPA-рендер: при domcontentloaded Wildberries отдаёт ещё не
+                # инициализированный скелет (город «Загружаем», пустая форма
+                # входа) — ждём полной загрузки; crawl4ai_server.py добавляет
+                # паузу перед снятием HTML (задержка дорисовки Angular).
+                "wait_until": "load",
                 "magic": True,
                 "cache_mode": "bypass",
             },

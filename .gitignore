@@ -15,4 +15,6 @@ crawl4ai_server.log
 # Профиль Chromium локального сервера Crawl4AI (cookies/local storage):
 # та же директория, что раньше монтировалась томом в контейнер las-crawl4ai.
 crawl4ai_profile/
+# Лог видимого окна профиля браузера (open_browser_profile.py):
+open_browser_profile.log
 
